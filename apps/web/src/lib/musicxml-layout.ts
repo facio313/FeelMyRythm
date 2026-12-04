@@ -26,12 +26,25 @@ export function renderedMusicXmlRegions(
       right = -Infinity,
       bottom = -Infinity;
     let measureNumber = 0;
+    let restSpan = 1;
     const columns = new Map<number, number>();
     for (const measure of staves) {
       if (!measure?.ParentMusicSystem || !measure.isVisible()) continue;
       const page = pages.get(measure.ParentMusicSystem.Parent);
       if (!page) continue;
-      measureNumber = measure.parentSourceMeasure.measureListIndex + 1;
+      const source = measure.parentSourceMeasure;
+      measureNumber = source.measureListIndex + 1;
+      if (measure.isMultiRestMeasure()) {
+        // Only include measures OSMD actually folded into this printed rest.
+        while (
+          restSpan < source.multipleRestMeasures &&
+          renderer.Sheet.SourceMeasures[source.measureListIndex + restSpan]
+            ?.multipleRestMeasureNumber ===
+            restSpan + 1
+        ) {
+          restSpan++;
+        }
+      }
       const box = measure.PositionAndShape;
       const x = page.left - bounds.left + box.AbsolutePosition.x * unit;
       const y = page.top - bounds.top + box.AbsolutePosition.y * unit;
@@ -53,7 +66,20 @@ export function renderedMusicXmlRegions(
     const y = Math.max(0, top / bounds.height);
     const w = Math.min(1, right / bounds.width) - x;
     const h = Math.min(1, bottom / bounds.height) - y;
-    if (measureNumber && w > 0 && h > 0) {
+    if (!measureNumber || w <= 0 || h <= 0) continue;
+    if (restSpan > 1) {
+      // Distinct slices let the player count silent bars and select one without overlapping hit areas.
+      const width = w / restSpan;
+      for (let offset = 0; offset < restSpan; offset++) {
+        const number = measureNumber + offset;
+        regions.push({
+          id: `musicxml-measure-${number}`,
+          page: 1,
+          measureNumber: number,
+          rect: { x: x + offset * width, y, w: width, h },
+        });
+      }
+    } else {
       regions.push({
         id: `musicxml-measure-${measureNumber}`,
         page: 1,

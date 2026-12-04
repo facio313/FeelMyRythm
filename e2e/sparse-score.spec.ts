@@ -109,3 +109,65 @@ test('keeps a missing first-part bar silent while engraving and playing the othe
     expect(Math.abs(note.at - notes[0]!.at - (beat * 60) / 150)).toBeLessThan(0.002);
   }
 });
+
+test('seeks each silent bar inside a printed multiple rest and enters the following note', async ({
+  page,
+}) => {
+  const rest = '<note><rest measure="yes"/><duration>2</duration><voice>1</voice></note>';
+  const restAttributes = attributes.replace(
+    '</attributes>',
+    '<measure-style><multiple-rest>3</multiple-rest></measure-style></attributes>',
+  );
+  const xml = `<?xml version="1.0"?><score-partwise version="4.0">
+    <part-list><score-part id="P1"><part-name>Viola</part-name></score-part></part-list>
+    <part id="P1">
+      <measure number="1">${restAttributes}<direction><sound tempo="120"/></direction>${rest}</measure>
+      <measure number="2">${rest}</measure><measure number="3">${rest}</measure>
+      ${bar(4, 'A', 3)}
+    </part></score-partwise>`;
+  await page.goto('/feelmyrythm/scores');
+  await page.getByLabel('가져올 악보 파일').setInputFiles({
+    name: 'Viola entrance.musicxml',
+    mimeType: 'application/vnd.recordare.musicxml+xml',
+    buffer: Buffer.from(xml),
+  });
+  const nav = page.getByRole('navigation', { name: '1페이지 마디 선택' });
+  await expect(nav.getByRole('button')).toHaveCount(4);
+  const overlay = page.locator('.score-overlay');
+  const printed = [];
+  for (const number of [1, 2, 3]) {
+    await nav.getByRole('button', { name: number + '마디', exact: true }).click();
+    const selected = overlay.locator('.measure-region--current');
+    await expect(selected).toHaveAttribute('data-score-measure', String(number));
+    printed.push(
+      await selected.evaluate((rect: SVGRectElement) => {
+        const { x, y, width, height } = rect.getBBox();
+        return { x, y, width, height };
+      }),
+    );
+  }
+  for (const [i, box] of printed.entries()) {
+    expect(box.width).toBeGreaterThan(0);
+    expect(box.y).toBeCloseTo(printed[0]!.y);
+    expect(box.height).toBeCloseTo(printed[0]!.height);
+    if (i > 0) expect(box.x).toBeCloseTo(printed[i - 1]!.x + printed[i - 1]!.width, 5);
+  }
+  await page.getByText('반주 파트 · 클릭만', { exact: true }).click();
+  await page.getByRole('checkbox', { name: 'Viola', exact: true }).check();
+  await page.getByRole('button', { name: '이 마디부터 재생' }).click();
+  await expect(overlay.locator('[data-score-measure="3"].measure-region--current')).toBeVisible();
+  // A horizontal SVG line has zero height even when its stroke is painted.
+  await expect
+    .poll(() =>
+      overlay.evaluate((surface) => {
+        const line = surface.querySelector<SVGLineElement>('.score-beat-guide');
+        return Boolean(
+          line &&
+          line.x2.baseVal.value > line.x1.baseVal.value &&
+          getComputedStyle(line).stroke !== 'none',
+        );
+      }),
+    )
+    .toBe(true);
+  await expect(overlay.locator('[data-score-measure="4"].measure-region--current')).toBeVisible();
+});
