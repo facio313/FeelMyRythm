@@ -150,7 +150,9 @@ def _read_mxl_entry(archive: zipfile.ZipFile, entry: zipfile.ZipInfo, limit: int
     return archive.read(entry)
 
 
-def _extract_xml(content: bytes, filename: str, max_bytes: int) -> bytes:
+def _extract_xml(
+    content: bytes, filename: str, max_bytes: int, *, standard_compression_only: bool = False
+) -> bytes:
     if len(content) > max_bytes:
         raise ValueError("MusicXML file exceeds upload limit")
     name = filename.casefold()
@@ -162,6 +164,11 @@ def _extract_xml(content: bytes, filename: str, max_bytes: int) -> bytes:
             names = archive.namelist()
             if len(names) > 2048 or len(names) != len(set(names)):
                 raise ValueError("too many or duplicate MXL entries")
+            if standard_compression_only and any(
+                info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                for info in archive.infolist()
+            ):
+                raise ValueError("unsupported MXL compression")
             if "META-INF/container.xml" in names:
                 manifest = _read_mxl_entry(archive, archive.getinfo("META-INF/container.xml"), 64 * 1024)
                 try:

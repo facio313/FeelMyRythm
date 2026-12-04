@@ -71,13 +71,28 @@ export class ApiClient {
     init: RequestInit = {},
     options: { authenticated?: boolean; retryAuth?: boolean } = {},
   ): Promise<T> {
+    const response = await this.fetchResponse(path, init, options);
+    if (response.status === 204) return undefined as T;
+    return (await response.json()) as T;
+  }
+
+  async getBlob(path: string, accept: string, signal: AbortSignal): Promise<Blob> {
+    const response = await this.fetchResponse(path, { headers: { Accept: accept }, signal });
+    return response.blob();
+  }
+
+  private async fetchResponse(
+    path: string,
+    init: RequestInit,
+    options: { authenticated?: boolean; retryAuth?: boolean } = {},
+  ): Promise<Response> {
     const authenticated = options.authenticated ?? true;
     const tokens = this.readTokens();
     const headers = new Headers(init.headers);
     if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    headers.set('Accept', 'application/json');
+    if (!headers.has('Accept')) headers.set('Accept', 'application/json');
     if (authenticated && tokens) headers.set('Authorization', `Bearer ${tokens.accessToken}`);
 
     const response = await fetch(`${API_BASE}${path.startsWith('/') ? path : `/${path}`}`, {
@@ -93,7 +108,7 @@ export class ApiClient {
           : currentTokens;
         const retryHeaders = new Headers(headers);
         retryHeaders.set('Authorization', `Bearer ${retryTokens.accessToken}`);
-        return this.request<T>(
+        return this.fetchResponse(
           path,
           { ...init, headers: retryHeaders },
           { authenticated, retryAuth: false },
@@ -109,8 +124,7 @@ export class ApiClient {
       throw new ApiError(response.status, payload);
     }
 
-    if (response.status === 204) return undefined as T;
-    return (await response.json()) as T;
+    return response;
   }
 
   private refresh(source: TokenPair): Promise<TokenPair> {

@@ -218,6 +218,7 @@ class OmrDraftJob(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(16), default="pending")
     regions: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
+    additional_movement_files: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     error: Mapped[str | None] = mapped_column(String(500))
 
 

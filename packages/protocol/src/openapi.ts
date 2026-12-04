@@ -917,6 +917,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/scores/{score_id}/omr-drafts/{job_id}/movement-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download Additional Movement Files */
+        get: operations["download_additional_movement_files_api_scores__score_id__omr_drafts__job_id__movement_files_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scores/{score_id}/practice-versions": {
         parameters: {
             query?: never;
@@ -1778,6 +1795,11 @@ export interface components {
             error: string | null;
             /** Expectedmeasuremaprevision */
             expectedMeasureMapRevision: number;
+            /**
+             * Hasadditionalmovementfiles
+             * @default false
+             */
+            hasAdditionalMovementFiles: boolean;
             /** Id */
             id: string;
             /** Regions */
@@ -5425,6 +5447,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OmrDraftOut"] | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_additional_movement_files_api_scores__score_id__omr_drafts__job_id__movement_files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
                 };
             };
             /** @description Validation Error */

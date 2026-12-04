@@ -1,4 +1,5 @@
 import { AnnotatedPdfExport } from '../components/AnnotatedPdfExport';
+import { OmrMovementDownload } from '../components/OmrMovementDownload';
 import { penPoints, projectMeasureAnnotations } from '../lib/scoreAnnotations';
 import { ScorePracticeSpeed } from '../components/ScorePracticeSpeed';
 import { ScorePracticeLoop } from '../components/ScorePracticeLoop';
@@ -3617,6 +3618,18 @@ function ScoresPageContent({
                         {omrDraft?.status === 'succeeded' ? (
                           <div className="omr-draft-result">
                             <span>{omrDraft.regions.length}개 마디 영역을 인식했습니다.</span>
+                            <OmrMovementDownload
+                              client={client}
+                              userId={user?.id}
+                              scoreId={selected.id}
+                              draft={omrDraft}
+                              canManage={canManageScores && !usingOfflineCache}
+                              onRefresh={() => {
+                                setOmrUpdate(undefined);
+                                latestOmr.reload();
+                                repertoireAccess.reload();
+                              }}
+                            />
                             {omrDraft.expectedMeasureMapRevision !== measureMapRevision ? (
                               <p className="subtle">
                                 이 초안은 마디 맵 r{omrDraft.expectedMeasureMapRevision}에서

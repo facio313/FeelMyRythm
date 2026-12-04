@@ -1897,6 +1897,11 @@
             "title": "Expectedmeasuremaprevision",
             "type": "integer"
           },
+          "hasAdditionalMovementFiles": {
+            "default": false,
+            "title": "Hasadditionalmovementfiles",
+            "type": "boolean"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -9036,6 +9041,63 @@
           }
         ],
         "summary": "Latest Omr Draft",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
+    "/api/scores/{score_id}/omr-drafts/{job_id}/movement-files": {
+      "get": {
+        "operationId": "download_additional_movement_files_api_scores__score_id__omr_drafts__job_id__movement_files_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Download Additional Movement Files",
         "tags": [
           "scores"
         ]

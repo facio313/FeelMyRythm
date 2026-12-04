@@ -1,4 +1,5 @@
 import { assertValidTempoMap, type TempoMap } from '@feelmyrythm/core';
+import type { components } from '@feelmyrythm/protocol';
 import type { ApiClient } from './api';
 import { ApiError } from './api';
 import type { LocalAnnotation, LocalMeasureMap, LocalScoreSummary } from './localDb';
@@ -99,6 +100,8 @@ export interface OmrDraft {
   expectedMeasureMapRevision: number;
   status: 'pending' | 'running' | 'succeeded' | 'failed';
   regions: Array<Omit<LocalMeasureMap['regions'][number], 'id'>>;
+  // Servers predating movement downloads omit the flag.
+  hasAdditionalMovementFiles?: components['schemas']['OmrDraftOut']['hasAdditionalMovementFiles'];
   warnings: string[];
   error: string | null;
   createdAt: string;

@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gzip
+import heapq
+import io
 import logging
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -17,12 +20,15 @@ from typing import Protocol
 from xml.etree.ElementTree import Element, tostring
 
 from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
 from sqlalchemy import select, update
+from sqlalchemy.exc import DataError, IntegrityError
 
 from .accompaniment_file import ensure_accompaniment_row
 from .config import Settings
 from .db import Database
 from .models import OmrDraftJob, Score
+from .musicxml import _extract_xml
 from .musicxml_alignment import written_measure_axis
 from .omr_geometry import read_book_regions
 from .omr_image import OmrImageError, omr_image_input
@@ -30,6 +36,8 @@ from .storage import ObjectStorage
 
 MAX_ACCOMPANIMENT_BYTES = 8 * 1024 * 1024
 MAX_MUSICXML_BYTES = 64 * 1024 * 1024
+MAX_EXTRA_MOVEMENTS = 7
+MAX_EXTRA_XML_ELEMENTS = 200_000
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +50,7 @@ class OmrDraftResult:
     regions: list[dict[str, object]]
     warnings: list[str]
     music_xml: bytes | None = None
+    additional_movement_files: bytes | None = None
 
 
 class OmrProcessor(Protocol):
@@ -99,6 +108,73 @@ def _accompaniment_xml(root: Element) -> bytes | None:
                         child.remove(field)
     data = tostring(root, encoding="utf-8")
     return data if len(data) <= MAX_ACCOMPANIMENT_BYTES else None
+
+
+def _movement_order(path: Path) -> tuple[str, int, str]:
+    # Audiveris writes score.mvt1.mxl, score.mvt2.mxl, ... score.mvt10.mxl.
+    match = re.fullmatch(r"(.+)\.mvt(\d{1,9})", path.stem, re.IGNORECASE)
+    if match:
+        return str(path.parent / match[1]), int(match[2]), str(path)
+    return str(path), 0, str(path)
+
+
+def _additional_movements(candidates: list[Path], warnings: list[str]) -> bytes | None:
+    remaining_input = remaining_xml = remaining_output = MAX_ACCOMPANIMENT_BYTES
+    remaining_elements = MAX_EXTRA_XML_ELEMENTS
+    saved = 0
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as bundle:
+        for ordinal, path in enumerate(
+            heapq.nsmallest(MAX_EXTRA_MOVEMENTS, candidates, key=_movement_order), 2
+        ):
+            try:
+                size = path.stat().st_size
+                if path.is_symlink() or size > remaining_input:
+                    raise ValueError("movement exceeds input budget")
+                remaining_input -= size
+                # Both the MXL manifest and the declared score entry are checked before inflation.
+                xml = _extract_xml(
+                    path.read_bytes(), path.name, remaining_xml, standard_compression_only=True
+                )
+                remaining_xml -= len(xml)
+                depth = 0
+                root = None
+                parser = ElementTree.iterparse(io.BytesIO(xml), events=("start", "end"))
+                for event, element in parser:
+                    if event == "start":
+                        if root is None:
+                            root = element
+                        depth += 1
+                        remaining_elements -= 1
+                        if depth > 128 or remaining_elements < 0:
+                            raise ValueError("movement exceeds XML complexity budget")
+                    else:
+                        depth -= 1
+                if root is None or not (
+                    (
+                        _local_name(root.tag) == "score-partwise"
+                        and root.find("{*}part/{*}measure") is not None
+                    )
+                    or (
+                        _local_name(root.tag) == "score-timewise"
+                        and root.find("{*}measure/{*}part") is not None
+                    )
+                ):
+                    raise ValueError("missing MusicXML score or measures")
+                data = _accompaniment_xml(root)
+                if data is None or len(data) > remaining_output:
+                    raise ValueError("movement exceeds archive budget")
+            except (OSError, ValueError, LookupError, ElementTree.ParseError, DefusedXmlException, EOFError):
+                warnings.append(
+                    f"추가 파일 {ordinal}은 읽을 수 없거나 처리 한도를 넘어 ZIP에서 제외했습니다."
+                )
+                continue
+            remaining_output -= len(data)
+            bundle.writestr(f"movement-{ordinal:02}.musicxml", data)
+            saved += 1
+    if len(candidates) > MAX_EXTRA_MOVEMENTS:
+        warnings.append(f"추가 악장 중 처음 {MAX_EXTRA_MOVEMENTS}개 파일까지만 검토했습니다.")
+    return archive.getvalue() if saved else None
 
 
 def _measure_layouts(musicxml: bytes | Element, warnings: list[str] | None = None) -> list[tuple[int, int]]:
@@ -221,17 +297,21 @@ class AudiverisProcessor:
         layouts = _measure_layouts(root, warnings)
         notes = _accompaniment_xml(root) if len(xml) <= MAX_ACCOMPANIMENT_BYTES else None
         books = list(output_dir.rglob("*.omr"))
-        regions = read_book_regions(books[0], layouts) if len(books) == 1 and len(candidates) == 1 else None
+        regions = read_book_regions(books[0], layouts, exports=candidates) if len(books) == 1 else None
         if regions is None:
             warnings.append("단·페이지 구분은 Audiveris 결과이며 마디 사각형 좌표는 정규화된 추정값입니다.")
+        additional_files = None
         if len(candidates) > 1:
-            warnings.append(
-                "여러 악장이 인식되어 첫 악장만 표시합니다. 악장별로 나눈 PDF로 나머지 악장을 등록할 수 있습니다."
-            )
+            warnings.append("여러 악장이 인식되어 첫 악장만 표시합니다. 추가 악장은 원본과 대조해 주세요.")
+            if notes is not None:
+                additional_files = _additional_movements(candidates[1:], warnings)
         if notes is None:
             warnings.append("음표 결과가 8 MiB를 넘어 마디 영역만 보관합니다.")
         return OmrDraftResult(
-            regions=regions or _regions_from_layouts(layouts), warnings=warnings, music_xml=notes
+            regions=regions or _regions_from_layouts(layouts),
+            warnings=warnings,
+            music_xml=notes,
+            additional_movement_files=additional_files,
         )
 
 
@@ -372,6 +452,7 @@ class OmrDraftManager:
                 return
             storage_key = score.storage_key
             filename = score.filename
+            score_id = score.id
             db.commit()
 
         try:
@@ -398,6 +479,8 @@ class OmrDraftManager:
 
         with self.database.session_factory() as db:
             # Use the same parent lock as approval and deletion when replacing the review candidate.
+            if db.get_bind().dialect.name == "sqlite":
+                db.execute(update(Score).where(Score.id == score_id).values(updated_at=Score.updated_at))
             score = db.scalar(
                 select(Score)
                 .join(OmrDraftJob, OmrDraftJob.score_id == Score.id)
@@ -409,6 +492,7 @@ class OmrDraftManager:
             job = db.get(OmrDraftJob, job_id)
             if job is None:
                 return
+            accepted = False
             if result.music_xml and len(result.music_xml) <= MAX_ACCOMPANIMENT_BYTES:
                 asset = ensure_accompaniment_row(db, job.score_id)
                 previous = db.get(OmrDraftJob, asset.draft_job_id) if asset.draft_job_id else None
@@ -416,8 +500,31 @@ class OmrDraftManager:
                     data = gzip.compress(result.music_xml, compresslevel=3, mtime=0)
                     asset.draft_job_id = job.id
                     asset.draft_xml = data
+                    accepted = True
+                    db.execute(
+                        update(OmrDraftJob)
+                        .where(
+                            OmrDraftJob.score_id == job.score_id,
+                            OmrDraftJob.additional_movement_files.is_not(None),
+                        )
+                        .values(additional_movement_files=None, updated_at=OmrDraftJob.updated_at)
+                        .execution_options(synchronize_session=False)
+                    )
             job.status = "succeeded"
             job.regions = result.regions
             job.warnings = result.warnings
             job.error = None
+            if accepted and result.additional_movement_files:
+                db.flush()
+                try:
+                    with db.begin_nested():
+                        job.additional_movement_files = result.additional_movement_files
+                        db.flush()
+                except (DataError, IntegrityError) as exc:
+                    if exc.connection_invalidated:
+                        raise
+                    job.warnings = [
+                        *result.warnings,
+                        "추가 악장 ZIP을 저장할 수 없어 첫 악장만 보관했습니다.",
+                    ]
             db.commit()

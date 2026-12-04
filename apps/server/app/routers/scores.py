@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
-from sqlalchemy import ColumnElement, Select, delete, or_, select, update
+from sqlalchemy import ColumnElement, Select, and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
@@ -440,6 +440,57 @@ def create_omr_draft(
     return omr_draft_out(job)
 
 
+def _current_movement_files(score_id: str, job_id: str) -> ColumnElement[bool]:
+    return and_(
+        OmrDraftJob.id == job_id,
+        OmrDraftJob.score_id == score_id,
+        OmrDraftJob.status == "succeeded",
+        OmrDraftJob.additional_movement_files.is_not(None),
+        select(ScoreAccompaniment.score_id)
+        .where(
+            ScoreAccompaniment.score_id == OmrDraftJob.score_id,
+            ScoreAccompaniment.draft_job_id == OmrDraftJob.id,
+            ScoreAccompaniment.draft_xml.is_not(None),
+        )
+        .exists(),
+    )
+
+
+def _review_draft_out(db: DbSession, job: OmrDraftJob, can_review: bool) -> OmrDraftOut:
+    result = omr_draft_out(job)
+    if can_review and job.status == "succeeded":
+        result.has_additional_movement_files = (
+            db.scalar(select(OmrDraftJob.id).where(_current_movement_files(job.score_id, job.id))) is not None
+        )
+    return result
+
+
+@router.get(
+    "/scores/{score_id}/omr-drafts/{job_id}/movement-files",
+    response_class=Response,
+    responses={200: {"content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+def download_additional_movement_files(
+    score_id: str, job_id: str, db: DbSession, user: CurrentUser
+) -> Response:
+    score, _ = require_score(db, user, score_id, "leader")
+    if score.upload_status != "ready":
+        raise HTTPException(status_code=404, detail="score not found")
+    data = db.scalar(
+        select(OmrDraftJob.additional_movement_files).where(_current_movement_files(score_id, job_id))
+    )
+    if data is None:
+        raise HTTPException(status_code=404, detail="no additional movement files for this draft")
+    return Response(
+        data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="additional-movements.zip"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @router.get("/scores/{score_id}/omr-drafts/latest", response_model=OmrDraftOut | None)
 def latest_omr_draft(score_id: str, db: DbSession, user: CurrentUser) -> OmrDraftOut | None:
     score, _ = require_score(db, user, score_id, "leader")
@@ -451,7 +502,7 @@ def latest_omr_draft(score_id: str, db: DbSession, user: CurrentUser) -> OmrDraf
         .order_by(OmrDraftJob.created_at.desc(), OmrDraftJob.id.desc())
         .limit(1)
     )
-    return omr_draft_out(job) if job else None
+    return _review_draft_out(db, job, True) if job else None
 
 
 @router.get("/omr-drafts/{job_id}", response_model=OmrDraftOut)
@@ -459,8 +510,8 @@ def get_omr_draft(job_id: str, db: DbSession, user: CurrentUser) -> OmrDraftOut:
     job = db.get(OmrDraftJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="OMR draft not found")
-    require_score(db, user, job.score_id)
-    return omr_draft_out(job)
+    score, member = require_score(db, user, job.score_id)
+    return _review_draft_out(db, job, score.upload_status == "ready" and member.role in {"owner", "leader"})
 
 
 @router.get("/scores/{score_id}/accompaniment/status", response_model=AccompanimentStatus)

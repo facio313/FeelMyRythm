@@ -780,6 +780,7 @@ class OmrDraftOut(ApiModel):
     status: OmrDraftStatus
     regions: list[MeasureRegion]
     warnings: list[str]
+    has_additional_movement_files: bool = False
     error: str | None
     created_at: datetime
     updated_at: datetime
