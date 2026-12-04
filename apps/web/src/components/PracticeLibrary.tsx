@@ -19,6 +19,8 @@ interface Props {
   onActiveVersionRenamed: () => void;
 }
 
+const PAGE_SIZE = 25;
+
 export function PracticeLibrary({
   scores,
   selectedId,
@@ -38,6 +40,7 @@ export function PracticeLibrary({
   const [groupFilter, setGroupFilter] = useState('');
   const [tagFilter, setTagFilter] = useState('');
   const [query, setQuery] = useState('');
+  const [pageIndex, setPageIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [editing, setEditing] = useState<{
@@ -74,6 +77,11 @@ export function PracticeLibrary({
     );
   });
 
+  const pageCount = Math.ceil(filtered.length / PAGE_SIZE);
+  const currentPage = Math.min(pageIndex, Math.max(0, pageCount - 1));
+  const firstIndex = currentPage * PAGE_SIZE;
+  const visibleVersions = filtered.slice(firstIndex, firstIndex + PAGE_SIZE);
+
   async function save(event: FormEvent) {
     event.preventDefault();
     if (busy || disabled || !canSave || !name.trim()) return;
@@ -93,6 +101,7 @@ export function PracticeLibrary({
         createdAt: new Date().toISOString(),
         ...snapshot(),
       });
+      setPageIndex(0);
       versions.reload();
       setNotice(`‘${name.trim()}’ 버전을 이 기기에 저장했습니다.`);
       setName('');
@@ -116,6 +125,7 @@ export function PracticeLibrary({
       setEditing(undefined);
       setGroupFilter('');
       setTagFilter('');
+      setPageIndex(0);
       setNotice('연습 버전의 이름과 분류를 저장했습니다.');
       if (editing.id === activeVersionId) onActiveVersionRenamed();
       versions.reload();
@@ -207,7 +217,10 @@ export function PracticeLibrary({
               type="search"
               value={query}
               placeholder="버전, 악보, 악기, 파트 또는 태그"
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPageIndex(0);
+              }}
             />
             {groups.length > 0 ? (
               <label className="fmr-field">
@@ -215,7 +228,10 @@ export function PracticeLibrary({
                 <select
                   className="fmr-input"
                   value={groupFilter}
-                  onChange={(e) => setGroupFilter(e.target.value)}
+                  onChange={(e) => {
+                    setGroupFilter(e.target.value);
+                    setPageIndex(0);
+                  }}
                 >
                   <option value="">모든 그룹</option>
                   {groups.map((value) => (
@@ -228,11 +244,31 @@ export function PracticeLibrary({
           <PracticeTagTabs
             tags={tagTabs}
             selected={activeTag}
-            onSelect={setTagFilter}
+            onSelect={(tag) => {
+              setTagFilter(tag);
+              setPageIndex(0);
+            }}
             label="연습 태그"
           >
+            {pageCount > 1 ? (
+              <nav className="cluster" aria-label="개인 연습 버전 결과 페이지">
+                <Button disabled={currentPage === 0} onClick={() => setPageIndex(currentPage - 1)}>
+                  이전 결과
+                </Button>
+                <span role="status">
+                  총 {filtered.length}개 중 {firstIndex + 1}–{firstIndex + visibleVersions.length}
+                  번째
+                </span>
+                <Button
+                  disabled={currentPage + 1 >= pageCount}
+                  onClick={() => setPageIndex(currentPage + 1)}
+                >
+                  다음 결과
+                </Button>
+              </nav>
+            ) : null}
             <ul className="practice-library__versions">
-              {filtered.map((item) => {
+              {visibleVersions.map((item) => {
                 const score = byScore.get(item.scoreId)!;
                 return (
                   <li key={item.id}>
