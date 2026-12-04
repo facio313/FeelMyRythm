@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import {
   AudioEnvironmentError,
@@ -66,9 +66,12 @@ function audioContextHarness(addModule: (url: string) => Promise<void>): {
   return { addModule: addModuleMock, close, context, createMediaStreamSource };
 }
 
+let createUrl: MockInstance<typeof URL.createObjectURL>;
+let revokeUrl: MockInstance<typeof URL.revokeObjectURL>;
+
 beforeEach(() => {
-  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:tuner-worklet');
-  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+  createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:tuner-worklet');
+  revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
   vi.stubGlobal(
     'AudioWorkletNode',
     class {
@@ -216,6 +219,111 @@ describe('YIN pitch detection', () => {
     expect(stopTrack).toHaveBeenCalledTimes(1);
   });
 
+  it('loads the identical built-in worklet offline when the blob module fails', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    const load = vi
+      .fn<(url: string) => Promise<void>>()
+      .mockRejectedValueOnce(new DOMException('Blob unavailable offline', 'AbortError'))
+      .mockResolvedValueOnce(undefined);
+    const audio = audioContextHarness(load);
+    const { stream, stopTrack } = mediaStreamHarness();
+    const getUserMedia = vi.fn(async () => stream);
+    const tuner = new TunerEngine({
+      contextFactory: () => audio.context,
+      mediaDevices: { getUserMedia },
+    });
+    await tuner.start();
+
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(load).toHaveBeenNthCalledWith(1, 'blob:tuner-worklet');
+    const blob = createUrl.mock.calls[0]?.[0];
+    if (!(blob instanceof Blob)) throw new Error('Expected the generated worklet blob');
+    expect(load.mock.calls[1]?.[0]).toBe(
+      `data:text/javascript;charset=utf-8,${encodeURIComponent(await blob.text())}`,
+    );
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    expect(audio.createMediaStreamSource).toHaveBeenCalledOnce();
+    expect(revokeUrl).toHaveBeenCalledExactlyOnceWith('blob:tuner-worklet');
+    expect(tuner.isRunning).toBe(true);
+    tuner.stop();
+    expect(stopTrack).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { onLine: true, errorName: 'AbortError', closed: false },
+    { onLine: undefined, errorName: 'AbortError', closed: false },
+    { onLine: false, errorName: 'SecurityError', closed: false },
+    { onLine: false, errorName: 'NotAllowedError', closed: false },
+    { onLine: false, errorName: 'AbortError', closed: true },
+  ])(
+    'preserves the blob failure for $errorName, onLine=$onLine, closed=$closed',
+    async ({ onLine, errorName, closed }) => {
+      vi.stubGlobal('navigator', { onLine });
+      const failure = new DOMException('Worklet unavailable', errorName);
+      const audio = audioContextHarness(async () => {
+        throw failure;
+      });
+      if (closed) Object.defineProperty(audio.context, 'state', { value: 'closed' });
+      const { stream, stopTrack } = mediaStreamHarness();
+      const tuner = new TunerEngine({
+        context: audio.context,
+        mediaDevices: { getUserMedia: async () => stream },
+      });
+      await expect(tuner.start()).rejects.toMatchObject({
+        code: 'tuner-start-failed',
+        cause: failure,
+      });
+      expect(audio.addModule).toHaveBeenCalledOnce();
+      expect(audio.createMediaStreamSource).not.toHaveBeenCalled();
+      expect(stopTrack).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('releases the microphone and owned context if offline module loading also fails', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    const blocked = new DOMException('Inline module denied', 'SecurityError');
+    const load = vi
+      .fn<(url: string) => Promise<void>>()
+      .mockRejectedValueOnce(new DOMException('Blob unavailable', 'AbortError'))
+      .mockRejectedValueOnce(blocked);
+    const audio = audioContextHarness(load);
+    const { stream, stopTrack } = mediaStreamHarness();
+    const tuner = new TunerEngine({
+      contextFactory: () => audio.context,
+      mediaDevices: { getUserMedia: async () => stream },
+    });
+
+    await expect(tuner.start()).rejects.toMatchObject({
+      code: 'tuner-start-failed',
+      cause: blocked,
+    });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(revokeUrl).toHaveBeenCalledOnce();
+    expect(audio.createMediaStreamSource).not.toHaveBeenCalled();
+    expect(stopTrack).toHaveBeenCalledOnce();
+    expect(audio.close).toHaveBeenCalledOnce();
+  });
+
+  it('does not load either module URL when microphone permission is denied offline', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    const failure = new DOMException('Microphone denied', 'NotAllowedError');
+    const audio = audioContextHarness(async () => undefined);
+    const tuner = new TunerEngine({
+      contextFactory: () => audio.context,
+      mediaDevices: {
+        getUserMedia: async () => {
+          throw failure;
+        },
+      },
+    });
+    await expect(tuner.start()).rejects.toMatchObject({
+      code: 'tuner-start-failed',
+      cause: failure,
+    });
+    expect(audio.addModule).not.toHaveBeenCalled();
+    expect(audio.close).toHaveBeenCalledOnce();
+  });
+
   it('stops a microphone stream that resolves after stop during start', async () => {
     const microphone = deferred<MediaStream>();
     const { stopTrack, stream } = mediaStreamHarness();
@@ -270,25 +378,37 @@ describe('YIN pitch detection', () => {
     expect(tuner.processFrame(sine(330), 48_000)?.midi).toBe(64);
   });
 
-  it('does not build a graph after stop while the worklet module is loading', async () => {
-    const moduleLoad = deferred<void>();
-    const { stopTrack, stream } = mediaStreamHarness();
-    const audio = audioContextHarness(() => moduleLoad.promise);
-    const getUserMedia = vi.fn(async () => stream);
-    const tuner = new TunerEngine({
-      contextFactory: () => audio.context,
-      mediaDevices: { getUserMedia },
-    });
+  it.each(['blob success', 'blob failure', 'inline success'])(
+    'keeps a stopped input cancelled after a delayed %s',
+    async (outcome) => {
+      vi.stubGlobal('navigator', { onLine: false });
+      const moduleLoad = deferred<void>();
+      const { stopTrack, stream } = mediaStreamHarness();
+      const load = vi.fn(() => moduleLoad.promise);
+      if (outcome === 'inline success')
+        load.mockRejectedValueOnce(new DOMException('Blob unavailable', 'AbortError'));
+      const expectedLoads = outcome === 'inline success' ? 2 : 1;
+      const audio = audioContextHarness(load);
+      const getUserMedia = vi.fn(async () => stream);
+      const tuner = new TunerEngine({
+        contextFactory: () => audio.context,
+        mediaDevices: { getUserMedia },
+      });
 
-    const start = tuner.start();
-    await vi.waitFor(() => expect(audio.addModule).toHaveBeenCalledTimes(1));
-    tuner.stop();
-    moduleLoad.resolve();
-    await expect(start).resolves.toBeUndefined();
+      const start = tuner.start();
+      await vi.waitFor(() => expect(audio.addModule).toHaveBeenCalledTimes(expectedLoads));
+      tuner.stop();
+      if (outcome === 'blob failure')
+        moduleLoad.reject(new DOMException('Blob unavailable', 'AbortError'));
+      else moduleLoad.resolve();
+      await expect(start).resolves.toBeUndefined();
 
-    expect(stopTrack).toHaveBeenCalledTimes(1);
-    expect(audio.createMediaStreamSource).not.toHaveBeenCalled();
-    expect(audio.close).toHaveBeenCalledTimes(1);
-    expect(tuner.isRunning).toBe(false);
-  });
+      expect(audio.addModule).toHaveBeenCalledTimes(expectedLoads);
+      expect(revokeUrl).toHaveBeenCalledOnce();
+      expect(stopTrack).toHaveBeenCalledTimes(1);
+      expect(audio.createMediaStreamSource).not.toHaveBeenCalled();
+      expect(audio.close).toHaveBeenCalledTimes(1);
+      expect(tuner.isRunning).toBe(false);
+    },
+  );
 });

@@ -376,13 +376,26 @@ export class TunerEngine {
       const stride = Math.max(1, Math.ceil(context.sampleRate / 48_000));
       const analysisRate = context.sampleRate / stride;
       const processorName = `feelmyrythm-tuner-${++tunerProcessorSequence}`;
+      const processorSource = workletSource(processorName, this.windowSize, this.hopSize, stride);
       const sourceUrl = URL.createObjectURL(
-        new Blob([workletSource(processorName, this.windowSize, this.hopSize, stride)], {
-          type: 'application/javascript',
-        }),
+        new Blob([processorSource], { type: 'application/javascript' }),
       );
       try {
         await context.audioWorklet.addModule(sourceUrl);
+      } catch (error) {
+        if (generation !== this.lifecycleGeneration) return;
+        if (
+          globalThis.navigator?.onLine !== false ||
+          context.state === 'closed' ||
+          (error instanceof Error &&
+            (error.name === 'SecurityError' || error.name === 'NotAllowedError'))
+        ) {
+          throw error;
+        }
+        // Offline WebKit can reject a local blob URL while accepting the same inline module.
+        await context.audioWorklet.addModule(
+          `data:text/javascript;charset=utf-8,${encodeURIComponent(processorSource)}`,
+        );
       } finally {
         URL.revokeObjectURL(sourceUrl);
       }
