@@ -174,6 +174,25 @@ class GroupOut(ApiModel):
     updated_at: datetime
 
 
+class GroupPracticeLibraryEntry(ApiModel):
+    id: str
+    name: str
+    project_name: str
+    repertoire_id: str
+    repertoire_title: str
+    score_id: str
+    score_filename: str
+    kind: Literal["full", "part"]
+    instrument: str
+    selected_part_ids: list[str]
+
+
+class GroupPracticeLibraryPage(ApiModel):
+    group_name: str
+    versions: list[GroupPracticeLibraryEntry]
+    next_cursor: str | None
+
+
 class GroupMemberCreate(ApiModel):
     email: EmailStr
     role: Literal["leader", "member"] = "member"
@@ -707,6 +726,10 @@ class AccompanimentStatus(ApiModel):
 class AccompanimentOut(ApiModel):
     job_id: str
     music_xml: str
+    source_kind: Literal["omr", "file"] = Field(
+        default_factory=lambda: "omr", exclude_if=lambda kind: kind == "omr"
+    )
+    file_name: str | None = Field(default=None, max_length=255, exclude_if=lambda name: name is None)
     trim_measure_overruns: bool = Field(default_factory=bool, exclude_if=lambda trimmed: not trimmed)
     review_messages: list[str] = Field(default_factory=list, exclude_if=lambda messages: not messages)
 
@@ -1231,6 +1254,18 @@ class ServerEnvelope(ApiModel):
     payload: dict[str, Any]
 
 
+class PracticeLoop(ApiModel):
+    start_measure: int = Field(ge=1, strict=True)
+    end_measure: int = Field(ge=1, strict=True)
+    times: int = Field(ge=1, le=8, strict=True)
+
+    @model_validator(mode="after")
+    def ordered_range(self) -> PracticeLoop:
+        if self.end_measure < self.start_measure:
+            raise ValueError("loop end must be at or after loop start")
+        return self
+
+
 class SharedPracticeVersionCreate(ApiModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     tempo_map_revision: int = Field(ge=1)
@@ -1239,6 +1274,7 @@ class SharedPracticeVersionCreate(ApiModel):
     start_measure: int = Field(ge=1)
     with_count_in: bool
     practice_speed_percent: int = Field(default=100, ge=25, le=100, strict=True)
+    practice_loop: PracticeLoop | None = None
     selected_part_ids: list[Annotated[str, StringConstraints(min_length=1, max_length=256)]] = Field(
         max_length=256
     )
@@ -1246,6 +1282,8 @@ class SharedPracticeVersionCreate(ApiModel):
 
     @model_validator(mode="after")
     def unique_parts(self) -> SharedPracticeVersionCreate:
+        if self.practice_loop and self.start_measure != self.practice_loop.start_measure:
+            raise ValueError("start measure must match the practice loop start")
         if len(set(self.selected_part_ids)) != len(self.selected_part_ids):
             raise ValueError("selected parts must be unique")
         return self
@@ -1259,6 +1297,7 @@ class SharedPracticeVersionSummary(ApiModel):
     start_measure: int
     with_count_in: bool
     practice_speed_percent: int = Field(ge=25, le=100)
+    practice_loop: PracticeLoop | None = None
     created_at: datetime
 
 

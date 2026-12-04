@@ -104,7 +104,7 @@ export class WebAudioEngine implements AudioEngine {
     source.start(actualStartTime);
   }
 
-  scheduleTone(atAudioTime: number, durationSec: number, midi: number): void {
+  scheduleTone(atAudioTime: number, durationSec: number, midi: number, velocity = 90): void {
     const context = this.context;
     if (!this.started || !context || !this.gain) {
       throw new AudioEnvironmentError(
@@ -115,19 +115,22 @@ export class WebAudioEngine implements AudioEngine {
     assertFiniteNumber(atAudioTime, 'atAudioTime');
     assertFiniteNumber(durationSec, 'durationSec');
     assertFiniteNumber(midi, 'midi');
+    if (!Number.isInteger(velocity) || velocity < 0 || velocity > 127)
+      throw new RangeError('Invalid note velocity.');
     if (midi < 0 || midi > 127 || durationSec <= 0)
       throw new RangeError('Invalid accompaniment note.');
     const start = Math.max(context.currentTime, atAudioTime);
     const end = atAudioTime + durationSec;
-    if (start >= end) return;
+    if (start >= end || velocity === 0) return;
     const oscillator = context.createOscillator();
     oscillator.type = 'triangle';
     oscillator.frequency.value = 440 * 2 ** ((midi - 69) / 12);
     const envelope = context.createGain();
     const length = end - start;
     envelope.gain.setValueAtTime(0, start);
-    envelope.gain.linearRampToValueAtTime(0.08, start + Math.min(0.008, length / 3));
-    envelope.gain.setValueAtTime(0.08, end - Math.min(0.035, length / 3));
+    const peakGain = (0.08 * velocity) / 90;
+    envelope.gain.linearRampToValueAtTime(peakGain, start + Math.min(0.008, length / 3));
+    envelope.gain.setValueAtTime(peakGain, end - Math.min(0.035, length / 3));
     envelope.gain.linearRampToValueAtTime(0, end);
     oscillator.connect(envelope);
     envelope.connect(this.gain);

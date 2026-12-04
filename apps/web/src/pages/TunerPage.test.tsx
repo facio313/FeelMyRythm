@@ -27,6 +27,19 @@ vi.mock('@feelmyrythm/audio', () => ({
 
 import { TunerPage } from './TunerPage';
 
+const concertA: TunerReading = {
+  a4: 440,
+  cents: 0,
+  clarity: 0.98,
+  frequency: 440,
+  midi: 69,
+  name: 'A',
+  octave: 4,
+  periodSamples: 109,
+  rms: 0.1,
+  timestampMs: 0,
+};
+
 describe('TunerPage accessibility', () => {
   beforeEach(() => {
     tunerEngine.setA4.mockReset();
@@ -44,6 +57,7 @@ describe('TunerPage accessibility', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   it('only shows a measurement during a signal and describes how to tune without relying on color', async () => {
@@ -51,38 +65,70 @@ describe('TunerPage accessibility', () => {
     expect(screen.queryByRole('meter')).not.toBeInTheDocument();
     expect(container.querySelector('.tuner-needle')).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
-    expect(screen.getByText('한 음을 길게 연주하세요')).toBeInTheDocument();
-    const value: TunerReading = {
-      a4: 440,
-      cents: 0,
-      clarity: 0.98,
-      frequency: 440,
-      midi: 69,
-      name: 'A',
-      octave: 4,
-      periodSamples: 109,
-      rms: 0.1,
-      timestampMs: 0,
-    };
+    expect(container.querySelector('.tuner-reading strong')).toHaveTextContent(
+      '한 음을 길게 연주하세요',
+    );
     for (const [cents, expected] of [
       [-5, '조금 높이세요'],
       [-3, '음정이 맞아요'],
       [3, '음정이 맞아요'],
       [5, '조금 낮추세요'],
     ] as const) {
-      act(() => tunerEngine.onReading?.({ ...value, cents }));
+      act(() => tunerEngine.onReading?.({ ...concertA, cents }));
       expect(screen.getByRole('meter')).toHaveAttribute('aria-valuenow', String(cents));
-      expect(screen.getByRole('status', { name: '조율 안내' })).toHaveTextContent(expected);
+      expect(container.querySelector('.tuner-reading strong')).toHaveTextContent(expected);
     }
     act(() => tunerEngine.onReading?.(null));
     expect(screen.queryByRole('meter')).not.toBeInTheDocument();
     expect(container.querySelector('.tuner-needle')).toBeNull();
   });
 
-  it('keeps a selected open string as the reference when the nearest chromatic note changes', async () => {
-    render(<TunerPage />);
+  it('announces sustained direction changes without queuing cents, brief silence or threshold crossings', async () => {
+    vi.useFakeTimers();
+    const { container } = render(<TunerPage />);
+    const live = screen.getByRole('status', { name: '조율 안내' });
+    const advance = (ms: number) =>
+      act(() => {
+        vi.advanceTimersByTime(ms);
+      });
+    const measure = (cents: number) => act(() => tunerEngine.onReading?.({ ...concertA, cents }));
     await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
-    fireEvent.change(screen.getByRole('combobox', { name: '목표음' }), {
+    expect(live).toHaveTextContent('한 음을 길게 연주하세요');
+    measure(1);
+    advance(500);
+    expect(live).toHaveTextContent('A4 기준. 음정이 맞아요');
+    for (const cents of [4.5, 1.5, 4.5, 1.5, 4.5, 1.5]) {
+      measure(cents);
+      advance(200);
+      expect(live).toHaveTextContent('A4 기준. 음정이 맞아요');
+    }
+    act(() => tunerEngine.onReading?.(null));
+    advance(200);
+    expect(live).toHaveTextContent('A4 기준. 음정이 맞아요');
+    measure(-8);
+    advance(499);
+    expect(container.querySelector('.tuner-reading strong')).toHaveTextContent('조금 높이세요');
+    expect(live).toHaveTextContent('음정이 맞아요');
+    advance(1);
+    expect(live).toHaveTextContent('A4 기준. 조금 높이세요');
+    measure(-8.5);
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A4 기준 -8.5센트');
+    measure(20);
+    advance(1499);
+    expect(live).toHaveTextContent('조금 높이세요');
+    advance(1);
+    expect(live).toHaveTextContent('A4 기준. 조금 낮추세요');
+    measure(0);
+    fireEvent.click(screen.getByRole('button', { name: '마이크 끄기' }));
+    expect(live).toHaveTextContent('튜닝 시작을 누르세요');
+    advance(1500);
+    expect(live).toHaveTextContent('튜닝 시작을 누르세요');
+  });
+
+  it('keeps a selected open string as the reference when the nearest chromatic note changes', async () => {
+    const { container } = render(<TunerPage />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    fireEvent.change(screen.getByRole('combobox', { name: '목표음 (실제 울리는 음)' }), {
       target: { value: '바이올린-A4' },
     });
     act(() =>
@@ -100,12 +146,12 @@ describe('TunerPage accessibility', () => {
       }),
     );
     expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A4 기준 +52.0센트');
-    expect(screen.getByRole('status', { name: '조율 안내' })).toHaveTextContent('조금 낮추세요');
-    fireEvent.change(screen.getByRole('combobox', { name: '목표음' }), {
+    expect(container.querySelector('.tuner-reading strong')).toHaveTextContent('조금 낮추세요');
+    fireEvent.change(screen.getByRole('combobox', { name: '목표음 (실제 울리는 음)' }), {
       target: { value: 'auto' },
     });
     expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A♯4 기준 -48.0센트');
-    expect(screen.getByRole('status', { name: '조율 안내' })).toHaveTextContent('조금 높이세요');
+    expect(container.querySelector('.tuner-reading strong')).toHaveTextContent('조금 높이세요');
     fireEvent.click(screen.getByRole('radio', { name: '442' }));
     expect(screen.queryByRole('meter')).not.toBeInTheDocument();
   });

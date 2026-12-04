@@ -322,6 +322,23 @@ export interface paths {
         patch: operations["update_member_api_groups__group_id__members__member_id__patch"];
         trace?: never;
     };
+    "/api/groups/{group_id}/practice-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Group Versions */
+        get: operations["list_group_versions_api_groups__group_id__practice_versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/groups/{group_id}/projects": {
         parameters: {
             query?: never;
@@ -761,6 +778,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/scores/{score_id}/accompaniment/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Share Companion File */
+        put: operations["share_companion_file_api_scores__score_id__accompaniment_file_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scores/{score_id}/accompaniment/status": {
         parameters: {
             query?: never;
@@ -1007,12 +1041,19 @@ export interface components {
         };
         /** AccompanimentOut */
         AccompanimentOut: {
+            /** Filename */
+            fileName?: string | null;
             /** Jobid */
             jobId: string;
             /** Musicxml */
             musicXml: string;
             /** Reviewmessages */
             reviewMessages?: string[];
+            /**
+             * Sourcekind
+             * @enum {string}
+             */
+            sourceKind?: "omr" | "file";
             /** Trimmeasureoverruns */
             trimMeasureOverruns?: boolean;
         };
@@ -1437,6 +1478,41 @@ export interface components {
              */
             updatedAt: string;
         };
+        /** GroupPracticeLibraryEntry */
+        GroupPracticeLibraryEntry: {
+            /** Id */
+            id: string;
+            /** Instrument */
+            instrument: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "full" | "part";
+            /** Name */
+            name: string;
+            /** Projectname */
+            projectName: string;
+            /** Repertoireid */
+            repertoireId: string;
+            /** Repertoiretitle */
+            repertoireTitle: string;
+            /** Scorefilename */
+            scoreFilename: string;
+            /** Scoreid */
+            scoreId: string;
+            /** Selectedpartids */
+            selectedPartIds: string[];
+        };
+        /** GroupPracticeLibraryPage */
+        GroupPracticeLibraryPage: {
+            /** Groupname */
+            groupName: string;
+            /** Nextcursor */
+            nextCursor: string | null;
+            /** Versions */
+            versions: components["schemas"]["GroupPracticeLibraryEntry"][];
+        };
         /** GroupUpdate */
         GroupUpdate: {
             /** Description */
@@ -1806,6 +1882,15 @@ export interface components {
             anchors?: components["schemas"]["LogAnchor"][] | null;
             /** Content */
             content?: string | null;
+        };
+        /** PracticeLoop */
+        PracticeLoop: {
+            /** Endmeasure */
+            endMeasure: number;
+            /** Startmeasure */
+            startMeasure: number;
+            /** Times */
+            times: number;
         };
         /** PracticeSessionOut */
         PracticeSessionOut: {
@@ -2232,6 +2317,7 @@ export interface components {
             expectedMeasureMapRevision: number;
             /** Name */
             name: string;
+            practiceLoop?: components["schemas"]["PracticeLoop"] | null;
             /**
              * Practicespeedpercent
              * @default 100
@@ -2261,6 +2347,7 @@ export interface components {
             measureMap: components["schemas"]["MeasureMapOut"] | null;
             /** Name */
             name: string;
+            practiceLoop?: components["schemas"]["PracticeLoop"] | null;
             /** Practicespeedpercent */
             practiceSpeedPercent: number;
             /** Scoreid */
@@ -2285,6 +2372,7 @@ export interface components {
             id: string;
             /** Name */
             name: string;
+            practiceLoop?: components["schemas"]["PracticeLoop"] | null;
             /** Practicespeedpercent */
             practiceSpeedPercent: number;
             /** Scoreid */
@@ -3631,6 +3719,41 @@ export interface operations {
             };
         };
     };
+    list_group_versions_api_groups__group_id__practice_versions_get: {
+        parameters: {
+            query?: {
+                q?: string;
+                kind?: ("full" | "part") | null;
+                cursor?: string | null;
+            };
+            header?: never;
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupPracticeLibraryPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_projects_api_groups__group_id__projects_get: {
         parameters: {
             query?: never;
@@ -4852,6 +4975,44 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    share_companion_file_api_scores__score_id__accompaniment_file_put: {
+        parameters: {
+            query: {
+                filename: string;
+                expectedApprovedJobId?: string | null;
+            };
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/vnd.recordare.musicxml+xml": string;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccompanimentStatus"];
+                };
             };
             /** @description Validation Error */
             422: {

@@ -10,6 +10,7 @@ import type {
   LocateResult,
   MeasureExpression,
   PerformanceTimeline,
+  PracticeLoop,
   RepeatDirective,
   TempoMap,
   TempoSection,
@@ -18,6 +19,7 @@ import type {
 import { assertValidTempoMap, beatsPerMeasure, noteValueInQuarterNotes } from './validation.js';
 
 const DEFAULT_MAX_ENTRIES = 100_000;
+const MAX_PRACTICE_CLICKS = 250_000;
 const TIME_EPSILON_SEC = 1e-9;
 
 export function tempoAtMeasureStart(map: TempoMap, measure: number): number {
@@ -250,6 +252,67 @@ function sectionForMeasure(map: TempoMap, measure: number): TempoSection {
   throw new TimelineExpansionError(`No tempo section covers measure ${String(measure)}`);
 }
 
+/** Take the first start-to-end passage, retaining only visits inside the written bounds. */
+function selectPracticeRoute(route: number[], loop: PracticeLoop, totalMeasures: number): number[] {
+  const { startMeasure, endMeasure, times } = loop;
+  if (
+    !Number.isInteger(startMeasure) ||
+    !Number.isInteger(endMeasure) ||
+    startMeasure < 1 ||
+    endMeasure < startMeasure ||
+    endMeasure > totalMeasures
+  ) {
+    throw new RangeError('Practice range must be an inclusive interval within the score');
+  }
+  if (!Number.isInteger(times) || times < 1 || times > 8) {
+    throw new RangeError('Practice repetitions must be an integer from 1 to 8');
+  }
+  const start = route.indexOf(startMeasure);
+  const end = start === -1 ? -1 : route.indexOf(endMeasure, start);
+  if (end === -1) {
+    throw new TimelineExpansionError(
+      'The score does not visit the selected practice boundaries in order',
+    );
+  }
+  return route
+    .slice(start, end + 1)
+    .filter((measure) => measure >= startMeasure && measure <= endMeasure);
+}
+
+function measurePolicies(section: TempoSection, measure: number, expression?: MeasureExpression) {
+  return expression ?? (measure === section.endMeasure ? section : undefined);
+}
+
+// Count the actual clicks before allocating beat objects, including reentry cues across loop boundaries.
+function checkPracticeSize(
+  map: TempoMap,
+  route: number[],
+  plays: number,
+  expressions: ReadonlyMap<number, MeasureExpression>,
+) {
+  const length = route.length * plays;
+  const startSection = sectionForMeasure(map, route[0]!);
+  let clicks = map.countIn.measures * Math.round(beatsPerMeasure(startSection));
+  for (let i = 0; i < length; i++) {
+    const measure = route[i % route.length]!;
+    const section = sectionForMeasure(map, measure);
+    const policies = measurePolicies(section, measure, expressions.get(measure));
+    const primary =
+      measure === 1 && map.anacrusis ? map.anacrusis.beats : Math.round(beatsPerMeasure(section));
+    const subdivision = section.subdivision ?? 1;
+    clicks += primary * subdivision - (policies?.fermata ? subdivision - 1 : 0);
+    if (i + 1 < length && policies?.breath?.countIn) {
+      const nextSection = sectionForMeasure(map, route[(i + 1) % route.length]!);
+      clicks += map.countIn.measures * Math.round(beatsPerMeasure(nextSection));
+    }
+    if (clicks > MAX_PRACTICE_CLICKS) {
+      throw new TimelineExpansionError(
+        `Practice range exceeds ${String(MAX_PRACTICE_CLICKS)} clicks`,
+      );
+    }
+  }
+}
+
 function createSectionTimings(map: TempoMap): Map<string, SectionTiming> {
   const timings = new Map<string, SectionTiming>();
   for (const section of map.sections) {
@@ -325,11 +388,7 @@ function resolveMeasureTiming(
   }
 
   const fullBeatCount = Math.round(beatsPerMeasure(section));
-  const fermata = expression
-    ? expression.fermata
-    : measureNumber === section.endMeasure
-      ? section.fermata
-      : undefined;
+  const fermata = measurePolicies(section, measureNumber, expression)?.fermata;
   const heldBeat = (fermata?.beat ?? fullBeatCount) - 1 - measureTiming.nominalBeatStart;
   const heldScoreBeat = measureTiming.beatOffset + heldBeat;
   const extraDuration = fermata
@@ -464,19 +523,27 @@ export function expandTimeline(
   }
 
   const repeatRoute = buildRepeatRoute(map, maxEntries);
-  const route = applyNavigation(map, repeatRoute, maxEntries);
+  const scoreRoute = applyNavigation(map, repeatRoute, maxEntries);
+  const loop = options.practiceLoop;
+  const route = loop ? selectPracticeRoute(scoreRoute, loop, map.totalMeasures) : scoreRoute;
+  const visits = route.length * (loop?.times ?? 1);
+  if (visits > maxEntries) {
+    throw new TimelineExpansionError(`Practice range exceeds maxEntries (${String(maxEntries)})`);
+  }
   if (route.length === 0) {
     throw new TimelineExpansionError('TempoMap expands to an empty performance timeline');
   }
 
+  const expressions = new Map((map.measureExpressions ?? []).map((item) => [item.measure, item]));
+  if (loop) checkPracticeSize(map, route, loop.times, expressions);
   const sectionTimings = createSectionTimings(map);
   const tempoPlan = compileMeasureTempos(map, beatsPerMeasure);
-  const expressions = new Map((map.measureExpressions ?? []).map((item) => [item.measure, item]));
   const passes = new Map<number, number>();
   const entries: TimelineMeasure[] = [];
   let timelineTime = 0;
 
-  for (const [routeIndex, measureNumber] of route.entries()) {
+  for (let routeIndex = 0; routeIndex < visits; routeIndex++) {
+    const measureNumber = route[routeIndex % route.length]!;
     const pass = (passes.get(measureNumber) ?? 0) + 1;
     passes.set(measureNumber, pass);
     const { entry, durationSec } = createTimelineMeasure(
@@ -488,19 +555,17 @@ export function expandTimeline(
       tempoPlan,
       expressions.get(measureNumber),
     );
+    if (loop) entry.practiceIteration = 1 + Math.floor(routeIndex / route.length);
     entries.push(entry);
     timelineTime += durationSec;
     const section = sectionForMeasure(map, measureNumber);
     const expression = expressions.get(measureNumber);
-    const breath = expression
-      ? expression.breath
-      : measureNumber === section.endMeasure
-        ? section.breath
-        : undefined;
+    const breath = measurePolicies(section, measureNumber, expression)?.breath;
     if (breath) {
       entry.breath = { startTimeSec: timelineTime, endTimeSec: timelineTime + breath.durationSec };
       timelineTime += breath.durationSec;
-      const nextMeasure = route[routeIndex + 1];
+      const nextMeasure =
+        routeIndex + 1 < visits ? route[(routeIndex + 1) % route.length] : undefined;
       if (breath.countIn && nextMeasure !== undefined) {
         const nextSection = sectionForMeasure(map, nextMeasure);
         const beatCount = Math.round(beatsPerMeasure(nextSection));
@@ -577,10 +642,16 @@ export function seekPoint(timeline: PerformanceTimeline, measure: number, pass?:
   return entry.startTimeSec;
 }
 
-export function buildCountIn(map: TempoMap, fromTimeSec: number): Beat[] {
+export function buildCountIn(
+  map: TempoMap,
+  fromTimeSec: number,
+  activeTimeline?: PerformanceTimeline,
+): Beat[] {
   assertValidTempoMap(map);
   if (!Number.isFinite(fromTimeSec)) throw new RangeError('fromTimeSec must be finite');
-  const timeline = expandTimeline(map);
+  const timeline = activeTimeline ?? expandTimeline(map);
+  if (timeline.tempoMapRevision !== map.revision)
+    throw new RangeError('Count-in timeline revision does not match the tempo map');
   const anchor = timeline.entries.find(
     (entry) => Math.abs(entry.startTimeSec - fromTimeSec) <= TIME_EPSILON_SEC,
   );

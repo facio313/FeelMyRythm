@@ -188,7 +188,7 @@ async function renderJoinedSession(snapshot = joinedSnapshot()) {
       </Routes>
     </MemoryRouter>,
   );
-  await screen.findByText('동기화됨');
+  await screen.findByText('방 연결됨');
   return view;
 }
 
@@ -245,6 +245,24 @@ describe('session device status', () => {
     vi.unstubAllGlobals();
   });
 
+  it('shows a per-sample path interval and waits for new measurements after reconnect', async () => {
+    const snapshot = joinedSnapshot();
+    snapshot.rttMs = Number.POSITIVE_INFINITY;
+    await renderJoinedSession(snapshot);
+    fireEvent.click(screen.getByText(/^연결 정보/));
+    expect(screen.getByText(/왕복 측정을 기다리는 중/)).toBeVisible();
+    expect(screen.queryByText(/중간 추정값 기준/)).toBeNull();
+    act(() => roomState.listener?.({ ...snapshot, rttMs: 173.01 }));
+    expect(screen.getByText(/최근 채택한 왕복 시간/)).toHaveTextContent('173.0 ms');
+    expect(screen.getByText(/중간 추정값 기준/)).toHaveTextContent('±86.6 ms');
+    expect(screen.getByText(/오디오 출력 지연도/)).toBeVisible();
+    act(() =>
+      roomState.listener?.({ ...snapshot, rttMs: 173.01, connectionState: 'reconnecting' }),
+    );
+    expect(screen.getByText(/왕복 측정을 기다리는 중/)).toBeVisible();
+    expect(screen.queryByText(/중간 추정값 기준/)).toBeNull();
+  });
+
   it('reports a detected Bluetooth output to the room client', () => {
     expect(hasDetectedBluetooth({ getItem: () => 'true' })).toBe(true);
     expect(hasDetectedBluetooth({ getItem: () => 'false' })).toBe(false);
@@ -265,7 +283,7 @@ describe('session device status', () => {
     });
     expect(describeRoomConnection('connecting').label).toBe('세션 인증 중');
     expect(describeRoomConnection('authenticating').label).toBe('인증 갱신 중');
-    expect(describeRoomConnection('joined')).toEqual({ label: '동기화됨', tone: 'success' });
+    expect(describeRoomConnection('joined')).toEqual({ label: '방 연결됨', tone: 'success' });
     expect(describeRoomConnection('reconnecting').label).toBe('재연결 중');
     expect(describeRoomConnection('offline')).toEqual({ label: '오프라인', tone: 'danger' });
     expect(describeRoomConnection('closed')).toEqual({ label: '연결 종료됨', tone: 'danger' });
@@ -584,6 +602,28 @@ describe('session device status', () => {
       expect(metronome.prepareAudio).toHaveBeenCalledOnce();
     },
   );
+
+  it('prepares audio on late join but waits for a measured clock before scheduling', async () => {
+    const snapshot = joinedSnapshot('member');
+    snapshot.offsetMs = Number.NaN;
+    snapshot.rttMs = Number.POSITIVE_INFINITY;
+    snapshot.transport = {
+      ...snapshot.transport!,
+      status: 'playing',
+      anchor: { measure: 2, pass: 1 },
+      serverStartTime: 500_000,
+    };
+    await renderJoinedSession(snapshot);
+    fireEvent.click(screen.getByRole('button', { name: '소리 켜고 합류' }));
+    await waitFor(() => expect(metronome.prepareAudio).toHaveBeenCalledOnce());
+    expect(metronome.startSynchronized).not.toHaveBeenCalled();
+    act(() => roomState.listener?.({ ...snapshot, offsetMs: 0, rttMs: 10 }));
+    await waitFor(() =>
+      expect(metronome.startSynchronized).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ serverOffsetMs: 0 }),
+      ),
+    );
+  });
 
   it.each([0, 12])(
     'waits for the late participant audio gesture before scheduling transport at %dms offset',

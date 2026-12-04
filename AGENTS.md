@@ -165,6 +165,8 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - 마디의 `tempoChange.type`은 `rit|accel|aTempo`다. rit./accel.의 optional `endMeasure`는 생략하면 해당 마디, 명시하면 시작 이상·전체 마디 이하이며 포함 범위끼리 겹칠 수 없다. 해당 범위의 tempo 지시가 없는 페르마타·쉼표 record는 허용한다. 변화가 구간 경계를 지나도 우선하며, 도착 BPM은 범위 종료 뒤 시작되는 다음 구간 또는 다음 마디 템포 지시까지 유지한다. 방향 검증은 앞선 지시·구간 기준·못갖춘마디를 반영한 실제 시작 BPM을 쓴다. 서버와 코어는 구간 변화의 시작 BPM을 계산할 때 같은 연산 순서를 사용해 경계값의 저장·재생 판정을 일치시킨다. `aTempo`는 해당 마디 첫 박부터 `targetBpm`을 즉시 적용하며 `endMeasure`를 두지 않는다. 기존 section 템포 설정은 기본값으로 유지한다.
 - `fermata.extraBeats`는 0 초과 16 이하의 추가 박 길이이고 optional `beat`는 해당 마디에 실제 존재하는 1부터 시작하는 본박 번호다. 생략하면 마지막 본박이며 못갖춘마디에서는 실제 연주하는 뒤쪽 박 번호만 허용한다. 지정 본박의 원래 길이를 `extraBeats`배만큼 더하고 그 본박의 분할 클릭을 생략한다. `breath.durationSec`는 0 초과 300 이하의 마디 뒤 무음 초이고 `countIn`은 필수 boolean이다. 소수와 `false`를 저장·직렬화에서 보존한다.
 - 마디별 표현은 반복·이동 후 해당 마디를 방문할 때마다 적용한다. 쉼표의 무음 시간이 끝나면 자동 재개하며, 그 쉼표의 `countIn`이 켜져 있으면 실제 다음 연주 마디의 박자·템포로 맵의 `countIn.measures`만큼 예비박을 먼저 넣는다. 마지막 연주 항목에는 페르마타·무음 꼬리를 유지하되 재진입 예비박은 만들지 않는다. 모든 시간은 공용 코어 타임라인에 포함하며 별도 수동 재개 명령·WS transport·DB migration을 추가하지 않는다.
+- 악보 반주의 수치 강약은 MusicXML 100%=MIDI 90을 따른다. 동일 파트에서 실제 음표 시작 시각 순으로 지시를 적용하고 음표별 값은 해당 음만 덮어쓴다. 웹 출력은 기존 기본 음량을 유지하며 0이면 발음을 생략한다.
+- 개인·그룹 연습 버전은 optional `practiceLoop = { startMeasure, endMeasure, times }`를 저장한다. 독립 악보에서만 재생하며 두 경계는 템포맵 안의 마디 번호, 횟수는 1~8 정수다. 범위가 있으면 버전의 시작 마디와 구간 시작이 같아야 한다. 구형 버전은 전체 악보 흐름으로 연다. 코어의 마디별 반복 회차는 `practiceIteration`, 누적 마디 방문은 `pass`다.
 - 동기 룸은 생성 시 템포맵 revision을 고정하고, 모든 참가자는 그 정확한 revision을 내려받아 로컬에서 같은 타임라인을 전개한다. 세션 안의 악보는 route를 유지한 채 같은 map·position·frame source를 받아 표시하며 독립 오디오 엔진을 만들거나 최신 revision으로 교체하지 않는다. 편집 결과로 합주하려면 새 방을 만든다.
 - `GET /repertoire/{id}/access`의 `role`로 leader/owner 전용 악보 UI를 선제 제한하되, 서버 권한 검사를 대체하지 않는다.
 - 원격 Editor는 access role을 먼저 확인한다. 최신 맵의 404와 빈 revision 목록을 함께 확인한 새 곡에서만 owner/leader에게 revision 0의 첫 초안을 제공하며, member는 기존 맵을 읽기 전용으로 열고 첫 저장은 리더에게 요청한다. 로컬 Editor는 `/editor/:mapId?source=local`로 로그인 여부와 무관하게 같은 IndexedDB 맵을 유지한다. 저장 뒤 `/?tempoMap=:mapId`로 정확한 로컬 맵을 재생하고, 지정 맵이 없으면 다른 맵으로 대체하지 않는다.
@@ -178,7 +180,8 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 
 - 개인 악보 가져오기는 파일과 인식한 템포맵을 원자적으로 저장한다. WebKit이 Blob/File 저장을 거부하는 경우에만 바이트와 MIME으로 재시도하며 원격 악보 캐시의 계정 격리를 유지한다.
 - 단독 악보 연습은 정지 상태에서 25~100% 속도를 선택한다. 원본을 전개한 뒤 클릭·반주·쉼·예비박·커서의 재생 시각을 함께 조정한다. 개인·그룹 연습 버전의 `practiceSpeedPercent`는 기존 버전에서 100으로 복원한다. 합주는 고정한 템포맵 revision과 서버 시작 시각을 사용한다.
-- 프로젝트 악보의 이름 붙인 연습 버전은 서버에서 악보별로 관리한다. 리더 이상이 생성/삭제하고 구성원이 조회한다. 생성 당시의 템포맵 revision과 마디 맵(좌표·번호 보정)을 고정한다. PDF·이미지의 반주 파트를 선택했다면 그 시점의 승인 job과 일치해야 한다. 동일 악보·승인 job의 압축 XML은 필요한 버전끼리 공유한다. 승인본 교체는 과거 버전을 보존하고 명시적 공개 해제는 보관 소스를 지워 이후에는 클릭만 재생한다. 공유 버전은 개인 IndexedDB에 캐시하지 않는다.
+- 프로젝트 악보의 이름 붙인 연습 버전은 서버에서 악보별로 관리한다. 리더 이상이 생성/삭제하고 구성원이 조회한다. 생성 당시의 템포맵 revision과 마디 맵(좌표·번호 보정)을 고정한다. PDF·이미지의 반주 파트를 선택했다면 그 시점의 승인 소스 ID와 일치해야 한다. 동일 악보·승인 소스의 압축 XML은 필요한 버전끼리 공유한다. 승인본 교체는 과거 버전을 보존하고 명시적 공개 해제는 보관 소스를 지워 이후에는 클릭만 재생한다. 공유 버전은 개인 IndexedDB에 캐시하지 않는다.
+- 그룹 PDF·이미지에는 리더 이상이 직접 검토한 동반 MusicXML을 승인할 수 있다. 서버는 UTF-8 XML을 8 MiB로 제한하고 멤버십·소유 그룹·ready 상태·현재 승인 ID를 확인한다. 파일 승인마다 새 소스 ID를 발급하고 원본 파일명과 XML을 보관한다. OMR 초안이 없어도 공유할 수 있으며 이후의 인식 완료는 초안만 갱신한다. 기존 승인본을 교체해도 저장된 그룹 버전은 당시 소스를 사용하고, 명시적 공유 해제는 그 악보의 보관 소스까지 함께 해제한다.
 
 - 브라우저에서 partwise MusicXML의 파트 길이가 다르면, 마디가 있는 모든 파트의 고유 라벨 순서가 가장 긴 파트의 순서와 일치할 때만 누락 마디를 재생·표시용 메모리 사본에 채운다. 누락을 경고하고 해당 파트는 무음이며, 첫 파트의 빈 마디 지시는 기준 파트의 같은 마디만 참고한다. XML 원본을 보존하고, OSMD에는 선언 유무와 관계없이 검증한 Document를 넘긴다. 자동 보완은 64파트·32,000마디 슬롯을 넘기지 않는다.
 - 개인·프로젝트의 MusicXML/MXL 초안은 같은 마디 순서로 반복 괄호, 중첩 반복, D.C./D.S.·Fine·Coda를 전개한다. 첫 파트에서 이름이 있는 목적지를 찾고, 마디 직속 `sound`와 마디선의 Segno/Coda를 함께 읽는다. 목적지가 불분명하거나 같은 마디의 D.C.·D.S.가 충돌하거나 회차 조건이 붙은 이동은 생략하고 경고한다. 공용 악보 fixture의 마디 방문 순서와 파트 음표 순서를 검증한다.
@@ -189,6 +192,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - **반주와 위치** — 단독 악보의 선택 파트 음표는 클릭과 같은 오디오 타임라인에 예약한다. 반복·이동, 못갖춘마디, 박 단위, 템포 곡선, 페르마타와 무음 구간은 공통 코어의 마디 시계를 따른다. 합주 악보는 방의 transport만 읽는다. MusicXML은 OSMD 배치에서, PDF 인식 초안은 검증된 Audiveris sheet에서 마디 영역과 음표 열을 얻는다. 수동 매핑은 유지하고 음표 열이 없는 영역에는 현재 박의 비율을 아래쪽에 표시한다.
 - **OMR 반주** — 악보별로 초안 한 건과 승인본 한 건의 압축 MusicXML을 저장한다. 8 MiB 이하 음표 XML에서 worker의 임시 파일 경로를 제거한다. 리더만 초안을 읽고 승인·공유 해제하며 멤버는 승인본만 읽는다. 교체·해제는 검토 시점 승인 ID를 검사한다. 템포맵 저장, 마디 영역 저장, 음표 승인에는 각각 사용자의 선택이 필요하다.
 - 인식 반주의 마디 끝 교정은 리더가 후보의 음별 길이를 확인한 뒤 명시적으로 승인한다. 원래 XML·박자 초안과 음표의 기보 길이를 보존한다. 교정본에서만 MusicXML의 종료 지시를 사용한다. 같은 인식 작업에 이미 승인된 방식을 바꾸려면 공유를 먼저 해제해야 하며, 교체 전 저장한 그룹 연습 버전은 당시 승인한 소리를 사용한다.
+- **그룹 반주 파일** — 리더는 PDF·이미지에 맞는 MusicXML/MXL을 브라우저에서 미리 듣고 명시적으로 공유한다. 서버는 최대 8 MiB의 XML과 승인 ID를 확인하고 파일 이름·새 식별자를 승인본에 보존한다. 교체는 저장 버전의 기존 음표를 유지하며 공유 해제는 과거 버전에서도 음표를 거둔다. OMR 초안과 파일 승인은 독립적이다.
 - **연습 버전** — 로컬 IndexedDB v4는 버전명·그룹·태그·악기·반주 파트명 색인과 개별 연습 사본을 별도 store에 원자적으로 보관한다. 이름·그룹·태그를 정리할 때 두 store를 함께 갱신하고 저장된 연주 설정을 유지한다. 기존 v3의 계정별 원격 캐시를 보존한다. 이전 앱 창이 저장소 이행을 막으면 다른 창을 닫으라는 안내를 표시하고, 닫은 뒤 재시도하면 같은 이행 요청으로 이어간다. 사본에는 마디 매핑·오프셋, 템포맵, 반주 파일과 파트, 시작 마디·예비박 설정이 포함된다. 원격 템포맵 복원은 기존 revision을 보존하고 합주방은 생성 요청에서 지정한 곡의 revision을 고정한다.
 
 ### Application UX and install surface
@@ -199,8 +203,10 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - 폭 839px 이하 AppShell은 topbar를 제거하고 하단 `더보기`에 Bonifacio 복귀·테마·설정·계정/로그인·managed SSO 운영 안내를 제공한다. 840px 이상은 topbar를 유지한다. 모바일 본문에는 `env(safe-area-inset-top)`을 보존하고 하단 내비게이션은 별도 grid row를 유지한다. Bonifacio 복귀는 브라우저 전용이며 Capacitor에서는 숨긴다.
 - managed-local SSO web build는 데스크톱 topbar의 정보 버튼과 모바일 `더보기`에서 현재 운영 구성을 확인할 수 있게 하되 첫 진입에 dialog를 강제로 열지 않는다. local external volume과 중앙 SSO는 적용된 계약으로, S3는 확장 필요 시 선택, 앱 SMTP는 SSO에서 불필요, server-volume backup은 데이터 보존 수준에 따른 권장 사항, association과 OMR은 각각 signed mobile 출시·OMR 활성화 때의 조건부 작업으로 구분한다.
 - 대규모 workspace는 root `/groups`를 권위 요청으로 두고 members·projects·repertoire leaf 요청을 최대 6개로 제한한다. leaf 일부가 실패해도 성공한 그룹·곡은 계속 노출하고 누락 영역과 재시도를 별도로 표시한다.
+- 그룹 연습 버전 검색은 멤버십·ready 악보 범위에서 `GET /groups/{id}/practice-versions`로 조회한다. Dashboard 첫 로드에는 호출하지 않고 그룹 검색의 각 페이지·조건 변경은 요약 목록 요청 하나를 쓴다. 생성 시각과 ID 기준 최근순 25개이며 마디 매핑·악보 원본·승인 XML은 개별 버전을 열 때만 읽는다.
 - 세션의 ready/start/stop은 서버 roster/transport acknowledgment 또는 5초 timeout 전까지 pending으로 잠가 중복 전송을 막는다. Clipboard API가 없거나 거부되면 선택 가능한 read-only 초대 URL과 재시도를 제공한다.
 - 세션은 참가자별 준비 상태와 준비 인원수를 표시한다. 작은 화면은 박자·현재 마디·준비·리더 시작/정지를 먼저 두고 참가자 목록은 sheet, 시작 마디·pass·예비박은 `재생 설정`, RTT·revision은 접는 연결 정보로 분리한다. 핵심 조작은 stage 안의 일반 문서 흐름에 두며 하단 고정 overlay로 겹치지 않게 한다.
+- 합주 연결 정보의 시계 차이 범위는 최신 채택 표본의 중간값에서 네트워크 왕복 지연의 절반(±RTT/2)이다. 가입 확인, 시계 표본의 통신 불확실성, 기기 간 음향 지연을 구분한다. 첫 유효 표본과 재접속 측정 전에는 범위를 표시하지 않는다. 새 소켓의 초기 시계 차이는 미확정이며, 유효한 측정값 0 ms와 구분해 진행 중인 출력 보정을 보류한다.
 - 악보 파트 선택은 `tablist`/`tab`/`tabpanel`과 roving tab index·화살표/Home/End를 사용하고, Editor의 표 모드는 native `table`/column header/row header를 사용한다. 악보 표면의 필기·매핑은 pointer capture와 현재 `pointerId`만 처리해 stylus 입력에 다른 pointer가 섞이지 않게 한다.
 - PWA manifest는 고정 `id`·scope·start URL, `ko-KR`, category, 별도의 `any`/`maskable` PNG와 180px Apple touch icon을 제공한다. 다크/라이트는 폭 839px 이하의 `더보기`, 840px 이상 topbar의 44px 이상 해·달 버튼과 설정 radiogroup에서 변경하고 `data-theme`, 고정 하단 UI, `theme-color`, Capacitor SystemBars를 함께 동기화하되 native 실패는 웹 UI를 차단하지 않는다.
 - 박 시각화 canvas는 재생 중 audio-clock rAF 외에도 정지 상태의 element/viewport resize와 `data-theme` 변경에 다시 그린다. backing store는 CSS box와 device pixel ratio를 따라야 한다. 기본·비활성 박 반지름은 최대 72px, 현재 일반박은 최대 79px, 현재 다운비트는 최대 82px이고 진행 track은 최대 14px이다. 현재 박은 번호·색·크기·윤곽으로 중복 부호화한다. 진행막대가 없는 원형 박 묶음은 canvas의 가로·세로 중앙에 정렬한다. 가용 폭에 모든 박이 읽을 수 있는 크기로 들어오지 않으면 원을 계속 축소하거나 자르지 않고 현재 박을 포함한 번호 window와 양쪽 생략 표시를 그린다. 기존 beats variant의 예비박 숫자는 canvas 높이의 약 62%를 쓰되 24–160px로 clamp해 recovery canvas에서도 자르지 않는다. 공용 기본 inline 모드의 예비박은 일반 박 원 없이 카운트다운을 표시하며 기본 bar의 진행 track을 유지한다. 앱의 팝업 모드는 별도 표시 계약을 따른다. 폭 599px 이하 일반 모바일 page는 `height: 100%`로 본문 가용 높이를 채우고 stage row의 `min-content` 최소 높이를 보존하며 header·원형 박·속도·박자표·controls·상태 영역을 제외한 남는 높이를 숫자 panel에 배분한다. desktop 일반 stage는 기존 내용 기반 높이를 유지한다. 폭 599px 이하는 높이 900px까지 설정을 sheet로 옮긴다. 모바일 일반 화면의 원형 박 canvas는 숫자 panel 아래 별도 row에서 `clamp(64px, 10dvh, 92px)` 높이를 쓴다. 패드 작업 공간은 재생 카드와 인라인 설정을 사용하며, 폭 1000px부터 설정을 옆 열에 배치한다. 작업 공간은 높이 640px 이하에서 BPM과 박 canvas를 나란히 놓아 재생 조작을 보존한다. fullscreen은 높이 640px 이하에서 별도 축소하고 320px 이하에서는 겹침 대신 세로 스크롤로 모든 안전 조작에 도달하게 한다. fullscreen의 재생 반응 배경은 실제 재생 중 마디당 한 번인 다운비트와 연속 예비박 상태에만 쓰는 저채도 보조 신호이고 일반박마다 바꾸지 않으며 `prefers-reduced-motion`에서는 끈다. 원·고정 진행 track·번호·텍스트를 대체하지 않는다.
@@ -211,7 +217,8 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 
 ### Realtime and audio
 
-- 튜너는 단음의 가장 가까운 음 또는 선택한 실음 개방현·A4를 기준으로 안내한다. ±3센트를 조율 범위로 사용하며 무음·대기에는 바늘을 숨긴다. 고정 목표에서 반음 이상 차이가 나면 목표음과 옥타브를 먼저 확인하게 한다. 센트 편차는 바늘 끝을 넘어도 실제 값을 보존한다.
+- 튜너는 단음의 가장 가까운 음 또는 선택한 실음 개방현·A4를 기준으로 안내한다. ±3센트를 조율 범위로 사용하며 무음·대기에는 바늘을 숨긴다. 고정 목표에서 반음 이상 차이가 나면 높고 낮음을 알리고 줄과 옥타브를 먼저 확인하게 한다. 실시간 화면과 별도로 화면 읽기 상태 안내는 지속된 음·방향 변화만 전달한다. 센트 편차는 바늘 끝을 넘어도 실제 값을 보존하고 일반 텍스트로도 탐색할 수 있다.
+- 튜너는 주기성이 약한 옥타브 후보의 RMS 진폭이 확인 중 절반 이하로 줄면 현재 레벨에서 다시 확인한다. 단음·전환 녹음의 기준과 결과는 [오디오 벤치마크](scripts/audio_quality/README.md#저음-여음옥타브-전환-검증)에 기록한다.
 - 튜너의 기준음 듣기는 자동 A4 또는 선택 개방현을 현재 기준 피치로 4초간 재생한다. 마이크 허용 없이 들을 수 있고 재생 중 기존 마이크의 트랙과 검출을 함께 일시정지한다. 끝나면 활성 마이크만 복원하고, 화면 숨김·이탈 시 기준음의 오디오 그래프를 해제한다.
 
 - WebSocket 주소는 `/ws/rooms/{roomId}`이며 첫 frame은 반드시 access token을 담은 `JOIN_ROOM`이다. 이후 `PING`/`PONG`, `REPORT_RTT`, `READY`, `CMD_START`, `CMD_STOP`, `CMD_SEEK` envelope를 사용한다.

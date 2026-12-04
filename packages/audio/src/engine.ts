@@ -18,7 +18,7 @@ export interface AudioEngine {
   /** Reserve a click at an absolute audio-clock time. */
   scheduleClick(atAudioTime: number, kind: ClickKind): void;
   /** Pitched foreground score playback, on the same clock as clicks when supported. */
-  scheduleTone?(atAudioTime: number, durationSec: number, midi: number): void;
+  scheduleTone?(atAudioTime: number, durationSec: number, midi: number, velocity?: number): void;
   /** Current monotonic audio-clock time in seconds. */
   now(): number;
   /** Estimated graph + output-device latency in seconds. */

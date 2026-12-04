@@ -1,6 +1,7 @@
 import { AnnotatedPdfExport } from '../components/AnnotatedPdfExport';
 import { penPoints, projectMeasureAnnotations } from '../lib/scoreAnnotations';
 import { ScorePracticeSpeed } from '../components/ScorePracticeSpeed';
+import { ScorePracticeLoop } from '../components/ScorePracticeLoop';
 import { ORIGINAL_SPEED, practiceSpeedRatio } from '../lib/scorePracticeSpeed';
 import { PracticeLibrary } from '../components/PracticeLibrary';
 import { SharedPracticeLibrary } from '../components/SharedPracticeLibrary';
@@ -18,6 +19,8 @@ import { ScoreAccompanimentControls } from '../components/ScoreAccompanimentCont
 import { parseMusicXmlAccompaniment, type MusicXmlPart } from '../lib/musicxml-accompaniment';
 import {
   assertValidTempoMap,
+  expandTimeline,
+  type PracticeLoop,
   beatsPerMeasure,
   tempoAtMeasureStart,
   type TempoMap,
@@ -457,6 +460,8 @@ function ScoresPageContent({
       throw new Error('이 악보의 연습 버전을 찾지 못했습니다.');
     assertValidTempoMap(version.tempoMap);
     practiceSpeedRatio(version.practiceSpeedPercent ?? ORIGINAL_SPEED);
+    if (version.practiceLoop)
+      expandTimeline(version.tempoMap, { practiceLoop: version.practiceLoop });
     const blob = versionSource.mimeType.includes('musicxml')
       ? versionSource.blob
       : version.accompaniment?.xml;
@@ -489,6 +494,20 @@ function ScoresPageContent({
     speedChoice && speedChoice.locationKey === locationKey && speedChoice.scoreId === scoreId
       ? speedChoice.percent
       : (practiceVersion?.practiceSpeedPercent ?? ORIGINAL_SPEED);
+  const [loopChoice, setLoopChoice] = useState<{
+    locationKey: string;
+    scoreId: string;
+    map: TempoMap;
+    loop: PracticeLoop | undefined;
+  }>();
+  const practiceLoop =
+    loopChoice &&
+    loopChoice.locationKey === locationKey &&
+    loopChoice.scoreId === scoreId &&
+    loopChoice.map === playbackMap
+      ? loopChoice.loop
+      : practiceVersion?.practiceLoop;
+  const browseDuringPlayback = embedded || Boolean(practiceLoop && metronome.playing);
   const [countInChoice, setCountInChoice] = useState<{
     scoreId: string;
     versionId: string | null;
@@ -1437,7 +1456,9 @@ function ScoresPageContent({
     }
     if (mode !== 'view' || !navigationRegions.length) return;
     const cursor =
-      embedded && !autoPageFollowing ? (inspectedMeasure ?? currentMeasure) : currentMeasure;
+      browseDuringPlayback && !autoPageFollowing
+        ? (inspectedMeasure ?? currentMeasure)
+        : currentMeasure;
     const firstAtOrAfter = indexedMeasures.findIndex(([measure]) => measure >= cursor);
     const exact = indexedMeasures[firstAtOrAfter]?.[0] === cursor;
     const nearest = firstAtOrAfter < 0 ? indexedMeasures.length : firstAtOrAfter;
@@ -2250,7 +2271,14 @@ function ScoresPageContent({
     const accompaniment = accompanimentParts.length
       ? { parts: accompanimentParts, measureNumberOffset: measureMap?.measureNumberOffset ?? 0 }
       : undefined;
-    return localController?.start(measure, 1, countIn, accompaniment, practiceSpeedPercent);
+    return localController?.start(
+      measure,
+      1,
+      countIn,
+      accompaniment,
+      practiceSpeedPercent,
+      practiceLoop,
+    );
   };
 
   function resumeFollowing(measure: number) {
@@ -2281,8 +2309,9 @@ function ScoresPageContent({
       return;
     }
     try {
-      resumeFollowing(currentMeasure);
-      await startScorePlayback(currentMeasure, withCountIn);
+      const start = practiceLoop?.startMeasure ?? currentMeasure;
+      resumeFollowing(start);
+      await startScorePlayback(start, withCountIn);
     } catch (error) {
       notify({
         title: '악보 재생을 시작하지 못했습니다.',
@@ -2293,7 +2322,7 @@ function ScoresPageContent({
   };
 
   async function selectCanonicalMeasure(canonical: number, targetPage?: number): Promise<void> {
-    if (embedded) {
+    if (browseDuringPlayback) {
       setAutoPageFollowing(false);
       setInspectedMeasure(canonical);
       if (targetPage !== undefined) setPage(targetPage);
@@ -2322,10 +2351,10 @@ function ScoresPageContent({
   );
   useEffect(() => {
     const stage = viewerRef.current;
-    if (!stage || !embedded || autoPageFollowing || !inspectedMeasure) return;
+    if (!stage || !browseDuringPlayback || autoPageFollowing || !inspectedMeasure) return;
     return followScoreRegion(stage, `[data-score-measure="${inspectedMeasure}"]`);
-  }, [embedded, autoPageFollowing, inspectedMeasure, page]);
-  const browsedMeasure = embedded && !autoPageFollowing ? inspectedMeasure : undefined;
+  }, [browseDuringPlayback, autoPageFollowing, inspectedMeasure, page]);
+  const browsedMeasure = browseDuringPlayback && !autoPageFollowing ? inspectedMeasure : undefined;
   const currentRegion = visibleRegions.find(
     (region) =>
       canonicalMeasureNumber(region.measureNumber, measureMap?.measureNumberOffset ?? 0) ===
@@ -2400,7 +2429,9 @@ function ScoresPageContent({
   });
   const parts = scores.data ?? [];
   const playbackMeasure =
-    metronome.playing || embedded ? metronome.position.measureNumber : currentMeasure;
+    metronome.playing || embedded
+      ? metronome.position.measureNumber
+      : (practiceLoop?.startMeasure ?? currentMeasure);
   const playbackSection = playbackMap.sections.find(
     (section) => section.startMeasure <= playbackMeasure && section.endMeasure >= playbackMeasure,
   );
@@ -2643,6 +2674,9 @@ function ScoresPageContent({
           <div className="score-playback__status fmr-tabular">
             <strong>
               {playbackMeasure} / {playbackMap.totalMeasures}마디
+              {practiceLoop &&
+                metronome.playing &&
+                ` · ${metronome.position.practiceIteration ?? 1}/${practiceLoop.times}회`}
             </strong>
             <span>
               {playbackSection
@@ -2670,7 +2704,13 @@ function ScoresPageContent({
           />
           <div className="score-playback__actions">
             <Button
-              aria-label={metronome.playing ? '악보 재생 정지' : '이 마디부터 재생'}
+              aria-label={
+                metronome.playing
+                  ? '악보 재생 정지'
+                  : practiceLoop
+                    ? '선택 구간 재생'
+                    : '이 마디부터 재생'
+              }
               disabled={!metronome.playing && (!playbackReady || !playbackSection)}
               variant="primary"
               onClick={() => void togglePlayback()}
@@ -2743,11 +2783,28 @@ function ScoresPageContent({
       ) : null}
 
       {!embedded && selected && playbackReady && (
-        <ScorePracticeSpeed
-          percent={practiceSpeedPercent}
-          playing={metronome.playing}
-          onChange={(percent) => setSpeedChoice({ locationKey, scoreId: selected.id, percent })}
-        />
+        <>
+          <ScorePracticeLoop
+            key={JSON.stringify([locationKey, selected.id, playbackMap.id, playbackMap.revision])}
+            map={playbackMap}
+            currentMeasure={currentMeasure}
+            loop={practiceLoop}
+            playing={metronome.playing}
+            onChange={(loop) => {
+              setLoopChoice({ locationKey, scoreId: selected.id, map: playbackMap, loop });
+              if (loop) {
+                setCurrentMeasure(loop.startMeasure);
+                currentMeasureRef.current = loop.startMeasure;
+                resumeFollowing(loop.startMeasure);
+              }
+            }}
+          />
+          <ScorePracticeSpeed
+            percent={practiceSpeedPercent}
+            playing={metronome.playing}
+            onChange={(percent) => setSpeedChoice({ locationKey, scoreId: selected.id, percent })}
+          />
+        </>
       )}
 
       {!embedded &&
@@ -2810,7 +2867,8 @@ function ScoresPageContent({
             tempoMapRevision: playbackMap.revision,
             expectedMeasureMapId: storedMeasureMap?.remoteId ?? null,
             expectedMeasureMapRevision: measureMapRevision,
-            startMeasure: currentMeasure,
+            startMeasure: practiceLoop?.startMeasure ?? currentMeasure,
+            ...(practiceLoop ? { practiceLoop } : {}),
             withCountIn,
             practiceSpeedPercent,
             selectedPartIds: accompanimentParts.map((part) => part.id),
@@ -2851,7 +2909,8 @@ function ScoresPageContent({
             onActiveVersionRenamed={practice.reload}
             snapshot={() => ({
               tempoMap: playbackMap,
-              startMeasure: currentMeasure,
+              startMeasure: practiceLoop?.startMeasure ?? currentMeasure,
+              ...(practiceLoop ? { practiceLoop } : {}),
               withCountIn,
               practiceSpeedPercent,
               selectedPartIds: accompanimentParts.map((part) => part.id),
@@ -2877,6 +2936,9 @@ function ScoresPageContent({
             if (activeScoreIdRef.current === score.id) setSelected(score);
           }}
         />
+      ) : null}
+      {practiceVersion && 'sharedFileName' in practiceVersion && practiceVersion.sharedFileName ? (
+        <p>저장한 공유 반주 파일 · {practiceVersion.sharedFileName}</p>
       ) : null}
       {recognizedReview ? <RecognizedNoteReview {...recognizedReview} /> : null}
       {accompanimentBlob && selected ? (
@@ -2936,7 +2998,13 @@ function ScoresPageContent({
           }}
           onRelease={releaseAccompaniment}
           onChange={(blob, parts, jobId, approved) =>
-            setAccompanimentSelection({ sourceScore: selected.blob, blob, parts, jobId, approved })
+            setAccompanimentSelection({
+              sourceScore: selected.blob,
+              blob,
+              parts,
+              ...(jobId ? { jobId } : {}),
+              approved,
+            })
           }
         />
       ) : null}

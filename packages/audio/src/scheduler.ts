@@ -29,12 +29,14 @@ export interface TimelineTone {
   readonly timeSec: number;
   readonly durationSec: number;
   readonly midi: number;
+  readonly velocity?: number;
 }
 
 interface PendingTone {
   readonly audioTime: number;
   readonly durationSec: number;
   readonly midi: number;
+  readonly velocity?: number;
 }
 
 /** Structurally compatible with packages/core PerformanceTimeline. */
@@ -258,7 +260,7 @@ export class LookaheadScheduler {
       if (tone.audioTime > horizon) break;
       const start = Math.max(now, tone.audioTime);
       const duration = tone.durationSec - (start - tone.audioTime);
-      if (duration > 0) this.engine.scheduleTone?.(start, duration, tone.midi);
+      if (duration > 0) this.engine.scheduleTone?.(start, duration, tone.midi, tone.velocity);
       this.nextTone += 1;
     }
     let consumed = 0;
@@ -369,6 +371,13 @@ export class LookaheadScheduler {
       throw new Error('이 오디오 엔진은 악보 반주를 지원하지 않습니다.');
     const result: PendingTone[] = [];
     for (const tone of tones) {
+      if (
+        tone.velocity !== undefined &&
+        (!Number.isInteger(tone.velocity) || tone.velocity < 0 || tone.velocity > 127)
+      ) {
+        throw new RangeError('Invalid note velocity.');
+      }
+      if (tone.velocity === 0) continue;
       const start = Math.max(tone.timeSec, options.anchorTimelineTimeSec);
       const end = Math.min(tone.timeSec + tone.durationSec, options.timeline.totalDurationSec);
       if (end > start) {
@@ -376,6 +385,7 @@ export class LookaheadScheduler {
           audioTime: options.anchorAudioTime + start - options.anchorTimelineTimeSec,
           durationSec: end - start,
           midi: tone.midi,
+          ...(tone.velocity === undefined ? {} : { velocity: tone.velocity }),
         });
       }
     }

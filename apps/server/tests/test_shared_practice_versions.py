@@ -78,12 +78,29 @@ def test_group_versions_pin_settings_and_approved_audio_until_explicit_withdrawa
             client.post(versions, headers=leader, json={**body, "practiceSpeedPercent": percent}).status_code
             == 422
         )
-    saved = client.post(versions, headers=leader, json={**body, "practiceSpeedPercent": 75})
+    loop = {"startMeasure": 3, "endMeasure": 5, "times": 2}
+    for invalid in (
+        {**loop, "endMeasure": 33},
+        {**loop, "startMeasure": 4},
+        {**loop, "endMeasure": 2},
+        {**loop, "times": 0},
+        {**loop, "times": 9},
+        {**loop, "times": True},
+    ):
+        assert (
+            client.post(versions, headers=leader, json={**body, "practiceLoop": invalid}).status_code == 422
+        )
+    saved = client.post(
+        versions, headers=leader, json={**body, "practiceSpeedPercent": 75, "practiceLoop": loop}
+    )
     assert saved.status_code == 201, saved.text
     old = versions + "/" + saved.json()["id"]
     duplicate = client.post(versions, headers=leader, json={**body, "name": "Morning practice"})
     assert duplicate.status_code == 201
     assert duplicate.json()["practiceSpeedPercent"] == 100
+    assert duplicate.json()["practiceLoop"] is None
+    assert saved.json()["practiceLoop"] == loop
+    assert client.get(old, headers=member).json()["practiceLoop"] == loop
     with client.app.state.database.session_factory() as db:
         assert db.scalar(select(func.count()).select_from(PracticeAccompanimentSource)) == 1
     assert client.delete(versions + "/" + duplicate.json()["id"], headers=leader).status_code == 204

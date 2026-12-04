@@ -306,7 +306,7 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
     payload: { roomId, accessToken: 'e2e-access' },
   });
 
-  await expect(page.getByText('동기화됨', { exact: true })).toBeVisible();
+  await expect(page.getByText('방 연결됨', { exact: true })).toBeVisible();
   await expect(page.getByText(authState.user.displayName, { exact: true }).last()).toBeVisible();
   await expect(page.getByText('1명', { exact: true })).toBeVisible();
 

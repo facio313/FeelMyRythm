@@ -8,8 +8,10 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy import Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
 from ..access import can_edit_annotation, require_repertoire, require_score
+from ..accompaniment_file import ensure_accompaniment_row, pack_companion_file, validate_companion_filename
 from ..config import Settings
 from ..dependencies import CurrentUser, DbSession
 from ..models import (
@@ -23,7 +25,7 @@ from ..models import (
     utcnow,
 )
 from ..omr import OmrProcessingError
-from ..omr_review import pack_review, published_source, review_candidate
+from ..omr_review import MAX_XML, pack_review, published_source, review_candidate
 from ..schemas import (
     AccompanimentApproval,
     AccompanimentOut,
@@ -459,12 +461,82 @@ def get_score_accompaniment(
         if asset is None or asset.approved_job_id is None or asset.approved_xml is None:
             return None
         return published_source(asset.approved_job_id, asset.approved_xml)
-    if asset is None or asset.draft_job_id != draft_job_id:
+    if asset is None or asset.draft_job_id != draft_job_id or asset.draft_xml is None:
         raise HTTPException(status_code=404, detail="no accompaniment for this draft")
     try:
         return review_candidate(draft_job_id, asset.draft_xml, trim=trim_measure_overruns)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.put(
+    "/scores/{score_id}/accompaniment/file",
+    response_model=AccompanimentStatus,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/vnd.recordare.musicxml+xml": {"schema": {"type": "string", "format": "binary"}}
+            },
+        }
+    },
+)
+async def share_companion_file(
+    score_id: str,
+    request: Request,
+    db: DbSession,
+    user: CurrentUser,
+    filename: str = Query(min_length=1, max_length=255),
+    expected: str | None = Query(default=None, alias="expectedApprovedJobId", min_length=1, max_length=36),
+) -> AccompanimentStatus:
+    score, _ = require_score(db, user, score_id, "leader")
+    if score.upload_status != "ready":
+        raise HTTPException(404, "score not found")
+    if score.content_type != "application/pdf" and not score.content_type.startswith("image/"):
+        raise HTTPException(422, "동반 파일은 PDF 또는 사진 악보에 공유할 수 있습니다.")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() not in {
+        "application/vnd.recordare.musicxml+xml",
+        "application/xml",
+        "text/xml",
+    }:
+        raise HTTPException(415, "UTF-8 MusicXML로 전송해 주세요.")
+    try:
+        name = validate_companion_filename(filename)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    declared = request.headers.get("content-length")
+    if declared is not None and not declared.isdecimal():
+        raise HTTPException(400, "invalid content length")
+    if declared is not None and (len(declared) > 18 or int(declared) > MAX_XML):
+        raise HTTPException(413, "반주 MusicXML은 8 MiB 이하여야 합니다.")
+    # Keep empty/slow uploads outside the mutation transaction. Recheck access under the score lock.
+    db.rollback()
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_XML:
+            raise HTTPException(413, "반주 MusicXML은 8 MiB 이하여야 합니다.")
+        data.extend(chunk)
+    source_id = new_id()
+    try:
+        packed = await run_in_threadpool(pack_companion_file, data, name, source_id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    score = _lock_score_for_measure_map(db, user, score_id)
+    if score.upload_status != "ready":
+        raise HTTPException(404, "score not found")
+    asset = ensure_accompaniment_row(db, score.id)
+    draft_id = asset.draft_job_id
+    changed = db.scalar(
+        update(ScoreAccompaniment)
+        .where(ScoreAccompaniment.score_id == score.id, ScoreAccompaniment.approved_job_id == expected)
+        .values(approved_job_id=source_id, approved_xml=packed)
+        .returning(ScoreAccompaniment.score_id)
+    )
+    if changed is None:
+        db.rollback()
+        raise HTTPException(409, "accompaniment changed since review")
+    db.commit()
+    return AccompanimentStatus(draft_job_id=draft_id, approved_job_id=source_id)
 
 
 @router.put("/scores/{score_id}/accompaniment", status_code=204)
@@ -480,10 +552,10 @@ def approve_score_accompaniment(
     current = asset.approved_job_id if asset else None
     if current == body.draft_job_id:
         if current and asset and asset.approved_xml:
-            if (
-                published_source(current, asset.approved_xml).trim_measure_overruns
-                != body.trim_measure_overruns
-            ):
+            existing = published_source(current, asset.approved_xml)
+            if existing.source_kind == "file":
+                raise HTTPException(409, "이 반주는 인식 초안이 아닌 공유한 동반 파일입니다.")
+            if existing.trim_measure_overruns != body.trim_measure_overruns:
                 raise HTTPException(
                     409, "같은 초안의 승인 방식을 바꾸려면 먼저 기존 반주 공유를 해제해 주세요."
                 )
@@ -497,7 +569,7 @@ def approve_score_accompaniment(
     if body.draft_job_id is None:
         change = change.values(approved_job_id=None, approved_xml=None)
     else:
-        if asset is None or asset.draft_job_id != body.draft_job_id:
+        if asset is None or asset.draft_job_id != body.draft_job_id or asset.draft_xml is None:
             raise HTTPException(409, "accompaniment changed since review")
         source = asset.draft_xml
         if body.trim_measure_overruns:
@@ -528,6 +600,13 @@ def approve_score_accompaniment(
     if body.draft_job_id is None:
         db.execute(
             delete(PracticeAccompanimentSource).where(PracticeAccompanimentSource.score_id == score_id)
+        )
+        db.execute(
+            delete(ScoreAccompaniment).where(
+                ScoreAccompaniment.score_id == score_id,
+                ScoreAccompaniment.draft_job_id.is_(None),
+                ScoreAccompaniment.approved_job_id.is_(None),
+            )
         )
     db.commit()
     return Response(status_code=204)

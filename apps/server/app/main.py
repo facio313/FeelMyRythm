@@ -20,7 +20,17 @@ from .db import Database
 from .mailer import MailDeliveryManager, MailSender, make_mail_sender
 from .omr import OmrDraftManager, OmrProcessor
 from .rooms import RoomManager
-from .routers import auth, calibrations, groups, operations, practice_versions, repertoire, rooms, scores
+from .routers import (
+    auth,
+    calibrations,
+    group_library,
+    groups,
+    operations,
+    practice_versions,
+    repertoire,
+    rooms,
+    scores,
+)
 from .schemas import (
     AnnotationWsClientMessage,
     AnnotationWsServerMessage,
@@ -148,6 +158,7 @@ def create_app(
         auth.users_router,
         operations.router,
         groups.router,
+        group_library.router,
         repertoire.router,
         scores.router,
         practice_versions.router,

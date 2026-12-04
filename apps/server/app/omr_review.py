@@ -15,6 +15,7 @@ from .schemas import AccompanimentOut
 MAX_XML = 8 * 1024 * 1024
 # A raw XML document cannot begin with NUL. Only the server writes this storage envelope.
 REVIEW_PREFIX = b"\x00FMR-OMR-RELEASE-1\n"
+FILE_PREFIX = b"\x00FMR-FILE-1\n"
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 EPSILON = 1e-8
 
@@ -212,6 +213,16 @@ def pack_review(source: AccompanimentOut) -> bytes:
 
 def published_source(job_id: str, compressed: bytes) -> AccompanimentOut:
     data = gzip.decompress(compressed)
+    if data.startswith(FILE_PREFIX):
+        source = AccompanimentOut.model_validate_json(data[len(FILE_PREFIX) :])
+        if (
+            source.job_id != job_id
+            or source.source_kind != "file"
+            or not source.file_name
+            or source.trim_measure_overruns
+        ):
+            raise ValueError("저장된 동반 파일의 정보가 일치하지 않습니다.")
+        return source
     if data.startswith(REVIEW_PREFIX):
         source = AccompanimentOut.model_validate_json(data[len(REVIEW_PREFIX) :])
         if source.job_id != job_id or not source.trim_measure_overruns:

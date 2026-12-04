@@ -15,6 +15,7 @@ interface SoundingNote {
   timeSec: number;
   durationSec: number;
   midi: number;
+  velocity?: number;
 }
 
 // Limit expanded work as repeats can multiply even a small source score.
@@ -67,8 +68,13 @@ export function buildAccompanimentTones(
           tone = tied;
           tone.durationSec = end - tone.timeSec;
         } else {
-          tone = { midi: note.midi, timeSec: start, durationSec: end - start };
-          tones.push(tone);
+          tone = {
+            midi: note.midi,
+            timeSec: start,
+            durationSec: end - start,
+            ...(note.velocity === undefined ? {} : { velocity: note.velocity }),
+          };
+          if (tone.velocity !== 0) tones.push(tone);
         }
         if (note.tieStart) ties.set(key, tone);
         else ties.delete(key);

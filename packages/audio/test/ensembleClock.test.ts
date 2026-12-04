@@ -18,6 +18,30 @@ function outputDevice() {
   return { state, engine };
 }
 
+it('holds the current playback correction while a replacement room socket measures its clock', () => {
+  const { state, engine } = outputDevice();
+  const clock = followEnsembleOutput(
+    engine,
+    engine.outputTimestamp(),
+    state.network,
+    () => state.network,
+  );
+  function advance(seconds: number) {
+    for (let i = 0; i < seconds * 4; i++) {
+      state.now += 0.25;
+      clock.now();
+    }
+    return state.now - clock.now();
+  }
+  state.network += 30;
+  const correction = advance(6);
+  expect(correction).toBeCloseTo(-0.03, 5);
+  state.network = Number.NaN;
+  expect(advance(10)).toBeCloseTo(correction, 8);
+  state.network = 0;
+  expect(advance(8)).toBeCloseTo(0.01, 5);
+});
+
 it('keeps click and display time monotonic while following an output-buffer step and later server clock estimates', () => {
   const { state, engine } = outputDevice();
   const clock = followEnsembleOutput(

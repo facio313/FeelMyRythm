@@ -184,3 +184,51 @@ describe('MusicXML accompaniment', () => {
     expect(parseMusicXmlAccompaniment(xml).parts[0]?.measures[0]?.notes[0]?.midi).toBe(71);
   });
 });
+
+it('applies dynamics in musical time across voices and bars, preserving a note override of zero', () => {
+  const xml = partwise(
+    '<measure number="1"><attributes><divisions>2</divisions></attributes>' +
+      '<direction><offset sound="yes">2</offset><sound dynamics="50"/></direction>' +
+      '<sound dynamics="100"/>' +
+      tone('A', 2) +
+      tone('B', 2) +
+      '<backup><duration>4</duration></backup>' +
+      tone('C', 2) +
+      tone('D', 2).replace('<note>', '<note dynamics="0">') +
+      '</measure>' +
+      '<measure number="2">' +
+      tone('G', 2) +
+      '</measure>',
+  );
+  const { parts, warnings } = parseMusicXmlAccompaniment(xml);
+  expect(warnings).toEqual([]);
+  expect(parts[0]!.measures.flatMap((m) => m.notes.map((n) => [n.midi, n.velocity]))).toEqual([
+    [69, 90],
+    [60, 90],
+    [71, 45],
+    [62, 0],
+    [67, 45],
+  ]);
+});
+
+it('honors audio offsets over graphical placement and reports invalid or pass-specific marks', () => {
+  const xml = partwise(
+    '<measure number="1"><attributes><divisions>2</divisions></attributes>' +
+      '<direction><offset>4</offset><sound dynamics="61.11"/></direction>' +
+      '<direction><offset sound="yes">4</offset><sound dynamics="88.89"><offset>2</offset></sound></direction>' +
+      tone('C', 2) +
+      tone('D', 2) +
+      '<sound dynamics="999"/>' +
+      tone('E', 2) +
+      '<sound dynamics="-1"/><sound time-only="2" dynamics="10"/>' +
+      tone('F', 2).replace('<note>', '<note dynamics="80">') +
+      '</measure><measure number="2">' +
+      tone('G', 2) +
+      '</measure>',
+  );
+  const { parts, warnings } = parseMusicXmlAccompaniment(xml);
+  expect(parts[0]!.measures.flatMap((m) => m.notes.map((n) => n.velocity))).toEqual([
+    55, 80, 127, 72, 127,
+  ]);
+  expect(warnings).toHaveLength(2);
+});

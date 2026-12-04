@@ -161,6 +161,30 @@ describe('YIN pitch detection', () => {
     expect(tuner.processFrame(noisyBass, 48_000)?.midi).toBe(45);
   });
 
+  it('withholds a fading weak octave while allowing a quieter sustained note to take over', () => {
+    const tuner = new TunerEngine();
+    const rate = 48_000;
+    let seed = 1;
+    const harmonic = sine(110).map((sample) => {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      return sample + 0.5 * (2 * (seed / 2 ** 32) - 1);
+    });
+    expect(detectPitch(harmonic, rate)!.clarity).toBeLessThan(0.85);
+    expect(tuner.processFrame(sine(55), rate)?.midi).toBe(33);
+    for (const level of [1, 0.8, 0.6, 0.45]) {
+      expect(
+        tuner.processFrame(
+          harmonic.map((value) => level * value),
+          rate,
+        ),
+      ).toBeNull();
+    }
+    const quiet = harmonic.map((value) => 0.45 * value);
+    expect(tuner.processFrame(quiet, rate)).toBeNull();
+    expect(tuner.processFrame(quiet, rate)).toBeNull();
+    expect(tuner.processFrame(quiet, rate)?.midi).toBe(45);
+  });
+
   it('reports a typed safe error when browser tuner APIs are unavailable', async () => {
     vi.stubGlobal('AudioWorkletNode', undefined);
     const tuner = new TunerEngine();

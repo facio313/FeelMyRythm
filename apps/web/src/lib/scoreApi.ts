@@ -339,6 +339,8 @@ export async function putMeasureMap(
 }
 
 export interface RecognizedNotes {
+  sourceKind?: 'omr' | 'file';
+  fileName?: string | null;
   jobId: string;
   musicXml: string;
   trimMeasureOverruns?: boolean;
@@ -366,6 +368,21 @@ export function getRecognizedNotes(
   return client.get(
     `/scores/${segment(scoreId)}/accompaniment${query.size ? '?' + query.toString() : ''}`,
   );
+}
+
+export function publishAccompanimentFile(
+  client: ApiClient,
+  scoreId: string,
+  source: { fileName: string; blob: Blob; expectedApprovedId: string | null },
+): Promise<{ draftJobId: string | null; approvedJobId: string | null }> {
+  const query = new URLSearchParams({ filename: source.fileName });
+  if (source.expectedApprovedId !== null)
+    query.set('expectedApprovedJobId', source.expectedApprovedId);
+  return client.request(`/scores/${segment(scoreId)}/accompaniment/file?${query}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/vnd.recordare.musicxml+xml' },
+    body: source.blob,
+  });
 }
 
 export function approveRecognizedNotes(

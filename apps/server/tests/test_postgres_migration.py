@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -325,8 +326,10 @@ def test_pre_alembic_production_schema_is_migrated_without_losing_rows(
             assert "fmr_legacy" not in database_inspector.get_schema_names()
             with engine.connect() as connection:
                 assert connection.execute(
-                    text("SELECT name, start_measure, practice_speed_percent FROM shared_practice_versions")
-                ).one() == ("Old practice", 3, 100)
+                    text(
+                        "SELECT name, start_measure, practice_speed_percent, practice_loop FROM shared_practice_versions"
+                    )
+                ).one() == ("Old practice", 3, 100, None)
                 assert connection.scalar(text("SELECT COUNT(*) FROM users")) == 1
                 assert connection.scalar(text("SELECT COUNT(*) FROM groups")) == 1
                 assert connection.scalar(text("SELECT COUNT(*) FROM group_members")) == 1
@@ -433,3 +436,73 @@ def test_postgresql_workers_claim_disjoint_outbox_batches(
             db.execute(delete(StorageDeletionJob).where(StorageDeletionJob.reason == "postgres-claim-test"))
             db.commit()
         database.dispose()
+
+
+def test_file_source_expansion_preserves_old_omr_and_refuses_a_lossy_downgrade(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.models import ScoreAccompaniment
+
+    from .conftest import FakeMailSender, auth, ensemble
+    from .test_accompaniment_files import MIME, XML
+    from .test_scores_logs_musicxml import _uploaded_score
+
+    database_url = os.environ.get("FMR_POSTGRES_TEST_URL")
+    if not database_url:
+        pytest.skip("FMR_POSTGRES_TEST_URL is not configured")
+    isolated, database_name = _create_legacy_database(database_url)
+    try:
+        server_root = Path(__file__).resolve().parents[1]
+        cfg = Config(str(server_root / "alembic.ini"))
+        cfg.set_main_option("script_location", str(server_root / "alembic"))
+        monkeypatch.setenv("FMR_ENVIRONMENT", "test")
+        monkeypatch.setenv("FMR_DATABASE_URL", isolated)
+        command.upgrade(cfg, "c1389aec54d7")
+        local = settings.model_copy(update={"database_url": isolated, "auto_create_schema": False})
+        with TestClient(create_app(local, mail_sender=FakeMailSender())) as client:
+            group = ensemble.__wrapped__(client)
+            leader = auth(group["leader"]["accessToken"])
+            score = _uploaded_score(client, group)["id"]
+            path = f"/api/scores/{score}/accompaniment"
+            raw = gzip.compress(XML.encode())
+            with client.app.state.database.session_factory() as db:
+                db.add(
+                    ScoreAccompaniment(
+                        score_id=score,
+                        draft_job_id="old-draft",
+                        draft_xml=raw,
+                        approved_job_id="old-approval",
+                        approved_xml=raw,
+                    )
+                )
+                db.commit()
+            command.upgrade(cfg, "head")
+            assert client.get(path, headers=leader).json() == {"jobId": "old-approval", "musicXml": XML}
+            assert (
+                client.get(path, headers=leader, params={"draftJobId": "old-draft"}).json()["musicXml"] == XML
+            )
+            share = client.put(
+                path + "/file",
+                headers={**leader, "Content-Type": MIME},
+                params={"filename": "fixed.musicxml", "expectedApprovedJobId": "old-approval"},
+                content=XML.encode(),
+            )
+            assert share.status_code == 200
+            with pytest.raises(RuntimeError, match="companion files remain"):
+                command.downgrade(cfg, "c1389aec54d7")
+            assert client.get(path, headers=leader).json()["fileName"] == "fixed.musicxml"
+            current = share.json()["approvedJobId"]
+            assert (
+                client.put(
+                    path, headers=leader, json={"draftJobId": None, "expectedApprovedJobId": current}
+                ).status_code
+                == 204
+            )
+            command.downgrade(cfg, "c1389aec54d7")
+            with client.app.state.database.session_factory() as db:
+                assert db.get_one(ScoreAccompaniment, score).draft_xml == raw
+    finally:
+        _drop_temporary_database(database_url, database_name)

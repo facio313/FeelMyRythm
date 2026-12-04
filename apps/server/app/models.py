@@ -226,8 +226,8 @@ class ScoreAccompaniment(Base):
     __tablename__ = "score_accompaniments"
 
     score_id: Mapped[str] = mapped_column(ForeignKey("scores.id", ondelete="CASCADE"), primary_key=True)
-    draft_job_id: Mapped[str] = mapped_column(String(36))
-    draft_xml: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    draft_job_id: Mapped[str | None] = mapped_column(String(36))
+    draft_xml: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     approved_job_id: Mapped[str | None] = mapped_column(String(36))
     approved_xml: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
 
@@ -323,6 +323,7 @@ class SharedPracticeVersion(Base):
     start_measure: Mapped[int] = mapped_column(Integer)
     with_count_in: Mapped[bool] = mapped_column(Boolean)
     practice_speed_percent: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
+    practice_loop: Mapped[dict[str, int] | None] = mapped_column(JSON(none_as_null=True))
     selected_part_ids: Mapped[list[str]] = mapped_column(JSON)
     measure_map: Mapped[dict[str, Any] | None] = mapped_column(JSON, deferred=True)
     approved_job_id: Mapped[str | None] = mapped_column(String(36))

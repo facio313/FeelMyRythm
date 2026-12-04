@@ -310,7 +310,7 @@ describe('score playback ownership and tempo map connections', () => {
     expect(screen.getByText('원곡 150 BPM · 100% · 재생 150 BPM · 3/4')).toBeInTheDocument();
     expect(screen.getByText('1 / 3박')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '이 마디부터 재생' }));
-    expect(controller.start).toHaveBeenCalledWith(5, 1, true, undefined, 100);
+    expect(controller.start).toHaveBeenCalledWith(5, 1, true, undefined, 100, undefined);
   });
 
   it('does not silently replace a missing connected map with a default when editing', async () => {

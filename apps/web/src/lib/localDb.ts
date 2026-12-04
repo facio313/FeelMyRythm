@@ -1,4 +1,4 @@
-import type { TempoMap } from '@feelmyrythm/core';
+import type { PracticeLoop, TempoMap } from '@feelmyrythm/core';
 import {
   restoreScore,
   restoreVersion,
@@ -61,6 +61,7 @@ export interface PracticeVersion extends PracticeVersionSummary {
   startMeasure: number;
   withCountIn: boolean;
   practiceSpeedPercent?: number;
+  practiceLoop?: PracticeLoop;
 }
 
 export interface LocalAnnotation {

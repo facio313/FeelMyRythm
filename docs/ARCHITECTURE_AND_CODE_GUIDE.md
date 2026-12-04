@@ -1285,7 +1285,7 @@ PDF.js와 OSMD는 기존 dynamic import와 PWA renderer cache 경계를 유지�
 
 `musicxml-accompaniment.ts`는 음높이·시작·길이를 읽는다. `scoreAccompaniment.ts`가 공통 코어의 마디 시계를 이용해 반복과 표현을 반영하고 오디오 스케줄러가 클릭과 같은 시계에 합성음을 예약한다. `musicxml-layout.ts`의 화면 좌표는 저장된 수동 매핑이 없는 마디를 보완한다. PDF 인식 작업은 `omr_geometry.py`에서 이미지 폭·높이와 마디 경계, 음표 열을 읽는다. 작업 파일의 경로는 공유용 XML에서 제거한다.
 
-`ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 브라우저 IndexedDB v4의 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
+`ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 리더가 확인한 PDF·이미지용 파일은 `PUT /api/scores/{id}/accompaniment/file`에서 압축을 푼 MusicXML 본문과 원래 파일 이름을 받는다. 이 경로는 OMR 설정과 독립적으로 승인본을 만든다. 지연된 인식 작업은 초안만 갱신한다. 브라우저 IndexedDB v4의 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
 
 리더가 후보 원본을 조회하면 `reviewMessages`에 파트·마디·성부·보표·음높이와 4분음표 단위의 시작·원래 길이·재생 길이가 들어간다. GET의 `draftJobId`와 `trimMeasureOverruns=true`는 교정한 비공개 미리듣기를 만든다. 같은 선택을 PUT으로 승인해야 멤버와 공유 버전의 응답도 `trimMeasureOverruns: true`와 같은 XML·교정 목록을 받는다. 마디 시작 위치나 종료 시간을 확정할 수 없으면 교정 요청은 422다. 동일 작업에 다른 방식을 덮는 승인은 409다. 명시적 공유 해제는 이전 버전의 반주 접근도 함께 해제한다. 원본은 이전 형식의 gzip XML을 유지한다. 교정 공개본은 기존 칼럼에 버전 표시, MusicXML, 교정 목록을 함께 압축해 고정한다. [서버 검토 및 저장 형식](../apps/server/app/omr_review.py)
 
@@ -1582,6 +1582,16 @@ flowchart LR
 
 `MetronomePage.tsx`의 `isMobileMetronomeViewport()`는 폭 599px 이하 또는 600–839px·높이 599px 이하를 폰 표시로 선택한다. 나머지는 `.metronome-page--workspace`이며 `index.css`에서 1000px부터 설정을 옆 열로 배치한다. 기존 오디오 hook과 canvas를 공유하고 resize로 재생 엔진을 다시 만들지 않는다. `practice-page`, `settings-page`는 1000px부터 두 열을 쓴다. AppShell의 내비게이션 기준은 840px로 유지하며 좁은 rail의 법적 안내는 이름과 tooltip을 가진 아이콘으로 표시한다. 웹 `ROUTER_BASENAME`은 `/feelmyrythm/`의 마지막 slash를 보존해 홈 이동 후 새로고침도 Vite의 정상 기본 경로를 연다.
 
+프로젝트 화면의 그룹별 버전 검색은 `GET /groups/{group_id}/practice-versions`를 사용한다. 멤버십을 확인한 뒤 ready 악보에 연결된 버전의 이름·프로젝트·곡·악보·악기·선택 파트 ID만 결합 조회한다. 검색어 `q`는 부분 일치이며 `%`와 `_`도 글자 그대로 찾는다. `kind=full|part`로 악보 구분을 좁힌다. 최근 저장 시각과 버전 ID 순서로 25개씩 반환한다. 다음 목록은 응답의 `nextCursor`를 `cursor`로 넘긴다. 결과에서 버전을 열 때 해당 악보의 개별 버전과 고정된 템포 revision을 읽는다.
+
+그룹 PDF·사진의 동반 파일 공유는 리더 이상의 `PUT /scores/{id}/accompaniment/file`이다. `filename`에는 원래 이름을 URL 인코딩하고 현재 승인본이 있으면 `expectedApprovedJobId`를 보낸다. 본문은 브라우저가 압축을 푼 UTF-8 MusicXML이며 미디어 타입은 `application/vnd.recordare.musicxml+xml`이다. 서버는 전송량 8 MiB, 문서 구조와 유음 음표를 검증한다. 수신·검증 뒤 멤버십을 다시 확인하고 승인 ID가 일치할 때만 악보별로 교체한다. 성공 응답은 `{draftJobId, approvedJobId}`이며 새 파일에는 고유한 승인 ID를 부여한다. 구성원의 승인본 조회와 보관 버전 조회에는 `sourceKind: "file"`, `fileName`, 원문 `musicXml`이 함께 온다. 기존 인식 결과에서 `sourceKind` 생략은 OMR을 뜻한다. 인식 결과의 보정은 파일에 적용하지 않는다.
+
 프로젝트 악보의 공유 연습 버전은 `/scores/{id}/practice-versions`의 목록·생성과 개별 조회·삭제를 사용한다. 목록은 이름·시작 마디·연습 속도·템포 버전 등 요약만 전송한다. 생성 요청의 선택 필드 `practiceSpeedPercent`는 생략하면 100이고 25~100 범위 정수만 허용한다. 개별 조회와 목록은 저장된 값을 반환한다. 개별 조회에 저장한 마디 맵과 현재 공개 가능한 당시의 반주를 포함한다. 웹은 기록된 번호로 서버의 불변 템포 버전을 조회한 후 재생을 연다. 악보가 삭제되면 버전과 승인 음표 사본을 함께 삭제한다. [서버 구현](../apps/server/app/routers/practice_versions.py) · [공유 버전 UI](../apps/web/src/components/SharedPracticeLibrary.tsx)
 
 [PDF 내보내기](../apps/web/src/lib/annotatedPdf.ts)는 필요할 때만 `pdf-lib`를 로드해 원본 페이지에 벡터 펜과 투명한 한글·기호 이미지를 추가한다. 화면에서는 확대 시에도 PDF의 CSS 크기를 정규화 필기 표면과 일치시키고 비트맵 해상도만 제한한다. 표시한 CropBox와 회전에 맞춰 좌표를 PDF 공간으로 변환하고, 마디 앵커는 악보 화면과 공통 함수를 사용한다. 프로젝트의 읽기 범위는 다운로드 버튼을 누를 때 기존 REST 악보·곡 주석 API에서 다시 확인한다.
+
+### 독립 악보의 마디 반복과 강약
+
+`expandTimeline(map, { practiceLoop })`가 구간의 유한 연주 순서와 회차를 생성한다. 선택 반주는 그 결과의 각 마디를 같은 시간 단위로 읽고 속도 비율을 마지막에 적용한다. 서버는 공유 버전의 nullable `practiceLoop`를 해당 템포맵 revision과 함께 검증하고 개인 버전은 IndexedDB에 같은 값을 저장한다. 일반 정지와 자연 종료 모두 해당 재생 요청의 오디오 엔진을 정지한다.
+
+`parseMusicXmlAccompaniment`에서 읽은 선택적 MIDI `velocity`는 `TimelineTone`과 스케줄러를 거쳐 합성음의 진폭에 적용된다. 음표의 시작 시각과 음높이는 이 값의 영향을 받지 않는다.

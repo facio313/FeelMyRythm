@@ -395,6 +395,13 @@ export function DashboardPage() {
                 </span>
               </div>
               <div className="cluster">
+                <Link
+                  className="fmr-button fmr-button--secondary fmr-button--default"
+                  to={`/dashboard/groups/${encodeURIComponent(group.id)}/practice-versions`}
+                  aria-label={group.name + ' 연습 버전 찾기'}
+                >
+                  <BookOpen size={17} aria-hidden /> 연습 버전 찾기
+                </Link>
                 {group.myRole === 'owner' ? (
                   <>
                     <Button

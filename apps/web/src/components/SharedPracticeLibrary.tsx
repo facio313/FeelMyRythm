@@ -134,8 +134,8 @@ export function SharedPracticeLibrary({
           <form className="practice-library__form" onSubmit={(e) => void save(e)}>
             {unapprovedParts ? (
               <p role="status">
-                선택한 반주를 그룹 버전에 넣으려면 먼저 ‘검토한 반주 공유’를 누르세요. 파트 선택을
-                해제하면 클릭만 저장합니다.
+                선택한 반주를 그룹 버전에 넣으려면 먼저 ‘그룹 반주’에서 파일이나 인식 결과를
+                공유하세요. 파트 선택을 해제하면 클릭만 저장합니다.
               </p>
             ) : null}
             <Field
@@ -172,6 +172,8 @@ export function SharedPracticeLibrary({
               </Button>
               <span>
                 템포 버전 {version.tempoMapRevision} · {version.startMeasure}마디부터 ·{' '}
+                {version.practiceLoop &&
+                  `${version.practiceLoop.endMeasure}마디까지 · ${version.practiceLoop.times}회 · `}
                 {version.practiceSpeedPercent}% · 예비박 {version.withCountIn ? '켬' : '끔'}
               </span>
               {canManage ? (

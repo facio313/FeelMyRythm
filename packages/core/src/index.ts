@@ -59,6 +59,7 @@ export type {
   MeasureTempoChange,
   NoteValue,
   PerformanceTimeline,
+  PracticeLoop,
   RepeatDirective,
   ResumeCountInBeat,
   TempoChange,

@@ -45,6 +45,7 @@ export interface RoomSnapshot {
   connectionState: RoomConnectionState;
   connected: boolean;
   reconnecting: boolean;
+  /** Non-finite until this socket has acquired its initial clock sample burst. */
   offsetMs: number;
   rttMs: number;
   error: string | undefined;
@@ -85,7 +86,7 @@ export class RoomClient {
     connectionState: 'idle',
     connected: false,
     reconnecting: false,
-    offsetMs: 0,
+    offsetMs: Number.NaN,
     rttMs: Number.POSITIVE_INFINITY,
     error: undefined,
   };
@@ -202,7 +203,7 @@ export class RoomClient {
       this.patch({
         connected: false,
         transport: null,
-        offsetMs: 0,
+        offsetMs: Number.NaN,
         rttMs: Number.POSITIVE_INFINITY,
         error: undefined,
       });

@@ -1,0 +1,86 @@
+"""Bounded MusicXML companion uploads and shared draft/approval row creation."""
+
+import gzip
+import math
+from pathlib import PurePath
+
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from .models import ScoreAccompaniment
+from .omr_review import FILE_PREFIX, MAX_XML
+from .schemas import AccompanimentOut
+
+
+def ensure_accompaniment_row(db: Session, score_id: str) -> ScoreAccompaniment:
+    # OMR and the first file approval can both be the first writer for a score.
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(
+        insert(ScoreAccompaniment)
+        .values(score_id=score_id)
+        .on_conflict_do_nothing(index_elements=["score_id"])
+    )
+    return db.get_one(ScoreAccompaniment, score_id)
+
+
+def validate_companion_filename(filename: str) -> str:
+    name = filename.strip()
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or any(not char.isprintable() for char in name)
+        or PurePath(name).suffix.casefold() not in {".musicxml", ".musicmxl", ".xml", ".mxl"}
+    ):
+        raise ValueError("확장자가 있는 MusicXML 또는 MXL 파일 이름을 확인해 주세요.")
+    return name
+
+
+def pack_companion_file(content: bytearray, name: str, source_id: str) -> bytes:
+    if len(content) > MAX_XML or content.count(b"<") > 400_000:
+        raise ValueError("반주 MusicXML의 크기 또는 항목 수 제한을 초과했습니다.")
+    try:
+        xml = content.decode("utf-8-sig")
+        root = ElementTree.fromstring(xml)
+    except (UnicodeError, ElementTree.ParseError, DefusedXmlException, ValueError) as exc:
+        raise ValueError("올바른 UTF-8 MusicXML 문서를 선택해 주세요.") from exc
+    kind = root.tag.rsplit("}", 1)[-1]
+    if kind == "score-partwise":
+        parts = root.findall("{*}part")
+        measures = root.findall("{*}part/{*}measure")
+        part_count = len(parts)
+        measure_count = len(measures)
+    elif kind == "score-timewise":
+        bars = root.findall("{*}measure")
+        measures = root.findall("{*}measure/{*}part")
+        part_count = len({part.get("id") for part in measures})
+        measure_count = len(bars) * part_count
+    else:
+        raise ValueError("MusicXML 총보 또는 파트보 문서를 선택해 주세요.")
+    if part_count > 64 or measure_count > 32_000:
+        raise ValueError("반주가 64개 파트 또는 전체 32,000개 파트 마디를 초과했습니다.")
+    for measure in measures:
+        for note in measure.iterfind("{*}note"):
+            step = note.findtext("{*}pitch/{*}step", "").strip()
+            octave = note.findtext("{*}pitch/{*}octave", "").strip()
+            if (
+                step not in {"A", "B", "C", "D", "E", "F", "G"}
+                or len(octave) > 2
+                or not octave.lstrip("-").isdecimal()
+            ):
+                continue
+            if note.find("{*}cue") is not None or note.find("{*}rest") is not None:
+                continue
+            try:
+                duration = float(note.findtext("{*}duration", ""))
+            except ValueError:
+                continue
+            if duration > 0 and math.isfinite(duration):
+                source = AccompanimentOut(job_id=source_id, music_xml=xml, source_kind="file", file_name=name)
+                return gzip.compress(
+                    FILE_PREFIX + source.model_dump_json().encode(), compresslevel=3, mtime=0
+                )
+    raise ValueError("반주로 재생할 음높이와 길이가 있는 음표를 찾지 못했습니다.")

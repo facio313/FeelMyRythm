@@ -15,6 +15,7 @@ import {
   locate,
   seekPoint,
   type PerformanceTimeline,
+  type PracticeLoop,
   type TempoMap,
 } from '@feelmyrythm/core';
 import { nativeBridge } from '@feelmyrythm/mobile';
@@ -32,6 +33,7 @@ import { createPlatformAudioEngine, type ManagedAudioEngine } from './audioEngin
 export interface MetronomePosition {
   measureNumber: number;
   pass: number;
+  practiceIteration?: number;
   beatIndex: number;
   beatCount: number;
   sectionId: string;
@@ -54,6 +56,7 @@ export interface MetronomeController {
     withCountIn?: boolean,
     accompaniment?: ScoreAccompaniment,
     practiceSpeedPercent?: number,
+    practiceLoop?: PracticeLoop,
   ) => Promise<void>;
   startSynchronized: (options: {
     measure: number;
@@ -135,7 +138,7 @@ function frameFor(
   fallback: MetronomePosition,
   visualOffsetMs: number,
   anchor: DisplayAnchor | null,
-): BeatFrame {
+): BeatFrame & { practiceIteration?: number } {
   if (!engine || !transport?.isPlaying) {
     return {
       beatIndex: fallback.beatIndex,
@@ -158,6 +161,9 @@ function frameFor(
       accent: 0,
       measureNumber: anchor.position.measureNumber,
       pass: anchor.position.pass,
+      ...(anchor.position.practiceIteration === undefined
+        ? {}
+        : { practiceIteration: anchor.position.practiceIteration }),
       sectionId: anchor.position.sectionId,
       ...(anchor.position.bpm === undefined ? {} : { bpm: anchor.position.bpm }),
       isWaiting: true,
@@ -181,6 +187,9 @@ function frameFor(
         countInValue: current.countdown,
         measureNumber: anchor.position.measureNumber,
         pass: anchor.position.pass,
+        ...(anchor.position.practiceIteration === undefined
+          ? {}
+          : { practiceIteration: anchor.position.practiceIteration }),
         sectionId: anchor.position.sectionId,
         ...(anchor.position.bpm === undefined ? {} : { bpm: anchor.position.bpm }),
       };
@@ -200,6 +209,9 @@ function frameFor(
   const context = {
     measureNumber: entry.measureNumber,
     pass: entry.pass,
+    ...(entry.practiceIteration === undefined
+      ? {}
+      : { practiceIteration: entry.practiceIteration }),
     sectionId: entry.sectionId,
     ...(beat.bpm === undefined ? {} : { bpm: beat.bpm }),
   };
@@ -239,6 +251,9 @@ function frameFor(
       countInValue: cue.countdown,
       measureNumber: nextEntry.measureNumber,
       pass: nextEntry.pass,
+      ...(nextEntry.practiceIteration === undefined
+        ? {}
+        : { practiceIteration: nextEntry.practiceIteration }),
       sectionId: nextEntry.sectionId,
       ...(cue.bpm === undefined ? {} : { bpm: cue.bpm }),
     };
@@ -271,7 +286,7 @@ function frameFor(
 }
 
 function positionFromFrame(
-  frame: BeatFrame,
+  frame: BeatFrame & { practiceIteration?: number },
   timeline: PerformanceTimeline,
   scheduled: ScheduledBeat | null,
   fallback: MetronomePosition,
@@ -279,6 +294,9 @@ function positionFromFrame(
   const entry = scheduled?.entryIndex === undefined ? null : timeline.entries[scheduled.entryIndex];
   return {
     measureNumber: frame.measureNumber ?? entry?.measureNumber ?? 1,
+    ...(frame.practiceIteration === undefined
+      ? {}
+      : { practiceIteration: frame.practiceIteration }),
     pass: frame.pass ?? scheduled?.pass ?? entry?.pass ?? fallback.pass,
     beatIndex: frame.beatIndex,
     beatCount: frame.beatCount,
@@ -312,6 +330,7 @@ export function useMetronome(
   const sourceTimeline = useMemo(() => expandTimeline(map), [map]);
   const timelineRef = useRef(sourceTimeline);
   const practiceSpeed = useRef(ORIGINAL_SPEED);
+  const playingPracticeLoop = useRef(false);
   const engineRef = useRef<ManagedAudioEngine | null>(null);
   const usingForegroundAudio = useRef(false);
   const engineRetirementRef = useRef<Promise<void> | null>(null);
@@ -349,6 +368,9 @@ export function useMetronome(
       const position: MetronomePosition = {
         measureNumber: entry.measureNumber,
         pass: entry.pass,
+        ...(entry.practiceIteration === undefined
+          ? {}
+          : { practiceIteration: entry.practiceIteration }),
         beatIndex: entry.beats[located.beatIndex]!.beatIndex,
         beatCount: primaryBeatCount(timeline, located.entryIndex),
         sectionId: entry.sectionId,
@@ -393,6 +415,18 @@ export function useMetronome(
     void wakeLockRef.current?.release().catch(() => undefined);
     void nativeBridge.allowSleep();
   }, []);
+
+  const finishPlayback = useCallback(
+    (request: number, engine: AudioEngine) => {
+      if (request !== startRequestRef.current || !audioRequestedRef.current) return;
+      audioRequestedRef.current = false;
+      engine.stop();
+      clearDisplayPhase();
+      setPlaying(false);
+      releasePlaybackPower();
+    },
+    [clearDisplayPhase, releasePlaybackPower],
+  );
 
   const keepPlaybackAwake = useCallback(() => {
     if (playbackPowerActiveRef.current) return;
@@ -490,6 +524,8 @@ export function useMetronome(
   }, [getAudioEngine, startAudioEngine]);
 
   useEffect(() => {
+    // Finish a finite exercise using the exact map with which it started.
+    if (playingPracticeLoop.current && transportRef.current?.isPlaying) return;
     const previous = timelineRef.current;
     const timeline = scaleScoreTimeline(sourceTimeline, practiceSpeed.current);
     timelineRef.current = timeline;
@@ -565,6 +601,7 @@ export function useMetronome(
         if (
           current.measureNumber === nextPosition.measureNumber &&
           current.pass === nextPosition.pass &&
+          current.practiceIteration === nextPosition.practiceIteration &&
           current.beatIndex === nextPosition.beatIndex &&
           current.beatCount === nextPosition.beatCount &&
           current.sectionId === nextPosition.sectionId &&
@@ -620,6 +657,7 @@ export function useMetronome(
       withCountIn = true,
       accompaniment?: ScoreAccompaniment,
       practiceSpeedPercent = ORIGINAL_SPEED,
+      practiceLoop?: PracticeLoop,
     ) => {
       const percent = countInSource === 'score' ? practiceSpeedPercent : ORIGINAL_SPEED;
       const ratio = practiceSpeedRatio(percent);
@@ -640,10 +678,15 @@ export function useMetronome(
         audioClockRef.current.sampleNow(engine, performance.now());
         transport = new TimelineTransport(engine);
         transportRef.current = transport;
-        const timeline = scaleScoreTimeline(sourceTimeline, percent);
+        const loop = countInSource === 'score' ? practiceLoop : undefined;
+        const practiceTimeline = loop
+          ? expandTimeline(map, { practiceLoop: loop })
+          : sourceTimeline;
+        playingPracticeLoop.current = Boolean(loop);
+        const timeline = scaleScoreTimeline(practiceTimeline, percent);
         timelineRef.current = timeline;
         practiceSpeed.current = percent;
-        const sourceAnchor = seekPoint(sourceTimeline, measure, pass);
+        const sourceAnchor = loop ? 0 : seekPoint(sourceTimeline, measure, pass);
         const anchorTimelineTimeSec = sourceAnchor / ratio;
         const storedCountIn =
           countInSource === 'settings' ? localStorage.getItem('fmr.countInMeasures') : null;
@@ -655,7 +698,9 @@ export function useMetronome(
           ...map,
           countIn: { ...map.countIn, measures: preferredCountInMeasures },
         };
-        const rawCountIn = withCountIn ? buildCountIn(localPlaybackMap, sourceAnchor) : [];
+        const rawCountIn = withCountIn
+          ? buildCountIn(localPlaybackMap, sourceAnchor, practiceTimeline)
+          : [];
         const countInBeatCount = Math.max(1, ...rawCountIn.map((beat) => beat.beatIndex + 1));
         const countIn = rawCountIn.map((beat) => ({
           timeSec: (beat.timeSec - sourceAnchor) / ratio,
@@ -667,7 +712,7 @@ export function useMetronome(
           ? {
               ...timeline,
               tones: scaleScoreTones(
-                buildAccompanimentTones(map, sourceTimeline, accompaniment, sourceAnchor),
+                buildAccompanimentTones(map, practiceTimeline, accompaniment, sourceAnchor),
                 percent,
               ),
             }
@@ -680,12 +725,7 @@ export function useMetronome(
           anchorAudioTime,
           countIn,
         });
-        transport.scheduler.onEnded = () => {
-          audioRequestedRef.current = false;
-          clearDisplayPhase();
-          setPlaying(false);
-          releasePlaybackPower();
-        };
+        transport.scheduler.onEnded = () => finishPlayback(request, engine);
         keepPlaybackAwake();
         setPlaying(true);
       } catch (error) {
@@ -706,6 +746,7 @@ export function useMetronome(
       sourceTimeline,
       getAudioEngine,
       keepPlaybackAwake,
+      finishPlayback,
       map,
       releasePlaybackPower,
       setDisplayAnchor,
@@ -730,6 +771,7 @@ export function useMetronome(
       withCountIn?: boolean;
     }) => {
       accompanimentRef.current = undefined;
+      playingPracticeLoop.current = false;
       const request = ++startRequestRef.current;
       audioRequestedRef.current = true;
       visualOffsetMsRef.current = readVisualOffsetMs();
@@ -813,12 +855,7 @@ export function useMetronome(
           anchorAudioTime,
           countIn,
         });
-        transport.scheduler.onEnded = () => {
-          audioRequestedRef.current = false;
-          clearDisplayPhase();
-          setPlaying(false);
-          releasePlaybackPower();
-        };
+        transport.scheduler.onEnded = () => finishPlayback(request, engine);
         keepPlaybackAwake();
         setPlaying(true);
       } catch (error) {
@@ -837,6 +874,7 @@ export function useMetronome(
       clearDisplayPhase,
       getAudioEngine,
       keepPlaybackAwake,
+      finishPlayback,
       map,
       releasePlaybackPower,
       setDisplayAnchor,

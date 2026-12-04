@@ -183,7 +183,12 @@ export class TunerEngine {
   private lastReading: TunerReading | null = null;
   private consecutiveMisses = 0;
   private inputPaused = false;
-  private candidate: { frequency: number; frames: number; weak: boolean } | null = null;
+  private candidate: {
+    frequency: number;
+    frames: number;
+    weak: boolean;
+    initialRms: number;
+  } | null = null;
 
   constructor(options: TunerEngineOptions = {}) {
     this.windowSize = options.windowSize ?? 4096;
@@ -276,12 +281,32 @@ export class TunerEngine {
     // Bow attacks and string decay can briefly move YIN to another harmonic.
     // Mixing different registers into a median can also display a note never played.
     if (!this.candidate || !withinSemitone(this.candidate.frequency, reading.frequency)) {
-      this.candidate = { frequency: reading.frequency, frames: 0, weak: false };
+      this.candidate = {
+        frequency: reading.frequency,
+        frames: 0,
+        weak: false,
+        initialRms: reading.rms,
+      };
     }
     this.candidate.frames += 1;
     this.candidate.weak ||= weak;
     const required = previous === null ? 2 : this.candidate.weak ? 4 : 3;
     if (this.candidate.frames < required) return false;
+    // A weak octave that lost at least 6 dB during confirmation can be the
+    // previous string's decaying harmonic. Recheck from its present level so
+    // a genuinely quieter sustained note can still establish itself.
+    if (
+      previous !== null &&
+      weak &&
+      reading.rms <= this.candidate.initialRms / 2 &&
+      withinSemitone(
+        Math.max(previous, reading.frequency),
+        2 * Math.min(previous, reading.frequency),
+      )
+    ) {
+      this.candidate = { frequency: reading.frequency, frames: 1, weak, initialRms: reading.rms };
+      return false;
+    }
     this.candidate = null;
     this.stabilizer.clear();
     return true;

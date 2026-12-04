@@ -24,6 +24,11 @@ const CalibrationPage = lazy(() =>
 const DashboardPage = lazy(() =>
   import('./pages/DashboardPage').then((module) => ({ default: module.DashboardPage })),
 );
+const GroupPracticeLibraryPage = lazy(() =>
+  import('./pages/GroupPracticeLibraryPage').then((module) => ({
+    default: module.GroupPracticeLibraryPage,
+  })),
+);
 const EditorPage = lazy(() =>
   import('./pages/EditorPage').then((module) => ({ default: module.EditorPage })),
 );
@@ -120,6 +125,10 @@ export function createAppRouter(basename = ROUTER_BASENAME) {
           <Route path="tuner" element={<TunerPage />} />
           <Route path="calibration" element={<CalibrationPage />} />
           <Route path="dashboard" element={<DashboardPage />} />
+          <Route
+            path="dashboard/groups/:groupId/practice-versions"
+            element={<GroupPracticeLibraryPage />}
+          />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="login" element={<LoginPage />} />
           <Route path="privacy" element={<PrivacyPage />} />

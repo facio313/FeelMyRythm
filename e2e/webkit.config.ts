@@ -17,9 +17,10 @@ export default defineConfig({
         '**/count-in.spec.ts',
         '**/tap-tempo.spec.ts',
         '**/tuner-reference.spec.ts',
+        '**/ux-accessibility.spec.ts',
         '**/accompaniment.spec.ts',
       ],
-      grep: /390×844 at 100%|follows focus mode|a slow pulse|tuner-reference.spec|at 75 percent|named PDF practice version|keeps the original score and map/,
+      grep: /390×844 at 100%|follows focus mode|a slow pulse|tuner-reference.spec|tuner keeps a sharp|at 75 percent|named PDF practice version|keeps the original score and map/,
       use: { ...devices['iPhone 13'], browserName: 'webkit' },
     },
     {

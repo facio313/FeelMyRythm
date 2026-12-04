@@ -80,14 +80,81 @@ function measure(midi, path) {
   };
 }
 
+// Build direct transitions from recordings rather than synthesizing octave-shifted copies.
+function sustainedExcerpt({ samples, rate }) {
+  for (let start = 0; start + 4096 <= samples.length; start += 2048) {
+    const frame = samples.subarray(start, start + 4096);
+    const energy = frame.reduce((sum, value) => sum + value * value, 0) / frame.length;
+    if (energy < 0.01 ** 2) continue;
+    const from = start + 2048 + Math.round(rate * 0.25);
+    const duration = Math.round(rate * 0.75);
+    if (from + duration > samples.length) break;
+    return samples.subarray(from, from + duration);
+  }
+  throw new Error('Recording does not contain the required 0.75 second excerpt.');
+}
+
+function measureTransition(from, to, secondGain) {
+  const first = readRecording(from.path);
+  const second = readRecording(to.path);
+  if (first.rate !== second.rate)
+    throw new Error('Both recordings must have the same sample rate.');
+  const before = sustainedExcerpt(first);
+  const after = sustainedExcerpt(second);
+  const samples = new Float32Array(before.length + after.length);
+  samples.set(before);
+  for (let i = 0; i < after.length; i++) samples[before.length + i] = after[i] * secondGain;
+  const tuner = new TunerEngine();
+  let firstCorrectMs = null;
+  let priorEstablished = false;
+  let priorAtBoundary = false;
+  let consecutiveCorrect = 0;
+  let confirmedMs = null;
+  for (let start = 0; start + 4096 <= samples.length; start += 2048) {
+    const end = start + 4096;
+    const reading = tuner.processFrame(samples.subarray(start, end), first.rate);
+    if (end <= before.length) {
+      priorAtBoundary = reading?.midi === from.midi;
+      priorEstablished ||= priorAtBoundary;
+      continue;
+    }
+    const ms = Math.round((1000 * (end - before.length)) / first.rate);
+    consecutiveCorrect = reading?.midi === to.midi ? consecutiveCorrect + 1 : 0;
+    if (consecutiveCorrect && firstCorrectMs === null) firstCorrectMs = ms;
+    if (consecutiveCorrect >= 2 && confirmedMs === null) confirmedMs = ms;
+  }
+  return {
+    from: basename(from.path),
+    to: basename(to.path),
+    secondGain,
+    priorEstablished,
+    priorAtBoundary,
+    firstCorrectMs,
+    confirmedMs,
+  };
+}
+
 const args = argv.slice(2);
-if (!args.length || args.length % 2 !== 0)
-  throw new Error('Provide a MIDI note number and WAV path for each recording.');
-const rows = [];
+const transitions = args[0] === '--transitions';
+if (transitions) args.shift();
+if (!args.length || args.length % (transitions ? 4 : 2) !== 0)
+  throw new Error('Provide MIDI/path pairs, grouped by two for --transitions.');
+const recordings = [];
 for (let i = 0; i < args.length; i += 2) {
   const midi = Number(args[i]);
   if (!Number.isInteger(midi) || midi < 0 || midi > 127)
     throw new Error('MIDI note must be 0–127.');
-  rows.push(measure(midi, args[i + 1]));
+  recordings.push({ midi, path: args[i + 1] });
+}
+const rows = [];
+if (transitions) {
+  for (let i = 0; i < recordings.length; i += 2) {
+    const pair = recordings.slice(i, i + 2);
+    for (const [from, to] of [pair, [...pair].reverse()]) {
+      for (const gain of [1, 0.5]) rows.push(measureTransition(from, to, gain));
+    }
+  }
+} else {
+  for (const { midi, path } of recordings) rows.push(measure(midi, path));
 }
 stdout.write(JSON.stringify(rows, null, 2) + '\n');

@@ -18,9 +18,10 @@ from xml.etree.ElementTree import Element, tostring
 from defusedxml import ElementTree
 from sqlalchemy import select, update
 
+from .accompaniment_file import ensure_accompaniment_row
 from .config import Settings
 from .db import Database
-from .models import OmrDraftJob, Score, ScoreAccompaniment
+from .models import OmrDraftJob, Score
 from .musicxml_alignment import written_measure_axis
 from .omr_geometry import read_book_regions
 from .storage import ObjectStorage
@@ -390,15 +391,12 @@ class OmrDraftManager:
             if job is None:
                 return
             if result.music_xml and len(result.music_xml) <= MAX_ACCOMPANIMENT_BYTES:
-                asset = db.get(ScoreAccompaniment, job.score_id)
-                previous = db.get(OmrDraftJob, asset.draft_job_id) if asset else None
+                asset = ensure_accompaniment_row(db, job.score_id)
+                previous = db.get(OmrDraftJob, asset.draft_job_id) if asset.draft_job_id else None
                 if previous is None or (previous.created_at, previous.id) <= (job.created_at, job.id):
                     data = gzip.compress(result.music_xml, compresslevel=3, mtime=0)
-                    if asset is None:
-                        db.add(ScoreAccompaniment(score_id=job.score_id, draft_job_id=job.id, draft_xml=data))
-                    else:
-                        asset.draft_job_id = job.id
-                        asset.draft_xml = data
+                    asset.draft_job_id = job.id
+                    asset.draft_xml = data
             job.status = "succeeded"
             job.regions = result.regions
             job.warnings = result.warnings

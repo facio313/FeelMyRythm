@@ -157,6 +157,8 @@ export interface TimelineMeasure {
   measureNumber: number;
   /** Number of times this score measure has been visited so far. */
   pass: number;
+  /** One-based traversal of a selected practice range, when enabled. */
+  practiceIteration?: number;
   sectionId: string;
   /** Absolute offset from performance timeline t=0. */
   startTimeSec: number;
@@ -179,7 +181,16 @@ export interface LocateResult {
   beatIndex: number;
 }
 
+/** Inclusive written score bounds, repeated a finite number of times. */
+export interface PracticeLoop {
+  startMeasure: number;
+  endMeasure: number;
+  /** Includes the first traversal. Supported range is 1 through 8. */
+  times: number;
+}
+
 export interface ExpandTimelineOptions {
+  practiceLoop?: PracticeLoop;
   /** Hard guard for repeat/navigation expansion. Defaults to 100,000. */
   maxEntries?: number;
 }

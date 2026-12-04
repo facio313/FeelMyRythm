@@ -87,6 +87,8 @@ def create_version(
         raise HTTPException(409, "requested tempo map revision not found")
     if body.start_measure > tempo.data["totalMeasures"]:
         raise HTTPException(422, "start measure exceeds the tempo map")
+    if body.practice_loop and body.practice_loop.end_measure > tempo.data["totalMeasures"]:
+        raise HTTPException(422, "practice loop exceeds the tempo map")
     mapping = db.scalar(select(MeasureMap).where(MeasureMap.score_id == score_id))
     if (mapping.id if mapping else None) != body.expected_measure_map_id or (
         mapping.revision if mapping else 0
@@ -120,6 +122,7 @@ def create_version(
             start_measure=body.start_measure,
             with_count_in=body.with_count_in,
             practice_speed_percent=body.practice_speed_percent,
+            practice_loop=body.practice_loop.model_dump(by_alias=True) if body.practice_loop else None,
             selected_part_ids=body.selected_part_ids,
             approved_job_id=body.approved_job_id,
             measure_map=MeasureMapOut.model_validate(mapping).model_dump(mode="json", by_alias=True)

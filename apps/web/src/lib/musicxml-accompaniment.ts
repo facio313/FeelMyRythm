@@ -8,6 +8,8 @@ import { children, childText, firstChild, parseScoreDocument } from './musicxml-
 export interface MusicXmlNote {
   /** Sounding MIDI pitch, including the active transposition. */
   midi: number;
+  /** MusicXML note-on dynamics, expressed as MIDI velocity. */
+  velocity?: number;
   /** Quarter notes from the actual beginning of this visit to the written measure. */
   onsetQuarters: number;
   durationQuarters: number;
@@ -42,6 +44,7 @@ interface PartState {
   divisions: number | undefined;
   transpose: number;
   staffTranspose: Map<string, number>;
+  velocity?: number;
 }
 
 function numeric(text: string | undefined): number {
@@ -108,6 +111,10 @@ export function scanMeasureRhythm(
       onEvent?.(event, cursor, 0);
       continue;
     }
+    if (kind === 'sound' || kind === 'direction') {
+      onEvent?.(event, cursor, 0);
+      continue;
+    }
     if (kind !== 'note' && kind !== 'forward' && kind !== 'backup') continue;
     if (kind === 'note' && firstChild(event, 'grace')) {
       chordBase = undefined;
@@ -140,6 +147,52 @@ export function scanMeasureRhythm(
   return furthest;
 }
 
+interface DynamicChange {
+  onset: number;
+  velocity: number;
+}
+
+function readVelocity(node: Element, warnings: Set<string>): number | undefined {
+  const text = node.getAttribute('dynamics');
+  if (text === null) return undefined;
+  const percent = numeric(text.trim());
+  if (!Number.isFinite(percent) || percent < 0) {
+    warnings.add('수치로 읽을 수 없는 강약은 건너뜁니다.');
+    return undefined;
+  }
+  // MusicXML defines 100 percent as MIDI forte (90), not maximum velocity.
+  return Math.min(127, Math.round(percent * 0.9));
+}
+
+function collectDynamics(
+  event: Element,
+  cursor: number,
+  state: PartState,
+  changes: DynamicChange[],
+  warnings: Set<string>,
+) {
+  const directionOffset = event.localName === 'direction' ? firstChild(event, 'offset') : undefined;
+  const sounds = event.localName === 'sound' ? [event] : children(event, 'sound');
+  for (const sound of sounds) {
+    const velocity = readVelocity(sound, warnings);
+    if (velocity === undefined) continue;
+    if (sound.hasAttribute('time-only')) {
+      warnings.add('특정 반복 회차에만 지정된 강약은 건너뜁니다.');
+      continue;
+    }
+    const offset =
+      firstChild(sound, 'offset') ??
+      (directionOffset?.getAttribute('sound') === 'yes' ? directionOffset : undefined);
+    const displacement = offset ? numeric(offset.textContent?.trim()) : 0;
+    const onset = displacement === 0 ? cursor : cursor + displacement / (state.divisions ?? NaN);
+    if (!Number.isFinite(onset) || onset < -epsilon || onset > maxMeasureQuarters) {
+      warnings.add('위치를 확인할 수 없는 강약 지시는 건너뜁니다.');
+      continue;
+    }
+    changes.push({ onset: Math.max(0, onset), velocity });
+  }
+}
+
 interface ParseBudget {
   measureCount: number;
   noteCount: number;
@@ -156,7 +209,12 @@ function parseMeasure(
     throw new Error('반주로 읽을 수 있는 전체 마디 수를 초과했습니다.');
   const notes: MusicXmlNote[] = [];
   if (!measure) return { notes, durationQuarters: 0 };
+  const changes: DynamicChange[] = [];
   const furthest = scanMeasureRhythm(measure, state, (event, onset, duration) => {
+    if (event.localName === 'sound' || event.localName === 'direction') {
+      collectDynamics(event, onset, state, changes, warnings);
+      return;
+    }
     if (event.localName === 'attributes') {
       updateAttributes(event, state, warnings);
       return;
@@ -188,8 +246,10 @@ function parseMeasure(
       if (tieStart || !Number.isFinite(soundingDuration) || soundingDuration <= 0)
         throw new Error('인식 반주의 음 종료 시점과 붙임줄을 확인해 주세요.');
     }
+    const velocity = readVelocity(event, warnings);
     notes.push({
       midi,
+      ...(velocity === undefined ? {} : { velocity }),
       onsetQuarters: onset,
       durationQuarters: soundingDuration,
       voice,
@@ -200,6 +260,24 @@ function parseMeasure(
   });
   // Voice 2 may appear last in the XML even when its first note starts at time zero.
   notes.sort((a, b) => a.onsetQuarters - b.onsetQuarters);
+  changes.sort((a, b) => a.onset - b.onset);
+  let changeIndex = 0;
+  // Apply in musical time. A second voice can be written after a later direction in the XML.
+  for (const note of notes) {
+    while (
+      changeIndex < changes.length &&
+      changes[changeIndex]!.onset <= note.onsetQuarters + epsilon
+    ) {
+      state.velocity = changes[changeIndex++]!.velocity;
+    }
+    if (note.velocity === undefined && state.velocity !== undefined) note.velocity = state.velocity;
+  }
+  // A mark during a final rest or at the bar line persists into the next measure.
+  for (; changeIndex < changes.length; changeIndex++) {
+    const change = changes[changeIndex]!;
+    if (change.onset <= furthest + epsilon) state.velocity = change.velocity;
+    else warnings.add('마디 밖에 놓인 강약 지시는 건너뜁니다.');
+  }
   return { notes, durationQuarters: furthest };
 }
 

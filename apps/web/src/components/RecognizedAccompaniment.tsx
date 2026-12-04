@@ -1,11 +1,13 @@
 import { Button } from '@feelmyrythm/ui';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ApiError, type ApiClient } from '../lib/api';
+import { MUSIC_XML_FILES, readMusicXml } from '../lib/musicxml';
 import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
 import {
   getRecognizedNotes,
   getRecognizedNotesStatus,
   approveRecognizedNotes,
+  publishAccompanimentFile,
 } from '../lib/scoreApi';
 import { useAsync } from '../lib/useAsync';
 import { ScoreAccompanimentControls } from './ScoreAccompanimentControls';
@@ -17,7 +19,12 @@ interface Props {
   canManage: boolean;
   playing: boolean;
   selection?: { blob: Blob; parts: MusicXmlPart[] };
-  onChange: (blob: Blob, parts: MusicXmlPart[], jobId: string, approved: boolean) => void;
+  onChange: (
+    blob: Blob,
+    parts: MusicXmlPart[],
+    jobId: string | undefined,
+    approved: boolean,
+  ) => void;
   onRelease: (blob: Blob) => void;
   onTempoDraft: (blob: Blob) => Promise<boolean>;
 }
@@ -58,6 +65,14 @@ export function RecognizedAccompaniment({
   const [opened, setOpened] = useState(false);
   const [review, setReview] = useState<{ id: string; trim: boolean }>();
   const modeName = useId();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [filePreview, setFilePreview] = useState<{
+    fileName: string;
+    blob: Blob;
+    expectedApprovedId: string | null;
+  }>();
+  const localFile = canManage ? filePreview : undefined;
+  const justShared = useRef<{ id: string; parts: MusicXmlPart[] } | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const status = useAsync(
@@ -65,36 +80,47 @@ export function RecognizedAccompaniment({
     [client, scoreId, opened, draftId],
   );
   const candidateId = canManage ? status.data?.draftJobId : undefined;
-  const reviewing = candidateId && review?.id === candidateId ? candidateId : undefined;
+  const reviewing =
+    !localFile && candidateId && review?.id === candidateId ? candidateId : undefined;
   const trim = Boolean(reviewing && review?.trim);
   const approvedId = status.data?.approvedJobId;
   const load = useAsync(async () => {
-    if (!reviewing && !approvedId) return null;
+    if (localFile || (!reviewing && !approvedId)) return null;
     const notes = await getRecognizedNotes(client, scoreId, reviewing, trim);
     if (trim && !notes?.trimMeasureOverruns)
       throw new Error('교정한 미리듣기를 불러오지 못했습니다.');
     return notes;
-  }, [client, scoreId, reviewing, approvedId, trim]);
+  }, [client, scoreId, reviewing, approvedId, trim, localFile]);
   const source = load.data;
-  const blob = useMemo(
+  const approvedOrDraftBlob = useMemo(
     () =>
       source
         ? new Blob([source.musicXml], { type: 'application/vnd.recordare.musicxml+xml' })
         : undefined,
     [source],
   );
+  const blob = localFile?.blob ?? approvedOrDraftBlob;
   useEffect(
     () => () => {
       if (blob) onRelease(blob);
     },
     [blob, onRelease],
   );
+  useEffect(() => {
+    const pending = justShared.current;
+    if (!pending || reviewing || localFile || !source || !approvedOrDraftBlob) return;
+    if (approvedId !== pending.id || source.jobId !== pending.id) return;
+    justShared.current = null;
+    onChange(approvedOrDraftBlob, pending.parts, pending.id, true);
+  }, [approvedId, approvedOrDraftBlob, source, reviewing, localFile, onChange]);
+
   const selectedParts = blob && selection?.blob === blob ? selection.parts : [];
   async function save(id: string | null) {
     setSaving(true);
     setNotice('');
     try {
       await approveRecognizedNotes(client, scoreId, id, approvedId ?? null, Boolean(id && trim));
+      justShared.current = id ? { id, parts: selectedParts } : null;
       setNotice(
         id
           ? '구성원이 이 악보를 다시 열면 승인한 반주를 선택할 수 있습니다.'
@@ -109,6 +135,49 @@ export function RecognizedAccompaniment({
           : '반주 공유 설정을 저장하지 못했습니다. 다시 시도하세요.',
       );
       status.reload();
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function prepareFile(file: File) {
+    if (!status.data || playing || saving || !canManage) return;
+    setSaving(true);
+    setNotice('');
+    try {
+      const xml = await readMusicXml(file);
+      const blob = new Blob([xml], { type: 'application/vnd.recordare.musicxml+xml' });
+      if (blob.size > 8 * 1024 * 1024)
+        throw new Error('압축을 푼 반주가 8 MiB를 넘습니다. 파트를 나눈 파일을 선택해 주세요.');
+      setReview(undefined);
+      setFilePreview({ fileName: file.name, blob, expectedApprovedId: status.data.approvedJobId });
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '반주 파일을 열지 못했습니다.');
+    } finally {
+      setSaving(false);
+      if (fileInput.current) fileInput.current.value = '';
+    }
+  }
+  async function shareFile() {
+    if (!localFile || !selectedParts.length || playing || saving) return;
+    setSaving(true);
+    setNotice('');
+    try {
+      const result = await publishAccompanimentFile(client, scoreId, localFile);
+      if (result.approvedJobId)
+        justShared.current = { id: result.approvedJobId, parts: selectedParts };
+      setNotice(`${localFile.fileName}의 반주 파트를 그룹에서 선택할 수 있습니다.`);
+      setFilePreview(undefined);
+      status.reload();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        setFilePreview(undefined);
+        status.reload();
+        setNotice(
+          '다른 리더가 공유 반주를 바꿨습니다. 최신 반주를 확인한 뒤 파일을 다시 선택해 주세요.',
+        );
+      } else {
+        setNotice(error instanceof Error ? error.message : '반주 파일을 공유하지 못했습니다.');
+      }
     } finally {
       setSaving(false);
     }
@@ -132,7 +201,7 @@ export function RecognizedAccompaniment({
         if (e.currentTarget.open) setOpened(true);
       }}
     >
-      <summary>악보 인식 반주</summary>
+      <summary>그룹 반주</summary>
       {load.loading || status.loading ? <p role="status">반주를 불러오는 중입니다.</p> : null}
       {load.error || status.error ? (
         <div role="alert">
@@ -154,9 +223,38 @@ export function RecognizedAccompaniment({
           </Button>
         </div>
       ) : null}
-      {opened && status.data && !approvedId && !reviewing ? (
+      {opened && status.data && !approvedId && !reviewing && !localFile ? (
         <p>이 악보에 공유된 반주가 없습니다.</p>
       ) : null}
+      {canManage && status.data && !reviewing && (
+        <div>
+          <input
+            ref={fileInput}
+            type="file"
+            hidden
+            accept={MUSIC_XML_FILES}
+            aria-label="공유할 반주 파일"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              if (file) void prepareFile(file);
+            }}
+          />
+          <Button disabled={playing || saving} onClick={() => fileInput.current?.click()}>
+            반주 파일 선택
+          </Button>
+          {localFile && (
+            <p>
+              내 미리듣기 · {localFile.fileName}. 파트를 선택해 확인한 뒤 파일의 모든 파트를 그룹에
+              공유할 수 있습니다.
+              {localFile.expectedApprovedId &&
+                ' 교체해도 저장한 연습 버전은 기존 반주를 사용합니다.'}
+            </p>
+          )}
+        </div>
+      )}
+      {!localFile && !reviewing && source?.sourceKind === 'file' && (
+        <p>공유 반주 파일 · {source.fileName}</p>
+      )}
       {reviewing ? (
         <fieldset disabled={playing || saving}>
           <legend>인식 반주 미리듣기 방식</legend>
@@ -193,17 +291,39 @@ export function RecognizedAccompaniment({
           useOmrReleases={Boolean(source?.trimMeasureOverruns)}
           playing={playing || saving}
           onChange={(parts) => {
-            if (source)
+            if (localFile) onChange(blob, parts, undefined, false);
+            else if (source)
               onChange(blob, parts, source.jobId, !reviewing && approvedId === source.jobId);
           }}
         />
       ) : null}
       {canManage && blob ? (
         <Button disabled={playing || saving} onClick={() => void reviewTempo(blob)}>
-          인식한 박자와 마디 검토
+          {localFile || source?.sourceKind === 'file'
+            ? '파일의 박자와 마디 검토'
+            : '인식한 박자와 마디 검토'}
         </Button>
       ) : null}
-      {candidateId && !reviewing ? (
+      {localFile && (
+        <div className="inline-actions">
+          <Button
+            disabled={playing || saving || !selectedParts.length}
+            onClick={() => void shareFile()}
+          >
+            이 파일을 그룹에 공유
+          </Button>
+          <Button
+            disabled={playing || saving}
+            onClick={() => {
+              setFilePreview(undefined);
+              setNotice('');
+            }}
+          >
+            미리듣기 닫기
+          </Button>
+        </div>
+      )}
+      {candidateId && !reviewing && !localFile ? (
         <Button
           disabled={playing || saving}
           onClick={() => {
@@ -240,7 +360,7 @@ export function RecognizedAccompaniment({
           </Button>
         </>
       ) : null}
-      {canManage && approvedId && !reviewing ? (
+      {canManage && approvedId && !reviewing && !localFile ? (
         <Button
           disabled={playing || saving}
           onClick={() => {

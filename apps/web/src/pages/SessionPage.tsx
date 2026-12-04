@@ -41,7 +41,7 @@ const initialSnapshot: RoomSnapshot = {
   connectionState: 'idle',
   connected: false,
   reconnecting: false,
-  offsetMs: 0,
+  offsetMs: Number.NaN,
   rttMs: Number.POSITIVE_INFINITY,
   error: undefined,
 };
@@ -56,7 +56,7 @@ export function describeRoomConnection(state: RoomConnectionState): {
     case 'authenticating':
       return { label: '인증 갱신 중', tone: 'warning' };
     case 'joined':
-      return { label: '동기화됨', tone: 'success' };
+      return { label: '방 연결됨', tone: 'success' };
     case 'reconnecting':
       return { label: '재연결 중', tone: 'warning' };
     case 'offline':
@@ -425,6 +425,10 @@ export function SessionPage() {
   const controlsEnabled =
     snapshot.connectionState === 'joined' && !pendingCommand && !preparingAudio;
   const connection = describeRoomConnection(snapshot.connectionState);
+  const measuredRtt =
+    snapshot.connectionState === 'joined' && Number.isFinite(snapshot.rttMs) && snapshot.rttMs >= 0
+      ? snapshot.rttMs
+      : undefined;
   const bluetoothDetectionStatus = readBluetoothDetectionStatus(localStorage);
   const transport = snapshot.transport;
 
@@ -947,10 +951,23 @@ export function SessionPage() {
           연결 정보{bluetoothDetectionStatus === 'unknown' ? ' · 무선 오디오 미확인' : ''}
         </summary>
         <p>방 코드: {roomId}</p>
-        <p>
-          고정 템포맵 revision {roomMetadata?.tempoMapRevision ?? '—'} · RTT{' '}
-          {Number.isFinite(snapshot.rttMs) ? snapshot.rttMs.toFixed(1) : '—'}ms
-        </p>
+        <p>고정 템포맵 revision {roomMetadata?.tempoMapRevision ?? '—'}</p>
+        {measuredRtt === undefined ? (
+          <p>서버와 이 기기의 시계 차이를 추정할 왕복 측정을 기다리는 중입니다.</p>
+        ) : (
+          <>
+            <p>최근 채택한 왕복 시간(RTT) {measuredRtt.toFixed(1)} ms</p>
+            <p>
+              이 표본에서 송수신 경로 때문에 가능한 시계 차이는 중간 추정값 기준 ±
+              {(Math.ceil((measuredRtt / 2) * 10) / 10).toFixed(1)} ms입니다. 왕복 시간만으로는 가는
+              길과 오는 길에 각각 얼마나 걸렸는지 알 수 없습니다.
+            </p>
+            <p>
+              기기의 송신·수신 시각과 서버의 수신 시각을 사용하며, 서버 송신 시각도 받으면 처리
+              시간을 뺍니다. 실제 클릭이 들리는 시각에는 각 기기의 오디오 출력 지연도 영향을 줍니다.
+            </p>
+          </>
+        )}
         <p>
           준비 버튼으로 이 기기의 소리를 켜세요. 재생 중 합류하면 다음 마디부터 따라갑니다. 템포맵
           수정은 새 세션부터 적용됩니다.

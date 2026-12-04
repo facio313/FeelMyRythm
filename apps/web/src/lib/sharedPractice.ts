@@ -43,17 +43,19 @@ export async function loadSharedPractice(
     startMeasure: detail.startMeasure,
     withCountIn: detail.withCountIn,
     practiceSpeedPercent: detail.practiceSpeedPercent,
+    ...(detail.practiceLoop ? { practiceLoop: detail.practiceLoop } : {}),
     tempoMap: { ...map, repertoireItemId: repertoireId, revision: revision.revision },
     accompanimentWithdrawn: Boolean(detail.approvedJobId && !notes),
     ...(detail.measureMap ? { measureMap: measureMapFromRecord(detail.measureMap).map } : {}),
     ...(notes
       ? {
+          sharedFileName: notes.sourceKind === 'file' ? notes.fileName : undefined,
           recognizedReview: {
             trimmed: notes.trimMeasureOverruns ?? false,
             messages: notes.reviewMessages ?? [],
           },
           accompaniment: {
-            name: '저장된 승인 반주',
+            name: notes.fileName ?? '저장된 승인 반주',
             xml: new Blob([notes.musicXml], { type: 'application/vnd.recordare.musicxml+xml' }),
           },
         }

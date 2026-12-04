@@ -41,6 +41,18 @@
       "AccompanimentOut": {
         "additionalProperties": false,
         "properties": {
+          "fileName": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename"
+          },
           "jobId": {
             "title": "Jobid",
             "type": "string"
@@ -55,6 +67,14 @@
             },
             "title": "Reviewmessages",
             "type": "array"
+          },
+          "sourceKind": {
+            "enum": [
+              "omr",
+              "file"
+            ],
+            "title": "Sourcekind",
+            "type": "string"
           },
           "trimMeasureOverruns": {
             "title": "Trimmeasureoverruns",
@@ -1134,6 +1154,106 @@
         "title": "GroupOut",
         "type": "object"
       },
+      "GroupPracticeLibraryEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "instrument": {
+            "title": "Instrument",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "full",
+              "part"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "projectName": {
+            "title": "Projectname",
+            "type": "string"
+          },
+          "repertoireId": {
+            "title": "Repertoireid",
+            "type": "string"
+          },
+          "repertoireTitle": {
+            "title": "Repertoiretitle",
+            "type": "string"
+          },
+          "scoreFilename": {
+            "title": "Scorefilename",
+            "type": "string"
+          },
+          "scoreId": {
+            "title": "Scoreid",
+            "type": "string"
+          },
+          "selectedPartIds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Selectedpartids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "projectName",
+          "repertoireId",
+          "repertoireTitle",
+          "scoreId",
+          "scoreFilename",
+          "kind",
+          "instrument",
+          "selectedPartIds"
+        ],
+        "title": "GroupPracticeLibraryEntry",
+        "type": "object"
+      },
+      "GroupPracticeLibraryPage": {
+        "additionalProperties": false,
+        "properties": {
+          "groupName": {
+            "title": "Groupname",
+            "type": "string"
+          },
+          "nextCursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nextcursor"
+          },
+          "versions": {
+            "items": {
+              "$ref": "#/components/schemas/GroupPracticeLibraryEntry"
+            },
+            "title": "Versions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "groupName",
+          "versions",
+          "nextCursor"
+        ],
+        "title": "GroupPracticeLibraryPage",
+        "type": "object"
+      },
       "GroupUpdate": {
         "additionalProperties": false,
         "properties": {
@@ -2138,6 +2258,34 @@
           }
         },
         "title": "PracticeLogUpdate",
+        "type": "object"
+      },
+      "PracticeLoop": {
+        "additionalProperties": false,
+        "properties": {
+          "endMeasure": {
+            "minimum": 1.0,
+            "title": "Endmeasure",
+            "type": "integer"
+          },
+          "startMeasure": {
+            "minimum": 1.0,
+            "title": "Startmeasure",
+            "type": "integer"
+          },
+          "times": {
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Times",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "startMeasure",
+          "endMeasure",
+          "times"
+        ],
+        "title": "PracticeLoop",
         "type": "object"
       },
       "PracticeSessionOut": {
@@ -3206,6 +3354,16 @@
             "title": "Name",
             "type": "string"
           },
+          "practiceLoop": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PracticeLoop"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "practiceSpeedPercent": {
             "default": 100,
             "maximum": 100.0,
@@ -3297,6 +3455,16 @@
             "title": "Name",
             "type": "string"
           },
+          "practiceLoop": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PracticeLoop"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "practiceSpeedPercent": {
             "maximum": 100.0,
             "minimum": 25.0,
@@ -3359,6 +3527,16 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "practiceLoop": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PracticeLoop"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "practiceSpeedPercent": {
             "maximum": 100.0,
@@ -6067,6 +6245,101 @@
         ]
       }
     },
+    "/api/groups/{group_id}/practice-versions": {
+      "get": {
+        "operationId": "list_group_versions_api_groups__group_id__practice_versions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 120,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "full",
+                    "part"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 90,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupPracticeLibraryPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Group Versions",
+        "tags": [
+          "groups and projects"
+        ]
+      }
+    },
     "/api/groups/{group_id}/projects": {
       "get": {
         "operationId": "list_projects_api_groups__group_id__projects_get",
@@ -7987,6 +8260,93 @@
           }
         ],
         "summary": "Approve Score Accompaniment",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
+    "/api/scores/{score_id}/accompaniment/file": {
+      "put": {
+        "operationId": "share_companion_file_api_scores__score_id__accompaniment_file_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "title": "Filename",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedApprovedJobId",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 36,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expectedapprovedjobid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/vnd.recordare.musicxml+xml": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccompanimentStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Share Companion File",
         "tags": [
           "scores"
         ]

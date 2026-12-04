@@ -1,0 +1,179 @@
+import type { components } from '@feelmyrythm/protocol';
+import { Button, Card, Field } from '@feelmyrythm/ui';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { PageHeader } from '../components/PageHeader';
+import { ApiError } from '../lib/api';
+import { useAuth } from '../lib/auth';
+import { useAsync } from '../lib/useAsync';
+
+export function GroupPracticeLibraryPage() {
+  const { groupId } = useParams<{ groupId: string }>();
+  const { user, client } = useAuth();
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const query = params.toString();
+  const library = useAsync(async () => {
+    if (!user || !groupId) return null;
+    return client.get<components['schemas']['GroupPracticeLibraryPage']>(
+      '/groups/' + encodeURIComponent(groupId) + '/practice-versions' + (query ? '?' + query : ''),
+    );
+  }, [client, user?.id, groupId, query]);
+  const cursor = params.get('cursor');
+  const nextCursor = library.data?.nextCursor;
+  const historyState: unknown = location.state;
+  const hasPrevious =
+    typeof historyState === 'object' &&
+    historyState !== null &&
+    'groupPracticePage' in historyState &&
+    historyState.groupPracticePage === true;
+  const versions = library.data?.versions;
+  const denied = library.error instanceof ApiError && [403, 404].includes(library.error.status);
+  const buttonClass = 'fmr-button fmr-button--secondary fmr-button--default';
+  return (
+    <div className="page">
+      <PageHeader
+        title="그룹 연습 버전"
+        eyebrow={library.data?.groupName ?? '프로젝트'}
+        actions={
+          <Link className={buttonClass} to="/dashboard">
+            프로젝트로
+          </Link>
+        }
+      />
+      {!user ? (
+        <Card>
+          <p>그룹의 연습 버전을 보려면 로그인하세요.</p>
+          <Link className={buttonClass} to="/login">
+            로그인
+          </Link>
+        </Card>
+      ) : (
+        <Card>
+          <form
+            key={(groupId ?? '') + ':' + (params.get('q') ?? '') + ':' + (params.get('kind') ?? '')}
+            className="practice-library__form"
+            role="search"
+            aria-label="그룹 연습 버전 검색"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const data = new FormData(event.currentTarget);
+              const next = new URLSearchParams();
+              const search = data.get('q');
+              const term = typeof search === 'string' ? search.trim() : '';
+              const kind = data.get('kind');
+              if (term) next.set('q', term);
+              if (kind === 'full' || kind === 'part') next.set('kind', kind);
+              setParams(next);
+            }}
+          >
+            <Field
+              label="검색어"
+              type="search"
+              name="q"
+              maxLength={120}
+              aria-describedby="group-practice-search-fields"
+              defaultValue={params.get('q') ?? ''}
+            />
+            <label className="fmr-field">
+              <span className="fmr-field__label">악보 구분</span>
+              <select className="fmr-input" name="kind" defaultValue={params.get('kind') ?? ''}>
+                <option value="">모든 악보</option>
+                <option value="full">총보</option>
+                <option value="part">파트보</option>
+              </select>
+            </label>
+            <Button type="submit">검색</Button>
+          </form>
+          <p className="subtle" id="group-practice-search-fields">
+            버전명, 프로젝트명, 곡명, 악보 파일명, 악보에 등록한 악기명, 선택한 반주 파트 ID로
+            검색합니다.
+          </p>
+          {library.loading ? <p role="status">연습 버전을 찾고 있습니다.</p> : null}
+          {library.error ? (
+            <div role="alert">
+              <p>
+                {denied
+                  ? '이 그룹의 연습 버전을 열 수 없습니다.'
+                  : '연습 버전을 불러오지 못했습니다.'}
+              </p>
+              {!denied ? <Button onClick={library.reload}>다시 시도</Button> : null}
+            </div>
+          ) : null}
+          {versions?.length === 0 ? (
+            <p role="status">
+              {params.get('q') || params.get('kind')
+                ? '검색 조건에 맞는 연습 버전이 없습니다.'
+                : '이 그룹에 저장한 연습 버전이 없습니다.'}
+            </p>
+          ) : null}
+          {versions?.length ? (
+            <ul className="practice-library__versions group-practice-results">
+              {versions.map((version) => (
+                <li key={version.id}>
+                  <div>
+                    <strong>{version.name}</strong>
+                    <span>
+                      {version.projectName} · {version.repertoireTitle}
+                    </span>
+                    <span>
+                      {version.scoreFilename} · {version.kind === 'full' ? '총보' : '파트보'}
+                      {version.instrument ? ' · ' + version.instrument : ''}
+                    </span>
+                    {version.selectedPartIds.length ? (
+                      <span>반주 파트 ID · {version.selectedPartIds.join(', ')}</span>
+                    ) : null}
+                  </div>
+                  <Link
+                    className={buttonClass}
+                    aria-label={version.name + ' 연습 버전 열기'}
+                    to={
+                      '/repertoire/' +
+                      encodeURIComponent(version.repertoireId) +
+                      '/scores/' +
+                      encodeURIComponent(version.scoreId) +
+                      '?sharedPractice=' +
+                      encodeURIComponent(version.id)
+                    }
+                  >
+                    열기
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {cursor || nextCursor ? (
+            <nav className="cluster" aria-label="연습 버전 결과 페이지">
+              {cursor ? (
+                <Button
+                  onClick={() => {
+                    if (hasPrevious) {
+                      void navigate(-1);
+                      return;
+                    }
+                    const first = new URLSearchParams(params);
+                    first.delete('cursor');
+                    setParams(first);
+                  }}
+                >
+                  {hasPrevious ? '이전 결과' : '첫 결과로'}
+                </Button>
+              ) : null}
+              {nextCursor ? (
+                <Button
+                  onClick={() => {
+                    const next = new URLSearchParams(params);
+                    next.set('cursor', nextCursor);
+                    setParams(next, { state: { groupPracticePage: true } });
+                  }}
+                >
+                  다음 결과
+                </Button>
+              ) : null}
+            </nav>
+          ) : null}
+        </Card>
+      )}
+    </div>
+  );
+}

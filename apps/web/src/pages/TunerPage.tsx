@@ -45,6 +45,28 @@ function microphoneErrorMessage(error: unknown) {
   return '마이크 연결과 브라우저의 마이크 권한을 확인한 뒤 다시 시도하세요.';
 }
 
+function StableTuningMessage({ message }: { message: string }) {
+  const [announced, setAnnounced] = useState('한 음을 길게 연주하세요');
+  const lastMeasurement = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (message === announced) return;
+    // Cancel a pending direction if the player crosses the threshold again.
+    const remaining =
+      lastMeasurement.current === null ? 0 : 1500 - (performance.now() - lastMeasurement.current);
+    const timer = window.setTimeout(
+      () => {
+        lastMeasurement.current = performance.now();
+        setAnnounced(message);
+      },
+      Math.max(500, remaining),
+    );
+    return () => window.clearTimeout(timer);
+  }, [announced, message]);
+
+  return announced;
+}
+
 export function TunerPage() {
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -224,8 +246,12 @@ export function TunerPage() {
   if (running) guidance = '한 음을 길게 연주하세요';
   if (reading) {
     if (inTune) guidance = '음정이 맞아요';
-    else if (target && Math.abs(cents) >= 100) guidance = '목표음과 옥타브를 확인하세요';
-    else guidance = cents < 0 ? '조금 높이세요' : '조금 낮추세요';
+    else if (target && Math.abs(cents) >= 100) {
+      guidance =
+        cents < 0
+          ? '목표보다 낮아요. 줄과 옥타브를 확인하세요'
+          : '목표보다 높아요. 줄과 옥타브를 확인하세요';
+    } else guidance = cents < 0 ? '조금 높이세요' : '조금 낮추세요';
   }
   if (tonePhase !== 'off')
     guidance = running ? '기준음 재생 중 · 마이크 측정 일시정지' : '기준음을 듣고 있어요';
@@ -260,9 +286,18 @@ export function TunerPage() {
         </Card>
       ) : null}
       <Card className="tuner-card">
-        <div className="tuner-note" aria-label="측정한 음">
-          <span className="tuner-note__name">{reading?.name ?? '—'}</span>
-          <span className="tuner-note__octave">{reading?.octave ?? ''}</span>
+        <div className="tuner-note">
+          <span className="sr-only">
+            {reading
+              ? `측정한 음 ${reading.name.replace('♯', ' 샵')}, ${reading.octave}옥타브`
+              : '측정한 음 없음'}
+          </span>
+          <span className="tuner-note__name" aria-hidden>
+            {reading?.name ?? '—'}
+          </span>
+          <span className="tuner-note__octave" aria-hidden>
+            {reading?.octave ?? ''}
+          </span>
         </div>
         <div
           className="tuner-meter"
@@ -289,10 +324,16 @@ export function TunerPage() {
           ) : null}
         </div>
         <div className="tuner-reading">
-          <strong role="status" aria-label="조율 안내" aria-atomic="true">
-            {reading ? <span className="sr-only">{reference} 기준. </span> : null}
-            {guidance}
-          </strong>
+          <strong aria-hidden>{guidance}</strong>
+          <span className="sr-only" role="status" aria-label="조율 안내" aria-atomic="true">
+            {running && tonePhase === 'off' ? (
+              <StableTuningMessage
+                message={reading ? `${reference.replace('♯', ' 샵 ')} 기준. ${guidance}` : guidance}
+              />
+            ) : (
+              guidance
+            )}
+          </span>
           {reading ? (
             <span className="fmr-tabular">
               {reference} 기준 {deviation}
@@ -311,7 +352,7 @@ export function TunerPage() {
       </Card>
 
       <Card className="tuner-target-card">
-        <label htmlFor="tuner-target">목표음</label>
+        <label htmlFor="tuner-target">목표음 (실제 울리는 음)</label>
         <select
           id="tuner-target"
           className="fmr-input"
@@ -362,7 +403,7 @@ export function TunerPage() {
             <small>고악기·오케스트라 피치에 맞춰 선택하세요.</small>
           </span>
         </div>
-        <div className="concert-a-options" role="radiogroup" aria-label="기준음 A4">
+        <div className="concert-a-options" role="radiogroup" aria-label="기준음 A4, 단위 Hz">
           {TUNER_A4_PRESETS.map((preset, index) => (
             <Button
               key={preset}

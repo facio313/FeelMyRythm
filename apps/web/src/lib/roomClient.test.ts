@@ -283,6 +283,7 @@ describe('RoomClient protocol', () => {
     client.connect();
     const socket = FakeWebSocket.instances[0]!;
     const pings = () => envelopes(socket).filter((message) => message.type === 'PING');
+    expect(client.clockOffsetMs).toBeNaN();
     expect(new URL(socket.url).searchParams.get('clock')).toBe('4');
     socket.open();
     socket.message({ type: 'JOINED', payload: { userId: 'user-1', role: 'member' } });
@@ -320,10 +321,30 @@ describe('RoomClient protocol', () => {
     const replacement = FakeWebSocket.instances[1]!;
     replacement.open();
     expect(snapshot?.rttMs).toBe(Number.POSITIVE_INFINITY);
+    expect(client.clockOffsetMs).toBeNaN();
     replacement.message({ type: 'JOINED', payload: { userId: 'user-1', role: 'member' } });
-    now += 80;
-    vi.advanceTimersByTime(80);
-    expect(envelopes(replacement).filter((message) => message.type === 'PING')).toHaveLength(2);
+    // A new clock origin can yield a genuine offset of zero. Wait for this socket's burst.
+    for (let index = 0; index < 10; index++) {
+      const sentAt = now;
+      const ping = envelopes(replacement)
+        .filter((message) => message.type === 'PING')
+        .at(-1)!;
+      now += 10;
+      replacement.message({
+        type: 'PONG',
+        payload: {
+          t0: ping.payload.t0,
+          serverReceiveTimeNs: (sentAt + 5) * 1_000_000,
+          serverSendTimeNs: (sentAt + 5) * 1_000_000,
+        },
+      });
+      if (index < 9) {
+        expect(client.clockOffsetMs).toBeNaN();
+        now = sentAt + 80;
+        vi.advanceTimersByTime(80);
+      }
+    }
+    expect(client.clockOffsetMs).toBe(0);
     client.disconnect();
   });
 

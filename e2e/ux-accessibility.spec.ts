@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 test('667×375 tuner keeps the note, cents reading, and microphone action visible together', async ({
   page,
@@ -61,21 +61,20 @@ test('667×375 tuner keeps the note, cents reading, and microphone action visibl
   await expect(a442).toHaveAttribute('aria-checked', 'true');
 });
 
-for (const sampleRate of [48_000, 96_000]) {
-  test(`tuner follows a ${sampleRate} Hz microphone through silence, a low bass string, and fixed A4`, async ({
-    page,
-  }) => {
-    // Provide only the input stream. The app creates its real AudioWorklet,
-    // detects the pitch, stabilizes it, and drives the normal screen.
-    await page.addInitScript((rate) => {
-      const BrowserAudioContext = window.AudioContext;
-      window.AudioContext = class extends BrowserAudioContext {
-        constructor(options?: AudioContextOptions) {
-          super({ ...options, sampleRate: rate });
-        }
-      };
-      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
-        value: async () => {
+async function installTunerInput(page: Page, sampleRate = 48_000) {
+  // Provide only the input stream. The app creates its real AudioWorklet,
+  // detects the pitch, stabilizes it, and drives the normal screen.
+  await page.addInitScript((rate) => {
+    const BrowserAudioContext = window.AudioContext;
+    window.AudioContext = class extends BrowserAudioContext {
+      constructor(options?: AudioContextOptions) {
+        super({ ...options, sampleRate: rate });
+      }
+    };
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
           const audio = new AudioContext();
           await audio.resume();
           const oscillator = audio.createOscillator();
@@ -90,12 +89,21 @@ for (const sampleRate of [48_000, 96_000]) {
           }) as EventListener);
           return output.stream;
         },
-      });
-    }, sampleRate);
-    const play = (frequency: number) =>
-      page.evaluate((value) => {
-        window.dispatchEvent(new CustomEvent('tuner-test-tone', { detail: value }));
-      }, frequency);
+      },
+    });
+  }, sampleRate);
+}
+
+const playTunerInput = (page: Page, frequency: number) =>
+  page.evaluate((value) => {
+    window.dispatchEvent(new CustomEvent('tuner-test-tone', { detail: value }));
+  }, frequency);
+
+for (const sampleRate of [48_000, 96_000]) {
+  test(`tuner follows a ${sampleRate} Hz microphone through silence, a low bass string, and fixed A4`, async ({
+    page,
+  }) => {
+    await installTunerInput(page, sampleRate);
     await page.setViewportSize({ width: 667, height: 375 });
     await page.goto('/feelmyrythm/tuner');
     await page.getByRole('button', { name: '튜닝 시작' }).click();
@@ -104,22 +112,82 @@ for (const sampleRate of [48_000, 96_000]) {
     await expect(status).toContainText('한 음을 길게 연주하세요');
     await expect(meter).toHaveCount(0);
 
-    await play(41.2034);
+    await playTunerInput(page, 41.2034);
     await expect(status).toContainText('E1 기준. 음정이 맞아요');
     await page.getByRole('combobox', { name: '목표음' }).selectOption('바이올린-A4');
-    await play(453.4);
+    await playTunerInput(page, 453.4);
     await expect(status).toContainText('A4 기준. 조금 낮추세요');
     await expect(meter).toHaveAttribute('aria-valuetext', /A4 기준 \+5\d\.\d센트/);
-    await play(438);
+    await playTunerInput(page, 438);
     await expect(status).toContainText('조금 높이세요');
-    await play(440);
+    await playTunerInput(page, 440);
     await expect(status).toContainText('A4 기준. 음정이 맞아요');
-    await play(0);
+    await playTunerInput(page, 0);
     await expect(meter).toHaveCount(0);
     await page.getByRole('button', { name: '마이크 끄기' }).click();
     await expect(status).toHaveText('튜닝 시작을 누르세요');
   });
 }
+
+test('tuner keeps a sharp and octave together at 200 percent text and describes both sides of a fixed string', async ({
+  page,
+}) => {
+  await installTunerInput(page);
+  await page.setViewportSize({ width: 320, height: 650 });
+  await page.goto('/feelmyrythm/tuner');
+  await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+  const note = page.locator('.tuner-note');
+  const guide = page.getByRole('status', { name: '조율 안내' });
+  await expect(note).toMatchAriaSnapshot('- text: 측정한 음 없음');
+  await page.getByRole('radio', { name: '442' }).click();
+  const target = page.getByRole('combobox', { name: '목표음 (실제 울리는 음)', exact: true });
+  await target.selectOption('더블베이스·베이스 기타-E1');
+  await expect(page.getByRole('button', { name: '기준음 듣기' })).toHaveAccessibleDescription(
+    /E1.*41\.39 Hz/,
+  );
+  await target.selectOption('바이올린-A4');
+  await page.getByRole('button', { name: '튜닝 시작' }).click();
+  await playTunerInput(page, 469);
+  await expect(guide).toContainText('A4 기준. 목표보다 높아요. 줄과 옥타브를 확인하세요');
+  await expect(note).toMatchAriaSnapshot('- text: 측정한 음 A 샵, 4옥타브');
+  await expect(page.locator('.tuner-card')).toMatchAriaSnapshot(`
+    - text: 측정한 음 A 샵, 4옥타브
+    - meter "튜닝 편차"
+    - status "조율 안내": A4 기준. 목표보다 높아요. 줄과 옥타브를 확인하세요
+    - text: /A4 기준 [+][0-9.]+센트/
+    - button "마이크 끄기"
+  `);
+  for (const width of [320, 600, 667]) {
+    await page.setViewportSize({ width, height: width === 320 ? 650 : 375 });
+    const geometry = await note.evaluate((element) => {
+      const name = element.querySelector('.tuner-note__name')!;
+      const glyphs = new Range();
+      glyphs.selectNodeContents(name);
+      const box = element.getBoundingClientRect();
+      const card = element.closest('.tuner-card')!.getBoundingClientRect();
+      const region = document.querySelector('.app-content')!;
+      const meter = document.querySelector('.tuner-meter')!.getBoundingClientRect();
+      return {
+        lines: glyphs.getClientRects().length,
+        centerOffset: Math.abs((card.left + card.right - box.left - box.right) / 2),
+        avoidsMeter: box.right <= meter.left || box.bottom <= meter.top,
+        fitsCard: box.left >= card.left && box.right <= card.right,
+        horizontalOverflow: region.scrollWidth - region.clientWidth,
+      };
+    });
+    expect(geometry.lines).toBe(1);
+    expect(geometry.fitsCard).toBe(true);
+    expect(geometry.avoidsMeter).toBe(true);
+    expect(geometry.horizontalOverflow).toBeLessThanOrEqual(1);
+    if (width === 320) expect(geometry.centerOffset).toBeLessThan(1);
+  }
+  await playTunerInput(page, 221);
+  await expect(guide).toContainText('A4 기준. 목표보다 낮아요. 줄과 옥타브를 확인하세요');
+  await playTunerInput(page, 442);
+  await expect(guide).toContainText('A4 기준. 음정이 맞아요');
+  await playTunerInput(page, 0);
+  await expect(guide).toHaveText('한 음을 길게 연주하세요');
+});
 
 test('stand mode removes hidden controls from focus and exits on a touch double-tap', async ({
   page,

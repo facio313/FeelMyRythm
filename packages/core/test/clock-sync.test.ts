@@ -36,6 +36,33 @@ describe('clock offset estimation', () => {
     expect(estimate.offsetMs - offset).toBe(path.expectedError);
   });
 
+  it('allows a full half-RTT on either side of an identical four-timestamp midpoint', () => {
+    // Identical wire times can result from any of these clock offsets and one-way paths.
+    const observation = {
+      clientSendTimeMs: 1000,
+      serverTimeMs: 2100,
+      serverSendTimeMs: 2140,
+      clientReceiveTimeMs: 1220,
+    };
+    const result = estimateClockSample(observation);
+    expect(result.rttMs).toBe(180);
+    expect(result.offsetMs).toBe(1010);
+    for (const upload of [0, 9, 90, 165, 180]) {
+      const download = 180 - upload;
+      const trueOffset = observation.serverTimeMs - observation.clientSendTimeMs - upload;
+      expect(observation.serverSendTimeMs - trueOffset + download).toBe(
+        observation.clientReceiveTimeMs,
+      );
+      expect(Math.abs(trueOffset - result.offsetMs)).toBeLessThanOrEqual(result.rttMs / 2);
+    }
+    expect(result.offsetMs - result.rttMs / 2).toBe(
+      observation.serverSendTimeMs - observation.clientReceiveTimeMs,
+    );
+    expect(result.offsetMs + result.rttMs / 2).toBe(
+      observation.serverTimeMs - observation.clientSendTimeMs,
+    );
+  });
+
   it('ranks four-timestamp samples by network round trip alongside legacy samples', () => {
     const best = {
       clientSendTimeMs: 0,
