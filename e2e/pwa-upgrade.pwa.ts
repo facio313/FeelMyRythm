@@ -146,7 +146,21 @@ test('opens a first PDF and saves and reopens a MusicXML practice version withou
   await offlinePage.reload();
   await expect(offlinePage.locator('.musicxml-sheet svg').first()).toBeVisible();
   await expect(offlinePage.getByRole('button', { name: '원래 악보 설정으로' })).toBeVisible();
+  const tones = await offlinePage.evaluateHandle(() => {
+    const times: number[] = [];
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward to the original oscillator.
+    const start = OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start = function (at = 0) {
+      times.push(at);
+      start.call(this, at);
+    };
+    return times;
+  });
   await offlinePage.getByRole('button', { name: '이 마디부터 재생' }).click();
   await expect(offlinePage.getByRole('button', { name: '악보 재생 정지' })).toBeVisible();
+  await expect
+    .poll(() => tones.evaluate((at) => (at.at(-1) ?? 0) - (at[0] ?? 0)))
+    .toBeGreaterThan(1);
+  await tones.dispose();
   await offlinePage.getByRole('button', { name: '악보 재생 정지' }).click();
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   BeatQueue,
@@ -6,6 +6,7 @@ import {
   LookaheadScheduler,
   SCHEDULER_TICK_MS,
   TimelineTransport,
+  WorkerSchedulerTimer,
   type AudioEngine,
   type ClickKind,
   type PerformanceTimelineLike,
@@ -68,6 +69,108 @@ class ManualTimer implements SchedulerTimer {
     if (this.running) this.listener?.();
   }
 }
+
+describe('WorkerSchedulerTimer startup', () => {
+  class TimerWorker {
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    readonly postMessage = vi.fn();
+    readonly terminate = vi.fn();
+    constructor(readonly url: string) {
+      workers.push(this);
+    }
+    tick() {
+      this.onmessage?.({ data: 'tick' });
+    }
+    fail() {
+      const error = new Event('error', { cancelable: true });
+      this.onerror?.(error);
+      return error;
+    }
+  }
+  const workers: TimerWorker[] = [];
+  function setup(online: boolean) {
+    workers.length = 0;
+    vi.stubGlobal('Worker', TimerWorker);
+    vi.stubGlobal('navigator', { onLine: online });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const blob = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:timer');
+    const listener = vi.fn();
+    const timer = new WorkerSchedulerTimer();
+    timer.start(listener);
+    return { timer, listener, blob };
+  }
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('retries a failed offline launch once with exactly the embedded timer script', async () => {
+    const { timer, listener, blob } = setup(false);
+    const first = workers[0]!;
+    expect(first.url).toBe('blob:timer');
+    expect(first.postMessage).toHaveBeenCalledWith('start');
+    expect(first.fail().defaultPrevented).toBe(true);
+    const fallback = workers[1]!;
+    expect(first.terminate).toHaveBeenCalledOnce();
+    const source = blob.mock.calls[0]![0];
+    if (!(source instanceof Blob)) throw new Error('Expected a Blob timer script');
+    const script = await source.text();
+    expect(fallback.url).toBe('data:application/javascript,' + encodeURIComponent(script));
+    expect(fallback.postMessage).toHaveBeenCalledWith('start');
+    first.tick();
+    first.fail();
+    expect(listener).not.toHaveBeenCalled();
+    expect(workers).toHaveLength(2);
+    fallback.tick();
+    expect(listener).toHaveBeenCalledOnce();
+    timer.stop();
+    expect(fallback.terminate).toHaveBeenCalledOnce();
+    fallback.tick();
+    expect(listener).toHaveBeenCalledOnce();
+  });
+
+  it('preserves an error from the fallback without allocating a third worker', () => {
+    const { timer, listener } = setup(false);
+    workers[0]!.fail();
+    expect(workers[1]!.fail().defaultPrevented).toBe(false);
+    expect(workers).toHaveLength(2);
+    expect(listener).not.toHaveBeenCalled();
+    timer.stop();
+  });
+
+  it('leaves foreground startup and errors after a successful offline tick on the original worker', () => {
+    for (const online of [true, false]) {
+      const { timer, listener } = setup(online);
+      const first = workers[0]!;
+      if (online) expect(first.fail().defaultPrevented).toBe(false);
+      first.tick();
+      expect(first.fail().defaultPrevented).toBe(false);
+      first.tick();
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(workers).toHaveLength(1);
+      timer.stop();
+    }
+  });
+
+  it('ignores queued errors and ticks from a replaced or stopped offline worker', () => {
+    const { timer, listener } = setup(false);
+    const first = workers[0]!;
+    const nextListener = vi.fn();
+    timer.start(nextListener);
+    const second = workers[1]!;
+    first.tick();
+    first.fail();
+    expect(listener).not.toHaveBeenCalled();
+    expect(workers).toHaveLength(2);
+    timer.stop();
+    second.tick();
+    second.fail();
+    expect(nextListener).not.toHaveBeenCalled();
+    expect(timer.running).toBe(false);
+    expect(workers).toHaveLength(2);
+  });
+});
 
 class NativeBatchEngine extends FakeEngine {
   readonly schedulingStrategy = 'entireTimeline' as const;

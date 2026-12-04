@@ -144,6 +144,8 @@ export interface SchedulerTimer {
   stop(): void;
 }
 
+const workerTimerScript = `let timer=null;onmessage=(event)=>{if(event.data==='start'){if(timer===null)timer=setInterval(()=>postMessage('tick'),${SCHEDULER_TICK_MS});}else if(event.data==='stop'){if(timer!==null)clearInterval(timer);timer=null;}};`;
+
 /** A main-thread controller whose cadence is generated inside a Web Worker. */
 export class WorkerSchedulerTimer implements SchedulerTimer {
   private worker: Worker | null = null;
@@ -166,15 +168,36 @@ export class WorkerSchedulerTimer implements SchedulerTimer {
       );
     }
 
-    const script = `let timer=null;onmessage=(event)=>{if(event.data==='start'){if(timer===null)timer=setInterval(()=>postMessage('tick'),${SCHEDULER_TICK_MS});}else if(event.data==='stop'){if(timer!==null)clearInterval(timer);timer=null;}};`;
-    const url = URL.createObjectURL(new Blob([script], { type: 'application/javascript' }));
+    const url = URL.createObjectURL(
+      new Blob([workerTimerScript], { type: 'application/javascript' }),
+    );
     try {
-      this.worker = new Worker(url);
+      this.startWorker(new Worker(url), listener, globalThis.navigator?.onLine === false);
     } finally {
       URL.revokeObjectURL(url);
     }
-    this.worker.onmessage = () => listener();
-    this.worker.postMessage('start');
+  }
+
+  private startWorker(worker: Worker, listener: () => void, retryOffline = false): void {
+    this.worker = worker;
+    let receivedTick = false;
+    worker.onmessage = ({ data }) => {
+      if (worker !== this.worker || data !== 'tick') return;
+      receivedTick = true;
+      listener();
+    };
+    if (retryOffline) {
+      // WebKit can reject a Blob URL offline before starting this local timer.
+      worker.onerror = (event) => {
+        if (worker !== this.worker || receivedTick) return;
+        worker.terminate();
+        this.worker = null;
+        event.preventDefault();
+        const url = 'data:application/javascript,' + encodeURIComponent(workerTimerScript);
+        this.startWorker(new Worker(url), listener);
+      };
+    }
+    worker.postMessage('start');
   }
 
   stop(): void {

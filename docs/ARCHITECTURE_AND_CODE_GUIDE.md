@@ -1602,6 +1602,8 @@ flowchart LR
 
 [PDF 내보내기](../apps/web/src/lib/annotatedPdf.ts)는 필요할 때만 `pdf-lib`를 로드해 원본 페이지에 벡터 펜과 투명한 한글·기호 이미지를 추가한다. 화면에서는 확대 시에도 PDF의 CSS 크기를 정규화 필기 표면과 일치시키고 비트맵 해상도만 제한한다. 표시한 CropBox와 회전에 맞춰 좌표를 PDF 공간으로 변환하고, 마디 앵커는 악보 화면과 공통 함수를 사용한다. 프로젝트의 읽기 범위는 다운로드 버튼을 누를 때 기존 REST 악보·곡 주석 API에서 다시 확인한다.
 
+Web Audio의 `WorkerSchedulerTimer`는 Blob 워커에 25ms 주기의 재예약 신호를 맡긴다. 오프라인에서 시작한 워커가 첫 신호 전에 비동기 오류를 보내면 같은 고정 코드를 data URL 워커로 한 번 재시도한다. 메시지에는 박·악보·계정 데이터가 들어가지 않으며 음을 예약하는 기준은 계속 오디오 시계다.
+
 OSMD가 여러 원본 마디를 쉼표 하나로 그리면 첫 마디만 그래픽 상자를 갖는다. `renderedMusicXmlRegions`는 원본 마디의 연속된 묶음 번호를 확인하고 그 상자를 나눈다. 따라서 재생·탐색·마디 앵커는 원래 마디 번호를 유지한다. [MusicXML의 여러 마디 쉼표 정의](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/multiple-rest/)
 
 ### 독립 악보의 마디 반복과 강약
