@@ -199,6 +199,7 @@ class PracticeVersionTagUpdate(ApiModel):
 
 
 class GroupPracticeLibraryEntry(ApiModel):
+    has_saved_score_metadata: bool = False
     tags: list[str]
     tag_revision: int
     id: str
@@ -1327,6 +1328,8 @@ class SharedPracticeVersionCreate(ApiModel):
 
 
 class SharedPracticeVersionSummary(ApiModel):
+    kind: Literal["full", "part"] | None = None
+    instrument: str | None = None
     tags: list[str]
     tag_revision: int
     with_beat_clicks: bool = True

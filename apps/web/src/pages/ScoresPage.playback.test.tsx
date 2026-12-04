@@ -220,57 +220,65 @@ describe('score playback ownership and tempo map connections', () => {
     },
   );
 
-  it('shows only the saved shared mapping when the shared version stores no kind or instrument', async () => {
-    authState.user = { id: 'player' };
-    const record = {
-      id: 'score-1',
-      repertoireId: 'song',
-      kind: 'part',
-      instrument: 'Cello',
-      filename: 'photo.png',
-      contentType: 'image/png',
-      sizeBytes: 5,
-      uploadStatus: 'ready',
-      createdAt: 'now',
-      updatedAt: 'now',
-    };
-    remoteScores.getScore.mockResolvedValue(record);
-    remoteScores.listScores.mockResolvedValue([record]);
-    const saved = {
-      id: 'mapping',
-      scoreId: record.id,
-      revision: 1,
-      measureNumberOffset: -2,
-      regions: [],
-      updatedAt: 'now',
-    };
-    remoteScores.getMeasureMap.mockResolvedValue({
-      id: 'new-map',
-      revision: 4,
-      map: { ...saved, measureNumberOffset: 9 },
-    });
-    authState.client.get.mockImplementation(async (url: string) => {
-      if (url.endsWith('/access')) return { role: 'member' };
-      if (url.endsWith('/practice-versions/take'))
-        return {
-          id: 'take',
-          scoreId: record.id,
-          name: '합주',
-          tempoMapRevision: 3,
-          startMeasure: 1,
-          withCountIn: true,
-          selectedPartIds: [],
-          measureMap: saved,
-        };
-      if (url.includes('/tempomap/')) return { data: map, revision: 3, repertoireId: 'song' };
-      return null;
-    });
-    render(scoreView({ repertoireItemId: 'song' }, '/scores/score-1?sharedPractice=take'));
-    await waitFor(() => expect(screen.getByLabelText(/공통 마디 번호 오프셋/)).toHaveValue(-2));
-    expect(screen.getByLabelText('악기', { exact: true })).toHaveValue('버전에 기록되지 않음');
-    expect(screen.getByLabelText('악보 종류')).toHaveDisplayValue('버전에 기록되지 않음');
-    expect(screen.getByLabelText('악보 종류')).toBeDisabled();
-  });
+  it.each([
+    { metadata: {}, kind: '버전에 기록되지 않음', instrument: '버전에 기록되지 않음' },
+    { metadata: { kind: 'full', instrument: 'Violin' }, kind: '총보', instrument: 'Violin' },
+    { metadata: { kind: 'part', instrument: '' }, kind: '파트보', instrument: '' },
+  ])(
+    'restores the shared mapping and its recorded score metadata ($kind)',
+    async ({ metadata, kind, instrument }) => {
+      authState.user = { id: 'player' };
+      const record = {
+        id: 'score-1',
+        repertoireId: 'song',
+        kind: 'part',
+        instrument: 'Cello',
+        filename: 'photo.png',
+        contentType: 'image/png',
+        sizeBytes: 5,
+        uploadStatus: 'ready',
+        createdAt: 'now',
+        updatedAt: 'now',
+      };
+      remoteScores.getScore.mockResolvedValue(record);
+      remoteScores.listScores.mockResolvedValue([record]);
+      const saved = {
+        id: 'mapping',
+        scoreId: record.id,
+        revision: 1,
+        measureNumberOffset: -2,
+        regions: [],
+        updatedAt: 'now',
+      };
+      remoteScores.getMeasureMap.mockResolvedValue({
+        id: 'new-map',
+        revision: 4,
+        map: { ...saved, measureNumberOffset: 9 },
+      });
+      authState.client.get.mockImplementation(async (url: string) => {
+        if (url.endsWith('/access')) return { role: 'member' };
+        if (url.endsWith('/practice-versions/take'))
+          return {
+            id: 'take',
+            scoreId: record.id,
+            name: '합주',
+            ...metadata,
+            tempoMapRevision: 3,
+            startMeasure: 1,
+            withCountIn: true,
+            selectedPartIds: [],
+            measureMap: saved,
+          };
+        if (url.includes('/tempomap/')) return { data: map, revision: 3, repertoireId: 'song' };
+        return null;
+      });
+      render(scoreView({ repertoireItemId: 'song' }, '/scores/score-1?sharedPractice=take'));
+      await waitFor(() => expect(screen.getByLabelText(/공통 마디 번호 오프셋/)).toHaveValue(-2));
+      expect(screen.getByLabelText('악기', { exact: true })).toHaveValue(instrument);
+      expect(screen.getByLabelText('악보 종류')).toHaveDisplayValue(kind);
+      expect(screen.getByLabelText('악보 종류')).toBeDisabled();
+    },
+  );
 
   it('keeps the session route, pinned revision, and audio owner while changing scores and following transport', async () => {
     authState.user = { id: 'player' };

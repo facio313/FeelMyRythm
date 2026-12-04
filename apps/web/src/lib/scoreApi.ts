@@ -377,10 +377,12 @@ export function publishAccompanimentFile(
   client: ApiClient,
   scoreId: string,
   source: { fileName: string; blob: Blob; expectedApprovedId: string | null },
+  expectedDraftJobId?: string,
 ): Promise<{ draftJobId: string | null; approvedJobId: string | null }> {
   const query = new URLSearchParams({ filename: source.fileName });
   if (source.expectedApprovedId !== null)
     query.set('expectedApprovedJobId', source.expectedApprovedId);
+  if (expectedDraftJobId) query.set('expectedDraftJobId', expectedDraftJobId);
   return client.request(`/scores/${segment(scoreId)}/accompaniment/file?${query}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/vnd.recordare.musicxml+xml' },

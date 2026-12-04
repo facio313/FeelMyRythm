@@ -38,6 +38,8 @@ export async function loadSharedPractice(
   return {
     id: detail.id,
     name: detail.name,
+    ...(detail.kind != null ? { kind: detail.kind } : {}),
+    ...(detail.instrument != null ? { instrument: detail.instrument } : {}),
     scoreId,
     selectedPartIds: detail.selectedPartIds,
     startMeasure: detail.startMeasure,

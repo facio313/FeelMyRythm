@@ -12,7 +12,7 @@ from app.omr import OmrDraftResult
 from app.omr_review import MAX_XML
 
 from .conftest import auth, tempo_map
-from .test_omr import _wait_for_job
+from .test_omr import FakeOmrProcessor, _wait_for_job
 from .test_scores_logs_musicxml import _uploaded_score
 
 MIME = "application/vnd.recordare.musicxml+xml"
@@ -248,3 +248,65 @@ def test_leader_demoted_during_file_validation_cannot_publish(
             finish.set()
         assert upload.result(timeout=10).status_code == 403
     assert client.get(path, headers=auth(ensemble["member"]["accessToken"])).json() is None
+
+
+def test_pitch_copy_rechecks_omr_candidate_after_upload_validation(
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client.app.state.omr_drafts.processor = FakeOmrProcessor()
+    token = ensemble["leader"]["accessToken"]
+    leader, member = auth(token), auth(ensemble["member"]["accessToken"])
+    score = _uploaded_score(client, ensemble)["id"]
+    path = f"/api/scores/{score}/accompaniment"
+
+    def recognize() -> str:
+        started = client.post(
+            f"/api/scores/{score}/omr-drafts", headers=leader, json={"expectedMeasureMapRevision": 0}
+        )
+        assert started.status_code == 202, started.text
+        job: str = started.json()["id"]
+        assert _wait_for_job(client, job, token)["status"] == "succeeded"
+        return job
+
+    def upload(headers: dict[str, str], **query: str):
+        return client.put(
+            path + "/file",
+            params={"filename": "review.musicxml", **query},
+            headers={**headers, "Content-Type": MIME},
+            content=XML.encode(),
+        )
+
+    assert upload(leader, expectedDraftJobId="missing").status_code == 409
+    first = recognize()
+    assert upload(member, expectedDraftJobId=first).status_code == 403
+    existing = upload(leader, expectedDraftJobId=first)
+    assert existing.status_code == 200, existing.text
+    approved = existing.json()["approvedJobId"]
+    entered, finish = Event(), Event()
+
+    def wait_before_mutation(content: bytearray, name: str, source_id: str) -> bytes:
+        packed = pack_companion_file(content, name, source_id)
+        entered.set()
+        assert finish.wait(10)
+        return packed
+
+    monkeypatch.setattr("app.routers.scores.pack_companion_file", wait_before_mutation)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(upload, leader, expectedApprovedJobId=approved, expectedDraftJobId=first)
+        try:
+            assert entered.wait(5)
+            second = recognize()
+            assert first != second
+        finally:
+            finish.set()
+        assert pending.result(timeout=10).status_code == 409
+    assert client.get(path + "/status", headers=leader).json() == {
+        "draftJobId": second,
+        "approvedJobId": approved,
+    }
+    assert client.get(path, headers=member).json()["jobId"] == approved
+    assert upload(leader, expectedApprovedJobId="other", expectedDraftJobId=second).status_code == 409
+    retry = upload(leader, expectedApprovedJobId=approved, expectedDraftJobId=second)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["draftJobId"] == second
+    assert retry.json()["approvedJobId"] != approved

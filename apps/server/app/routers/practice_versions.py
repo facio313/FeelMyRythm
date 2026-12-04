@@ -30,7 +30,11 @@ router = APIRouter(prefix="/api/scores/{score_id}/practice-versions", tags=["sco
 def _ready_score(score_id: str, db: DbSession, user: CurrentUser, *, editing: bool = False) -> Score:
     require_score(db, user, score_id, "leader" if editing else "member")
     query = select(Score).where(Score.id == score_id, Score.upload_status == "ready")
-    score = db.scalar(query.with_for_update() if editing else query)
+    if editing:
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(update(Score).where(Score.id == score_id).values(updated_at=Score.updated_at))
+        query = query.with_for_update().execution_options(populate_existing=True)
+    score = db.scalar(query)
     if score is None:
         raise HTTPException(404, "score not found")
     return score
@@ -122,6 +126,8 @@ def create_version(
         db.flush()
         version = SharedPracticeVersion(
             score_id=score.id,
+            kind=score.kind,
+            instrument=score.instrument,
             name=body.name,
             tags=body.tags,
             tempo_map_revision=tempo.revision,

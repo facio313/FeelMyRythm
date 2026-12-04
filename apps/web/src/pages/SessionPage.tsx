@@ -406,6 +406,22 @@ export function SessionPage() {
       if (nextSnapshot.connectionState === 'joined') {
         roomAuthRefreshRef.current = { roomId, attempted: false };
       }
+      const nextTransport = nextSnapshot.transport;
+      const scheduledStart = scheduledStartRef.current;
+      if (
+        scheduledStart !== undefined &&
+        nextTransport &&
+        (nextTransport.status === 'idle' ||
+          nextTransport.status === 'stopped' ||
+          (nextTransport.serverStartTime !== undefined &&
+            nextTransport.serverStartTime !== scheduledStart))
+      ) {
+        // Cancel in the socket handler: a render can otherwise let a retired beat fire.
+        // Only a natural end of the active run can stop playback for the whole room.
+        scheduledStartRef.current = undefined;
+        previousLocalPlayingRef.current = false;
+        stopMetronome();
+      }
       acknowledgePendingCommand(nextSnapshot);
       setSnapshot(nextSnapshot);
     });
@@ -420,6 +436,7 @@ export function SessionPage() {
     refreshRoomAuthorization,
     roomId,
     roomMetadata,
+    stopMetronome,
     tempoMap.revision,
     tokens,
   ]);
@@ -520,6 +537,7 @@ export function SessionPage() {
     previousLocalPlayingRef.current = playing;
     if (
       audioPrepared &&
+      scheduledStartRef.current !== undefined &&
       shouldStopRoomAfterLocalEnd({
         wasPlaying,
         playing,
@@ -552,6 +570,7 @@ export function SessionPage() {
         latestServerOffsetMs: () => roomClientRef.current?.clockOffsetMs ?? snapshot.offsetMs,
         withCountIn: transport.countIn,
       }).catch((error: unknown) => {
+        if (scheduledStartRef.current !== transport.serverStartTime) return;
         scheduledStartRef.current = undefined;
         setAudioPrepared(false);
         notify({
@@ -561,18 +580,12 @@ export function SessionPage() {
         });
       });
     }
-    if ((transport?.status === 'idle' || transport?.status === 'stopped') && playing) {
-      stopMetronome();
-      scheduledStartRef.current = undefined;
-    }
   }, [
     audioPrepared,
     notify,
-    playing,
     snapshot.offsetMs,
     snapshot.rttMs,
     startSynchronized,
-    stopMetronome,
     tempoMap.revision,
     transport,
   ]);

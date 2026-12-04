@@ -320,6 +320,8 @@ class SharedPracticeVersion(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     score_id: Mapped[str] = mapped_column(ForeignKey("scores.id", ondelete="CASCADE"))
+    kind: Mapped[str | None] = mapped_column(String(16))
+    instrument: Mapped[str | None] = mapped_column(String(120))
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
     tag_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     name: Mapped[str] = mapped_column(String(120))

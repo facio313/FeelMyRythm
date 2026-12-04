@@ -628,6 +628,94 @@ describe('session device status', () => {
   });
 
   it.each(['member', 'leader'] as const)(
+    'cancels a superseded %s playback on reconnect before the clock is ready',
+    async (role) => {
+      const snapshot = joinedSnapshot(role);
+      const original = {
+        ...snapshot.transport!,
+        status: 'playing' as const,
+        anchor: { measure: 1, pass: 1 },
+        serverStartTime: 500_000,
+      };
+      await renderJoinedSession({ ...snapshot, transport: original });
+      fireEvent.click(screen.getByRole('button', { name: '소리 켜고 합류' }));
+      await waitFor(() => expect(metronome.startSynchronized).toHaveBeenCalledOnce());
+      metronome.playing = true;
+      act(() => roomState.listener?.({ ...snapshot, transport: original }));
+      metronome.stop.mockClear();
+
+      const reconnect = { ...snapshot, offsetMs: Number.NaN, rttMs: Number.POSITIVE_INFINITY };
+      act(() => roomState.listener?.({ ...reconnect, transport: null }));
+      act(() => roomState.listener?.({ ...reconnect, transport: original }));
+      expect(metronome.stop).not.toHaveBeenCalled();
+
+      const replacement = {
+        ...original,
+        anchor: { measure: 3, pass: 1 },
+        serverStartTime: 515_000,
+      };
+      act(() => roomState.listener?.({ ...reconnect, transport: replacement }));
+      expect(metronome.stop).toHaveBeenCalledOnce();
+      metronome.playing = false;
+      act(() => roomState.listener?.({ ...reconnect, transport: replacement }));
+      expect(metronome.stop).toHaveBeenCalledOnce();
+      expect(metronome.startSynchronized).toHaveBeenCalledTimes(1);
+      expect(roomClient.stop).not.toHaveBeenCalled();
+
+      act(() => roomState.listener?.({ ...snapshot, transport: replacement }));
+      await waitFor(() => expect(metronome.startSynchronized).toHaveBeenCalledTimes(2));
+      expect(metronome.startSynchronized.mock.lastCall?.[0]).toMatchObject({
+        measure: 3,
+        serverStartTimeMs: 515_000,
+      });
+      expect(metronome.prepareAudio).toHaveBeenCalledOnce();
+
+      // After the replacement actually plays, its normal end still belongs to this run.
+      metronome.playing = true;
+      act(() => roomState.listener?.({ ...snapshot, transport: replacement }));
+      metronome.playing = false;
+      act(() => roomState.listener?.({ ...snapshot, transport: replacement }));
+      expect(roomClient.stop).toHaveBeenCalledTimes(role === 'leader' ? 1 : 0);
+    },
+  );
+
+  it('retires a pending local start when the room has already stopped', async () => {
+    const snapshot = joinedSnapshot();
+    const playing = {
+      ...snapshot.transport!,
+      status: 'playing' as const,
+      anchor: { measure: 1, pass: 1 },
+      serverStartTime: 500_000,
+    };
+    let failStart: ((error: Error) => void) | undefined;
+    metronome.startSynchronized.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          failStart = reject;
+        }),
+    );
+    await renderJoinedSession({ ...snapshot, transport: playing });
+    fireEvent.click(screen.getByRole('button', { name: '소리 켜고 합류' }));
+    await waitFor(() => expect(metronome.startSynchronized).toHaveBeenCalledOnce());
+    metronome.stop.mockClear();
+
+    act(() => roomState.listener?.(snapshot));
+    expect(metronome.stop).toHaveBeenCalledOnce();
+    await act(async () => {
+      failStart?.(new Error('Cancelled audio start'));
+    });
+    expect(notify).not.toHaveBeenCalled();
+    expect(roomClient.stop).not.toHaveBeenCalled();
+    act(() =>
+      roomState.listener?.({
+        ...snapshot,
+        transport: { ...playing, serverStartTime: 515_000 },
+      }),
+    );
+    await waitFor(() => expect(metronome.startSynchronized).toHaveBeenCalledTimes(2));
+  });
+
+  it.each(['member', 'leader'] as const)(
     'rejoins the existing transport after a local %s audio interruption',
     async (role) => {
       const snapshot = joinedSnapshot(role);

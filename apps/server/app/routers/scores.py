@@ -573,6 +573,7 @@ async def share_companion_file(
     user: CurrentUser,
     filename: str = Query(min_length=1, max_length=255),
     expected: str | None = Query(default=None, alias="expectedApprovedJobId", min_length=1, max_length=36),
+    expected_draft: str | None = Query(default=None, alias="expectedDraftJobId", min_length=1, max_length=36),
 ) -> AccompanimentStatus:
     score, _ = require_score(db, user, score_id, "leader")
     if score.upload_status != "ready":
@@ -611,6 +612,9 @@ async def share_companion_file(
         raise HTTPException(404, "score not found")
     asset = ensure_accompaniment_row(db, score.id)
     draft_id = asset.draft_job_id
+    # OMR completion takes this same score lock before replacing the candidate.
+    if expected_draft is not None and draft_id != expected_draft:
+        raise HTTPException(409, "recognition changed since review")
     changed = db.scalar(
         update(ScoreAccompaniment)
         .where(ScoreAccompaniment.score_id == score.id, ScoreAccompaniment.approved_job_id == expected)

@@ -1,9 +1,10 @@
 import { expandTimeline, seekPoint, type PracticeLoop, type TempoMap } from '@feelmyrythm/core';
 import { Button } from '@feelmyrythm/ui';
-import { useEffect, useId, useMemo, useRef, useState, type Ref } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { ApiError, type ApiClient } from '../lib/api';
 import { MUSIC_XML_FILES, readMusicXml } from '../lib/musicxml';
-import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
+import { parseMusicXmlAccompaniment, type MusicXmlPart } from '../lib/musicxml-accompaniment';
+import { OmrPitchCorrection } from './OmrPitchCorrection';
 import {
   getOmrDraft,
   getRecognizedNotes,
@@ -59,6 +60,20 @@ interface Props {
   onTempoDraft: (blob: Blob) => Promise<boolean>;
 }
 
+function scoreBaseName(scoreName: string) {
+  return (
+    scoreName
+      .split(/[\\/]/)
+      .pop()
+      ?.replace(/\.[^.]+$/, '') || '악보'
+  );
+}
+
+function checkFileSize(blob: Blob) {
+  if (blob.size > 8 * 1024 * 1024)
+    throw new Error('압축을 푼 반주가 8 MiB를 넘습니다. 파트를 나눈 파일을 선택해 주세요.');
+}
+
 function OriginalMusicXmlDownload({ blob, scoreName }: { blob: Blob; scoreName: string }) {
   const link = useRef<HTMLAnchorElement>(null);
   useEffect(() => {
@@ -71,13 +86,8 @@ function OriginalMusicXmlDownload({ blob, scoreName }: { blob: Blob; scoreName: 
       URL.revokeObjectURL(url);
     };
   }, [blob]);
-  const baseName =
-    scoreName
-      .split(/[\\/]/)
-      .pop()
-      ?.replace(/\.[^.]+$/, '') || '악보';
   return (
-    <a ref={link} className="fmr-button" download={baseName + '.musicxml'}>
+    <a ref={link} className="fmr-button" download={scoreBaseName(scoreName) + '.musicxml'}>
       원본 MusicXML 다운로드
     </a>
   );
@@ -130,8 +140,8 @@ export function RecognizedAccompaniment({
     fileName: string;
     blob: Blob;
     expectedApprovedId: string | null;
+    correction?: { jobId: string; description: string };
   }>();
-  const localFile = canManage ? filePreview : undefined;
   const justShared = useRef<{ id: string; parts: MusicXmlPart[] } | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
@@ -140,6 +150,10 @@ export function RecognizedAccompaniment({
     [client, scoreId, opened, draftId],
   );
   const candidateId = canManage ? status.data?.draftJobId : undefined;
+  const localFile =
+    canManage && (!filePreview?.correction || filePreview.correction.jobId === candidateId)
+      ? filePreview
+      : undefined;
   const reviewing =
     !localFile && candidateId && review?.id === candidateId ? candidateId : undefined;
   const trim = Boolean(reviewing && review?.trim);
@@ -219,6 +233,42 @@ export function RecognizedAccompaniment({
     [previewing, map, selectedParts, offset],
   );
   const cannotShare = tempoMapUnconfirmed || Boolean(shareIssue);
+  const activeCorrection = useRef<{ original?: Blob; file?: Blob }>({});
+  useLayoutEffect(() => {
+    activeCorrection.current = {
+      ...(originalDraft && !playing ? { original: originalDraft } : {}),
+      ...(localFile && !cannotShare && !playing ? { file: localFile.blob } : {}),
+    };
+    return () => {
+      activeCorrection.current = {};
+    };
+  }, [originalDraft, localFile, cannotShare, playing]);
+  async function previewCorrection(corrected: Blob, description: string) {
+    if (!originalDraft || !reviewing || !status.data || playing || saving) return;
+    checkFileSize(corrected);
+    setSaving(true);
+    try {
+      const xml = await corrected.text();
+      if (activeCorrection.current.original !== originalDraft) return;
+      const selectedIds = new Set(selectedParts.map((part) => part.id));
+      const parts = parseMusicXmlAccompaniment(xml).parts.filter((part) =>
+        selectedIds.has(part.id),
+      );
+      const suffix = '-음높이-교정.musicxml';
+      const base = [...scoreBaseName(scoreName)].slice(0, 255 - suffix.length).join('');
+      setReview(undefined);
+      setFilePreview({
+        fileName: base + suffix,
+        blob: corrected,
+        correction: { jobId: reviewing, description },
+        expectedApprovedId: status.data.approvedJobId,
+      });
+      onChange(corrected, parts, undefined, false);
+      setNotice('');
+    } finally {
+      setSaving(false);
+    }
+  }
   async function save(id: string | null) {
     if (id && cannotShare) return;
     setSaving(true);
@@ -251,8 +301,7 @@ export function RecognizedAccompaniment({
     try {
       const xml = await readMusicXml(file);
       const blob = new Blob([xml], { type: 'application/vnd.recordare.musicxml+xml' });
-      if (blob.size > 8 * 1024 * 1024)
-        throw new Error('압축을 푼 반주가 8 MiB를 넘습니다. 파트를 나눈 파일을 선택해 주세요.');
+      checkFileSize(blob);
       setReview(undefined);
       setFilePreview({ fileName: file.name, blob, expectedApprovedId: status.data.approvedJobId });
     } catch (error) {
@@ -267,7 +316,22 @@ export function RecognizedAccompaniment({
     setSaving(true);
     setNotice('');
     try {
-      const result = await publishAccompanimentFile(client, scoreId, localFile);
+      if (localFile.correction) {
+        const latest = await getRecognizedNotesStatus(client, scoreId);
+        if (activeCorrection.current.file !== localFile.blob) return;
+        if (latest.draftJobId !== localFile.correction.jobId) {
+          setFilePreview(undefined);
+          setNotice('인식 원본이 바뀌었습니다. 최신 결과를 열어 음높이를 다시 확인하세요.');
+          status.reload();
+          return;
+        }
+      }
+      const result = await publishAccompanimentFile(
+        client,
+        scoreId,
+        localFile,
+        localFile.correction?.jobId,
+      );
       if (result.approvedJobId)
         justShared.current = { id: result.approvedJobId, parts: selectedParts };
       setNotice(`${localFile.fileName}의 반주 파트를 그룹에서 선택할 수 있습니다.`);
@@ -278,7 +342,9 @@ export function RecognizedAccompaniment({
         setFilePreview(undefined);
         status.reload();
         setNotice(
-          '다른 리더가 공유 반주를 바꿨습니다. 최신 반주를 확인한 뒤 파일을 다시 선택해 주세요.',
+          localFile.correction
+            ? '인식 원본 또는 공유 반주가 바뀌었습니다. 최신 결과를 열어 다시 교정하세요.'
+            : '다른 리더가 공유 반주를 바꿨습니다. 최신 반주를 확인한 뒤 파일을 다시 선택해 주세요.',
         );
       } else {
         setNotice(error instanceof Error ? error.message : '반주 파일을 공유하지 못했습니다.');
@@ -360,6 +426,13 @@ export function RecognizedAccompaniment({
       ) : null}
       {originalDraft && (
         <div>
+          <OmrPitchCorrection
+            blob={originalDraft}
+            {...(selectedParts[0] ? { initialPart: selectedParts[0].id } : {})}
+            initialMeasure={startMeasure - offset}
+            disabled={playing || saving}
+            onPreview={previewCorrection}
+          />
           <OriginalMusicXmlDownload blob={originalDraft} scoreName={scoreName} />
           <p>외부 악보 편집기에서 음높이를 고친 뒤 교정한 파일을 선택해 미리 들으세요.</p>
         </div>
@@ -380,6 +453,7 @@ export function RecognizedAccompaniment({
           <Button disabled={playing || saving} onClick={() => fileInput.current?.click()}>
             {originalDraft ? '교정한 반주 파일 선택' : '반주 파일 선택'}
           </Button>
+          {localFile?.correction && <p>{localFile.correction.description}</p>}
           {localFile && (
             <p>
               내 미리듣기 · {localFile.fileName}. 파트를 선택해 확인한 뒤 파일의 모든 파트를 그룹에
@@ -473,6 +547,8 @@ export function RecognizedAccompaniment({
             disabled={playing || saving}
             onClick={() => {
               setFilePreview(undefined);
+              if (localFile.correction?.jobId === candidateId && candidateId)
+                setReview({ id: candidateId, trim: false });
               setNotice('');
             }}
           >

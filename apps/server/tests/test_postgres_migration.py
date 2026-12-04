@@ -327,9 +327,10 @@ def test_pre_alembic_production_schema_is_migrated_without_losing_rows(
             with engine.connect() as connection:
                 assert connection.execute(
                     text(
-                        "SELECT name, start_measure, practice_speed_percent, practice_loop FROM shared_practice_versions"
+                        "SELECT name, start_measure, practice_speed_percent, practice_loop, kind, instrument "
+                        "FROM shared_practice_versions"
                     )
-                ).one() == ("Old practice", 3, 100, None)
+                ).one() == ("Old practice", 3, 100, None, None, None)
                 assert connection.scalar(text("SELECT COUNT(*) FROM users")) == 1
                 assert connection.scalar(text("SELECT COUNT(*) FROM groups")) == 1
                 assert connection.scalar(text("SELECT COUNT(*) FROM group_members")) == 1

@@ -22,6 +22,7 @@ it('submits one group summary search and links directly to the matched saved ver
     scoreFilename: 'Spring.pdf',
     kind: 'part',
     instrument: 'Viola',
+    hasSavedScoreMetadata: true,
     selectedPartIds: ['P2', 'legacy'],
     selectedPartNames: { P2: '피아노' },
   };
@@ -52,6 +53,7 @@ it('submits one group summary search and links directly to the matched saved ver
     ),
   );
   expect(screen.getByText('반주 파트 · 피아노 (P2), legacy')).toBeVisible();
+  expect(screen.getByText(/저장 당시 · 파트보 · Viola/)).toBeVisible();
   expect(auth.client.get.mock.calls).toEqual([
     ['/groups/group/practice-versions'],
     ['/groups/group/practice-versions?q=%ED%94%BC%EC%95%84%EB%85%B8&kind=part'],

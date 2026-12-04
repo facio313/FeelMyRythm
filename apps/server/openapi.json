@@ -1172,6 +1172,11 @@
       "GroupPracticeLibraryEntry": {
         "additionalProperties": false,
         "properties": {
+          "hasSavedScoreMetadata": {
+            "default": false,
+            "title": "Hassavedscoremetadata",
+            "type": "boolean"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -3546,6 +3551,32 @@
             "title": "Id",
             "type": "string"
           },
+          "instrument": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instrument"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "full",
+                  "part"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
           "measureMap": {
             "anyOf": [
               {
@@ -3653,6 +3684,32 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "instrument": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instrument"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "full",
+                  "part"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
           },
           "name": {
             "title": "Name",
@@ -8490,6 +8547,24 @@
                 }
               ],
               "title": "Expectedapprovedjobid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedDraftJobId",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 36,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expecteddraftjobid"
             }
           }
         ],

@@ -228,6 +228,14 @@ export function SharedPracticeLibrary({
                 {version.name}
               </Button>
               <span>
+                {version.kind
+                  ? [
+                      version.kind === 'full' ? '총보' : '파트보',
+                      version.instrument || '악기 미지정',
+                    ].join(' · ')
+                  : '악보 종류·악기 저장 기록 없음'}
+              </span>
+              <span>
                 템포 버전 {version.tempoMapRevision} · {version.startMeasure}마디부터 ·{' '}
                 {version.practiceLoop &&
                   `${version.practiceLoop.endMeasure}마디까지 · ${version.practiceLoop.times}회 · `}

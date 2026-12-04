@@ -113,8 +113,9 @@ export function GroupPracticeLibraryPage() {
             <Button type="submit">검색</Button>
           </form>
           <p className="subtle" id="group-practice-search-fields">
-            버전명, 프로젝트명, 곡명, 악보 파일명, 악보에 등록한 악기명, 선택한 반주 파트의
-            이름·ID와 태그로 검색합니다.
+            버전명, 프로젝트명, 곡명, 악보 파일명, 저장 당시 악기명, 선택한 반주 파트의 이름·ID와
+            태그로 검색합니다. 악기와 악보 종류가 기록되지 않은 예전 버전은 현재 원본 정보로
+            찾습니다.
           </p>
           <PracticeTagTabs
             label="그룹 연습 태그"
@@ -151,7 +152,9 @@ export function GroupPracticeLibraryPage() {
                         {version.projectName} · {version.repertoireTitle}
                       </span>
                       <span>
-                        {version.scoreFilename} · {version.kind === 'full' ? '총보' : '파트보'}
+                        {version.scoreFilename} ·{' '}
+                        {version.hasSavedScoreMetadata ? '저장 당시' : '현재 원본 (저장 기록 없음)'}{' '}
+                        · {version.kind === 'full' ? '총보' : '파트보'}
                         {version.instrument ? ' · ' + version.instrument : ''}
                       </span>
                       {version.selectedPartIds.length ? (

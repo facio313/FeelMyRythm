@@ -1533,6 +1533,11 @@ export interface components {
         };
         /** GroupPracticeLibraryEntry */
         GroupPracticeLibraryEntry: {
+            /**
+             * Hassavedscoremetadata
+             * @default false
+             */
+            hasSavedScoreMetadata: boolean;
             /** Id */
             id: string;
             /** Instrument */
@@ -2430,6 +2435,10 @@ export interface components {
             createdAt: string;
             /** Id */
             id: string;
+            /** Instrument */
+            instrument?: string | null;
+            /** Kind */
+            kind?: ("full" | "part") | null;
             measureMap: components["schemas"]["MeasureMapOut"] | null;
             /** Name */
             name: string;
@@ -2469,6 +2478,10 @@ export interface components {
             createdAt: string;
             /** Id */
             id: string;
+            /** Instrument */
+            instrument?: string | null;
+            /** Kind */
+            kind?: ("full" | "part") | null;
             /** Name */
             name: string;
             practiceLoop?: components["schemas"]["PracticeLoop"] | null;
@@ -5103,6 +5116,7 @@ export interface operations {
             query: {
                 filename: string;
                 expectedApprovedJobId?: string | null;
+                expectedDraftJobId?: string | null;
             };
             header?: never;
             path: {

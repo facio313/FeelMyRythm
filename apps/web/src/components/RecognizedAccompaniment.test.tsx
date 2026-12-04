@@ -1,5 +1,5 @@
 import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { strToU8, zipSync } from 'fflate';
 import { useCallback, useState, type ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -154,6 +154,7 @@ it('previews a compressed musicmxl privately and sends the full named file only 
     const { url, init } = puts[attempt]!;
     expect(url.searchParams.get('filename')).toBe(fileName);
     expect(url.searchParams.get('expectedApprovedJobId')).toBe(expectedId);
+    expect(url.searchParams.has('expectedDraftJobId')).toBe(false);
     expect(new Headers(init.headers).get('Content-Type')).toBe(
       'application/vnd.recordare.musicxml+xml',
     );
@@ -184,6 +185,7 @@ it('lets a member read and select approved parts without exposing local uploads,
   );
   expect(screen.getByRole('checkbox', { name: 'Flute' })).toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'Piano' })).not.toBeChecked();
+  expect(screen.queryByText('한 음의 기보음 교정')).toBeNull();
   expect(screen.queryByLabelText('공유할 반주 파일')).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).not.toBeInTheDocument();
   expect(
@@ -257,6 +259,7 @@ it('downloads original notation for the current draft, then previews a pitch cor
   expect(downloaded).toBe(misread);
   fireEvent.click(screen.getByRole('radio', { name: '마디를 넘는 음을 끝에서 잘라 듣기' }));
   await screen.findByText('길이 교정');
+  expect(screen.queryByText('한 음의 기보음 교정')).toBeNull();
   expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
   expect(revokeUrl).toHaveBeenCalledWith('blob:original');
   fireEvent.click(screen.getByRole('radio', { name: '원본 음 길이' }));
@@ -298,6 +301,7 @@ it.each([
   mountReview(true);
   fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
   await screen.findByText('결과 수신');
+  expect(screen.queryByText('한 음의 기보음 교정')).toBeNull();
   expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
 });
 
@@ -478,3 +482,176 @@ it.each([
     else expect(share).toBeDisabled();
   },
 );
+
+function servePitchCorrection(replaceDuringUpload = false) {
+  const original = duet
+    .replace('<step>C</step>', '<step>D</step>')
+    .replace('<octave>4</octave>', '<octave>5</octave>')
+    .replaceAll('<measure number="1">', '<measure number="0" implicit="yes">');
+  let candidate = 'current';
+  let approved = 'previous';
+  let published: Blob | undefined;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input, init = {}) => {
+      const url = requestUrl(input);
+      if (url.pathname.endsWith('/status'))
+        return Response.json({ draftJobId: candidate, approvedJobId: approved });
+      if (url.pathname.endsWith('/file') && init.method === 'PUT') {
+        expect(url.searchParams.get('expectedApprovedJobId')).toBe('previous');
+        expect(url.searchParams.get('expectedDraftJobId')).toBe('current');
+        if (replaceDuringUpload) candidate = 'replacement';
+        if (url.searchParams.get('expectedDraftJobId') !== candidate)
+          return Response.json({ detail: 'recognition changed since review' }, { status: 409 });
+        expect(url.searchParams.get('filename')).toBe('봄 합주.op.12-음높이-교정.musicxml');
+        published = init.body as Blob;
+        approved = 'corrected-file';
+        return Response.json({ approvedJobId: approved, draftJobId: candidate });
+      }
+      expect(init.method ?? 'GET').toBe('GET');
+      if (url.searchParams.has('draftJobId')) {
+        return Response.json({ jobId: candidate, musicXml: original });
+      }
+      return Response.json({
+        jobId: approved,
+        sourceKind: 'file',
+        fileName: approved + '.xml',
+        musicXml: published ? await published.text() : duet,
+      });
+    }),
+  );
+  return {
+    original,
+    publication: () => published,
+    replace: () => {
+      candidate = 'replacement';
+    },
+  };
+}
+
+async function stageWrittenC5() {
+  fireEvent.click(await screen.findByText('한 음의 기보음 교정'));
+  expect(await screen.findByText('악보 순서 1마디 · 원본 번호 0')).toBeVisible();
+  const target = screen.getByRole('option', { name: /^D5 · 성부 1 · 보표 1 · 시작 0/ });
+  fireEvent.change(screen.getByLabelText('교정할 음표'), {
+    target: { value: (target as HTMLOptionElement).value },
+  });
+  expect(screen.getByRole('button', { name: '교정본 미리듣기 준비' })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText('새 음이름'), { target: { value: 'C' } });
+  fireEvent.click(screen.getByRole('button', { name: '교정본 미리듣기 준비' }));
+  return screen.findByRole('button', { name: '이 파일을 그룹에 공유' });
+}
+
+it('reparses a single D5 as C5 for the selected part, keeps the original on cancellation and publishes only an explicit file copy', async () => {
+  const { original, publication } = servePitchCorrection();
+  const onSelect = mountReview(true);
+  const examine = await screen.findByRole('button', { name: '인식한 반주 검토' });
+  fireEvent.click(examine);
+  await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+  openParts();
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Flute' }));
+  const [source, before] = onSelect.mock.lastCall!;
+  expect(before[0]?.measures[0]?.notes[0]?.midi).toBe(74);
+  fireEvent.click(screen.getByText('한 음의 기보음 교정'));
+  await screen.findByLabelText('교정할 음표');
+  fireEvent.click(screen.getByRole('button', { name: '교정 취소' }));
+  await waitFor(() => expect(screen.queryByLabelText('교정할 음표')).toBeNull());
+  expect(onSelect.mock.lastCall?.[0]).toBe(source);
+  expect(publication()).toBeUndefined();
+
+  const share = await stageWrittenC5();
+  expect(share).toBeEnabled();
+  expect(screen.getByText(/Flute · 악보 1마디 · 성부 1 · 보표 1 · D5 → C5/)).toBeVisible();
+  const [copy, after, job, shared] = onSelect.mock.lastCall!;
+  expect(copy).not.toBe(source);
+  expect(await source.text()).toBe(original);
+  expect(after.map((p) => p.id)).toEqual(['P1']);
+  expect(after[0]?.measures[0]?.notes[0]?.midi).toBe(72);
+  expect(after[0]?.measures[0]?.notes.slice(1)).toEqual(before[0]?.measures[0]?.notes.slice(1));
+  expect([job, shared]).toEqual([undefined, false]);
+  expect(publication()).toBeUndefined();
+  fireEvent.click(screen.getByRole('button', { name: '미리듣기 닫기' }));
+  await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+  openParts();
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Flute' }));
+  expect(onSelect.mock.lastCall?.[1][0]?.measures[0]?.notes[0]?.midi).toBe(74);
+  fireEvent.click(await stageWrittenC5());
+  await waitFor(() => expect(onSelect.mock.lastCall?.slice(2)).toEqual(['corrected-file', true]));
+  expect(await publication()!.text()).toBe(await copy.text());
+  expect(await source.text()).toBe(original);
+});
+
+it.each([
+  [false, /인식 원본이 바뀌었습니다/],
+  [true, /인식 원본 또는 공유 반주가 바뀌었습니다/],
+] as const)(
+  'discards a corrected candidate when its source is replaced (during PUT: %s)',
+  async (duringPut, message) => {
+    const state = servePitchCorrection(duringPut);
+    mountReview(true);
+    fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
+    await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+    openParts();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Flute' }));
+    const share = await stageWrittenC5();
+    if (!duringPut) state.replace();
+    fireEvent.click(share);
+    expect(await screen.findByText(message)).toBeVisible();
+    await screen.findByText('공유 반주 파일 · previous.xml');
+    expect(screen.queryByRole('button', { name: '이 파일을 그룹에 공유' })).toBeNull();
+    expect(state.publication()).toBeUndefined();
+  },
+);
+
+it('does not publish an abandoned copy when its status request resolves after leaving the score', async () => {
+  const state = servePitchCorrection();
+  mountReview(true);
+  fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
+  await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+  openParts();
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Flute' }));
+  const share = await stageWrittenC5();
+  const transport = globalThis.fetch;
+  let finish: ((r: Response) => void) | undefined;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>((input, init) =>
+      requestUrl(input).pathname.endsWith('/status')
+        ? new Promise<Response>((resolve) => {
+            finish = resolve;
+          })
+        : transport(input, init),
+    ),
+  );
+  fireEvent.click(share);
+  await waitFor(() => expect(finish).toBeDefined());
+  cleanup();
+  await act(async () => {
+    finish!(Response.json({ draftJobId: 'current', approvedJobId: 'previous' }));
+  });
+  expect(state.publication()).toBeUndefined();
+});
+
+it('keeps the map validation active for the corrected files selected piano part', async () => {
+  const writes = loadDuetWithLongPianoNote();
+  mountReview(true, practiceLocation());
+  fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
+  await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+  openParts();
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Piano' }));
+  fireEvent.click(screen.getByText('한 음의 기보음 교정'));
+  expect(await screen.findByLabelText('교정할 파트')).toHaveValue('p');
+  const target = await screen.findByRole('option', { name: /^F4 · 성부/ });
+  fireEvent.change(screen.getByLabelText('교정할 음표'), {
+    target: { value: (target as HTMLOptionElement).value },
+  });
+  fireEvent.change(screen.getByLabelText('새 음이름'), { target: { value: 'G' } });
+  fireEvent.click(screen.getByRole('button', { name: '교정본 미리듣기 준비' }));
+  const share = await screen.findByRole('button', { name: '이 파일을 그룹에 공유' });
+  expect(share).toBeDisabled();
+  expect(
+    screen.getByText(/선택한 반주를 이 템포맵으로 재생할 수 없습니다.*Piano의 1마디/),
+  ).toBeVisible();
+  fireEvent.click(share);
+  expect(writes).toEqual([]);
+});

@@ -38,6 +38,9 @@ def list_group_versions(
         .join(Project, Project.id == RepertoireItem.project_id)
     )
     visible_scores = (Project.group_id == group_id, Score.upload_status == "ready")
+    # NULL identifies a historical row. An explicitly empty saved instrument stays empty.
+    kind_at_save = func.coalesce(version.kind, Score.kind)
+    instrument_at_save = func.coalesce(version.instrument, Score.instrument)
     postgres = db.get_bind().dialect.name == "postgresql"
     if postgres:
         tag_values = func.json_array_elements_text(version.tags).table_valued("value").render_derived()
@@ -71,8 +74,9 @@ def list_group_versions(
             RepertoireItem.title.label("repertoire_title"),
             Score.id.label("score_id"),
             Score.filename.label("score_filename"),
-            Score.kind,
-            Score.instrument,
+            kind_at_save.label("kind"),
+            instrument_at_save.label("instrument"),
+            version.kind.is_not(None).label("has_saved_score_metadata"),
         )
         .select_from(scope)
         .where(*visible_scores)
@@ -98,7 +102,7 @@ def list_group_versions(
         tag_match = exists(
             select(1).select_from(tag_values).where(tag_values.c.value.icontains(term, autoescape=True))
         )
-        columns = (version.name, Project.name, RepertoireItem.title, Score.instrument, Score.filename)
+        columns = (version.name, Project.name, RepertoireItem.title, instrument_at_save, Score.filename)
         query = query.where(
             or_(
                 *(column.icontains(term, autoescape=True) for column in columns),
@@ -110,7 +114,7 @@ def list_group_versions(
     if tag is not None:
         query = query.where(exists(select(1).select_from(tag_values).where(tag_values.c.value == tag)))
     if kind:
-        query = query.where(Score.kind == kind)
+        query = query.where(kind_at_save == kind)
     if cursor:
         try:
             stamp, identifier = cursor.split("~")

@@ -409,6 +409,17 @@ function partId(element: Element): string {
   return id;
 }
 
+export function parseAccompanimentDocument(xml: string): Element {
+  if (xml.length > maxXmlCharacters)
+    throw new Error('MusicXML 반주 분석 크기 제한을 초과했습니다.');
+  let tokens = 0;
+  for (let at = xml.indexOf('<'); at !== -1; at = xml.indexOf('<', at + 1)) {
+    if (++tokens > maxMarkupTokens)
+      throw new Error('MusicXML 반주 분석 복잡도 제한을 초과했습니다.');
+  }
+  return parseScoreDocument(xml);
+}
+
 /** readMusicXml normalizes MXL to the same score string used for uncompressed input. */
 export function parseMusicXmlAccompaniment(
   xml: string,
@@ -417,14 +428,7 @@ export function parseMusicXmlAccompaniment(
     reviewNotation = false,
   }: { useOmrReleases?: boolean; reviewNotation?: boolean } = {},
 ): MusicXmlAccompaniment {
-  if (xml.length > maxXmlCharacters)
-    throw new Error('MusicXML 반주 분석 크기 제한을 초과했습니다.');
-  let tokens = 0;
-  for (let at = xml.indexOf('<'); at !== -1; at = xml.indexOf('<', at + 1)) {
-    if (++tokens > maxMarkupTokens)
-      throw new Error('MusicXML 반주 분석 복잡도 제한을 초과했습니다.');
-  }
-  const root = parseScoreDocument(xml);
+  const root = parseAccompanimentDocument(xml);
   const warnings = new Set<string>();
   const alignedGaps = alignPartwiseMeasures(root, (message) => warnings.add(message));
   const parts = new Map<string, MusicXmlPart>();

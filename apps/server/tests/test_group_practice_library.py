@@ -206,3 +206,82 @@ def test_selected_names_follow_the_saved_source_and_disappear_on_withdrawal(
         assert withdrawn["selectedPartIds"] == ["P2"] and withdrawn["selectedPartNames"] == {}
         assert withdrawn["accompaniment"] is None
     assert client.get(c, headers=member).json()["selectedPartNames"] == {"P2": "Flute"}
+
+
+def test_saved_score_classification_survives_source_edits_and_distinguishes_legacy_rows(
+    client: TestClient, ensemble: dict[str, Any]
+) -> None:
+    from .conftest import tempo_map
+
+    leader, member, outsider = (
+        auth(ensemble[role]["accessToken"]) for role in ("leader", "member", "outsider")
+    )
+    group = f"/api/groups/{ensemble['group']['id']}/practice-versions"
+    rep = ensemble["repertoire"]["id"]
+    score = _uploaded_score(client, ensemble, filename="Study.pdf")["id"]
+    api = f"/api/scores/{score}"
+    versions = api + "/practice-versions"
+    assert (
+        client.put(
+            f"/api/repertoire/{rep}/tempomap",
+            headers=leader,
+            json={"expectedRevision": 0, "data": tempo_map(rep)},
+        ).status_code
+        == 200
+    )
+    base = dict(
+        tempoMapRevision=1,
+        startMeasure=1,
+        withCountIn=True,
+        expectedMeasureMapId=None,
+        expectedMeasureMapRevision=0,
+        selectedPartIds=[],
+    )
+
+    def save(name: str) -> dict[str, Any]:
+        res = client.post(versions, headers=leader, json={**base, "name": name})
+        assert res.status_code == 201, res.text
+        return res.json()
+
+    def search(query: str, kind: str) -> list[dict[str, Any]]:
+        res = client.get(group, headers=member, params={"q": query, "kind": kind})
+        assert res.status_code == 200
+        return res.json()["versions"]
+
+    first = save("Early")
+    assert (first["kind"], first["instrument"]) == ("part", "violin")
+    with client.app.state.database.session_factory() as db:
+        legacy = SharedPracticeVersion(
+            name="Legacy",
+            score_id=score,
+            tempo_map_revision=1,
+            start_measure=1,
+            with_count_in=True,
+            selected_part_ids=[],
+        )
+        db.add(legacy)
+        db.commit()
+        older = legacy.id
+    assert client.patch(api, headers=leader, json={"kind": "full", "instrument": ""}).status_code == 200
+    blank = save("No instrument")
+    assert (blank["kind"], blank["instrument"]) == ("full", "")
+    assert client.patch(api, headers=leader, json={"kind": "full", "instrument": "Cello"}).status_code == 200
+    latest = save("Current")
+    assert {r["id"] for r in search("violin", "part")} == {first["id"]}
+    assert search("violin", "full") == search("Cello", "part") == []
+    matches = search("Cello", "full")
+    assert {r["id"]: r["hasSavedScoreMetadata"] for r in matches} == {older: False, latest["id"]: True}
+    assert {(r["kind"], r["instrument"]) for r in matches} == {("full", "Cello")}
+    assert {r["id"] for r in search("", "full")} == {older, blank["id"], latest["id"]}
+    assert search("No instrument", "full")[0]["instrument"] == ""
+    summaries = client.get(versions, headers=member).json()
+    for summary in summaries:
+        detail = client.get(versions + "/" + summary["id"], headers=member).json()
+        assert (summary["kind"], summary["instrument"]) == (detail["kind"], detail["instrument"])
+        if detail["id"] == older:
+            assert detail["kind"] is None and detail["instrument"] is None
+        else:
+            expected = next(v for v in (first, blank, latest) if v["id"] == detail["id"])
+            assert (detail["kind"], detail["instrument"]) == (expected["kind"], expected["instrument"])
+    assert client.post(versions, headers=member, json={**base, "name": "Denied"}).status_code == 403
+    assert client.get(group, headers=outsider).status_code == 403
