@@ -1,6 +1,6 @@
 import type { TempoMap } from '@feelmyrythm/core';
 import { deleteDB, openDB, type DBSchema } from 'idb';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   localDb,
   type CachedPracticeLog,
@@ -251,6 +251,65 @@ describe('offline storage', () => {
     await expect(localDb.getScore(scoreId, USER_A)).resolves.toMatchObject({ name: 'user-a.pdf' });
     await expect(localDb.getMeasureMap(scoreId, USER_A)).resolves.toEqual(mapA);
     await expect(localDb.listAnnotations(scoreId, USER_A)).resolves.toEqual([annotationA]);
+  });
+
+  it('lists only scoped metadata keys in id order and follows changes to optional instruments', async () => {
+    const repertoireItemId = 'metadata-piece';
+    const base: LocalScore = {
+      id: '둘',
+      repertoireItemId,
+      kind: 'part',
+      mimeType: 'application/pdf',
+      name: 'First.pdf',
+      updatedAt: '2026-11-20',
+      blob: new Blob(['pdf']),
+      accompaniment: { name: 'practice.xml', xml: new Blob(['xml']) },
+    };
+    const second = { ...base, id: 'a', name: 'Second.pdf', instrument: 'Violin' };
+    await localDb.putScore(base, USER_A);
+    await localDb.putScore(second, USER_A);
+    await localDb.putScore({ ...base, instrument: 'Bass' }, USER_B);
+    await localDb.putScore(
+      { ...base, id: 'other-piece', repertoireItemId: repertoireItemId + '-extra' },
+      USER_A,
+    );
+    await localDb.putScore(base);
+    const indexRead = vi.spyOn(IDBIndex.prototype, 'getAll');
+    const rowCursor = vi.spyOn(IDBIndex.prototype, 'openCursor');
+    const rowRead = vi.spyOn(IDBObjectStore.prototype, 'get');
+    const keyCursor = vi.spyOn(IDBIndex.prototype, 'openKeyCursor');
+    try {
+      const result = await localDb.listScoreSummaries(repertoireItemId, USER_A);
+      expect(result.map((row) => [row.id, row.instrument])).toEqual([
+        ['a', 'Violin'],
+        ['둘', undefined],
+      ]);
+      expect(
+        result.every(
+          (row) => !('blob' in row) && !('accompaniment' in row) && !('cacheOwnerId' in row),
+        ),
+      ).toBe(true);
+      expect(await localDb.listScoreSummaries(repertoireItemId)).toMatchObject([{ id: '둘' }]);
+      expect(await localDb.listCachedScoreIds(repertoireItemId, USER_A)).toEqual(['a', '둘']);
+      expect(await localDb.listScoreSummaries(repertoireItemId, USER_B)).toMatchObject([
+        { instrument: 'Bass' },
+      ]);
+      expect(keyCursor).toHaveBeenCalled();
+      expect(indexRead).not.toHaveBeenCalled();
+      expect(rowCursor).not.toHaveBeenCalled();
+      expect(rowRead).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+    await localDb.putScore({ ...base, id: second.id, updatedAt: '2026-12-04' }, USER_A);
+    const renamed = (await localDb.listScoreSummaries(repertoireItemId, USER_A))[0];
+    expect(renamed).toMatchObject({ id: 'a', name: 'First.pdf', updatedAt: '2026-12-04' });
+    expect(renamed).not.toHaveProperty('instrument');
+    await localDb.deleteScore(base.id, USER_A);
+    expect(await localDb.listCachedScoreIds(repertoireItemId, USER_A)).toEqual(['a']);
+    expect(await localDb.listScoreSummaries(repertoireItemId, USER_B)).toMatchObject([
+      { instrument: 'Bass' },
+    ]);
   });
 
   it('purges one account remote snapshots without touching another account or local data', async () => {

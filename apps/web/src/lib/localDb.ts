@@ -27,6 +27,17 @@ export interface LocalScore {
   updatedAt: string;
 }
 
+export type LocalScoreSummary = Pick<
+  LocalScore,
+  'id' | 'repertoireItemId' | 'name' | 'kind' | 'instrument' | 'mimeType' | 'updatedAt'
+>;
+
+// Keep id immediately after the range prefix to preserve the existing primary-key order.
+const scoreSummaryFields = ['repertoireItemId', 'id', 'name', 'kind', 'mimeType', 'updatedAt'];
+const scoreInstrumentFields = ['repertoireItemId', 'id', 'instrument'];
+type ScoreSummaryKey = [string, string, string, LocalScore['kind'], string, string];
+type ScoreInstrumentKey = [string, string, string];
+
 export interface LocalMeasureMap {
   remoteId?: string;
   scoreId: string;
@@ -139,7 +150,11 @@ interface FmrDb extends DBSchema {
   scores: {
     key: string;
     value: StoredScore;
-    indexes: { repertoireItemId: string };
+    indexes: {
+      repertoireItemId: string;
+      scoreSummary: ScoreSummaryKey;
+      scoreInstrument: ScoreInstrumentKey;
+    };
   };
   measureMaps: {
     key: string;
@@ -176,7 +191,11 @@ interface FmrDb extends DBSchema {
   remoteScores: {
     key: [string, string];
     value: RemoteScore;
-    indexes: { ownerRepertoire: [string, string] };
+    indexes: {
+      ownerRepertoire: [string, string];
+      scoreSummary: [string, ...ScoreSummaryKey];
+      scoreInstrument: [string, ...ScoreInstrumentKey];
+    };
   };
   remoteMeasureMaps: {
     key: [string, string];
@@ -209,7 +228,7 @@ function database(): Promise<IDBPDatabase<FmrDb>> {
   function forgetConnection() {
     if (databasePromise === ready || databasePromise === opening) databasePromise = null;
   }
-  const opening = openDB<FmrDb>('feelmyrythm', 4, {
+  const opening = openDB<FmrDb>('feelmyrythm', 5, {
     blocked() {
       reportBlocked(
         new Error(
@@ -324,6 +343,14 @@ function database(): Promise<IDBPDatabase<FmrDb>> {
           transaction.abort();
         });
       }
+      if (oldVersion < 5) {
+        const local = transaction.objectStore('scores');
+        local.createIndex('scoreSummary', scoreSummaryFields);
+        local.createIndex('scoreInstrument', scoreInstrumentFields);
+        const remote = transaction.objectStore('remoteScores');
+        remote.createIndex('scoreSummary', ['cacheOwnerId', ...scoreSummaryFields]);
+        remote.createIndex('scoreInstrument', ['cacheOwnerId', ...scoreInstrumentFields]);
+      }
     },
   });
   const ready = Promise.race([opening, blocked]);
@@ -338,6 +365,10 @@ function database(): Promise<IDBPDatabase<FmrDb>> {
 function cacheOwner(scope: RemoteCacheScope): string {
   if (!scope.userId.trim()) throw new Error('remote cache requires a user id');
   return scope.userId;
+}
+
+function withoutOwnerPrefix<T extends string[]>([, ...fields]: [string, ...T]): T {
+  return fields;
 }
 
 function withoutCacheOwner<T>(value: T & { cacheOwnerId: string }): T {
@@ -425,6 +456,42 @@ export const localDb = {
       return;
     }
     await (await database()).delete('tempoMaps', id);
+  },
+  async listCachedScoreIds(repertoireItemId: string, scope: RemoteCacheScope): Promise<string[]> {
+    const keys = await (
+      await database()
+    ).getAllKeysFromIndex('remoteScores', 'ownerRepertoire', [cacheOwner(scope), repertoireItemId]);
+    return keys.map(([, id]) => id);
+  },
+  async listScoreSummaries(
+    repertoireItemId = 'local',
+    scope?: RemoteCacheScope,
+  ): Promise<LocalScoreSummary[]> {
+    const db = await database();
+    const tx = db.transaction(scope ? 'remoteScores' : 'scores');
+    const prefix = scope ? [cacheOwner(scope), repertoireItemId] : [repertoireItemId];
+    // The next component is a string id. An array sorts after every string, including non-ASCII ids.
+    const range = IDBKeyRange.bound(prefix, [...prefix, []], false, true);
+    const items = new Map<string, LocalScoreSummary>();
+    let cursor = await tx.store.index('scoreSummary').openKeyCursor(range);
+    while (cursor) {
+      const key = cursor.key;
+      const [repertoire, id, name, kind, mimeType, updatedAt] =
+        key.length === 7 ? withoutOwnerPrefix(key) : key;
+      items.set(id, { id, repertoireItemId: repertoire, name, kind, mimeType, updatedAt });
+      cursor = await cursor.continue();
+    }
+    // Optional key paths produce no index entry. Scores without an instrument remain in the base list.
+    let instrumentCursor = await tx.store.index('scoreInstrument').openKeyCursor(range);
+    while (instrumentCursor) {
+      const key = instrumentCursor.key;
+      const [, id, instrument] = key.length === 4 ? withoutOwnerPrefix(key) : key;
+      const score = items.get(id);
+      if (score) score.instrument = instrument;
+      instrumentCursor = await instrumentCursor.continue();
+    }
+    await tx.done;
+    return [...items.values()];
   },
   async listScores(repertoireItemId = 'local', scope?: RemoteCacheScope): Promise<LocalScore[]> {
     if (scope) {

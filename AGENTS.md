@@ -136,7 +136,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - **악보 설정 원자성** — `Score` metadata와 `MeasureMap`은 `/scores/{id}/settings`에서 revision 검증 후 한 transaction으로 저장한다. 최초 map 생성도 `Score` parent row를 잠그며 경합은 409다.
 - **서버 권위와 캐시 경계** — 원격 악보 캐시는 network failure에만 fallback한다. 인증·권한·404·409·검증 오류·서버 오류를 오래된 IndexedDB 데이터로 숨기지 않는다.
 - **인증·오프라인 데이터 격리** — Service Worker는 인증 API 응답을 Cache Storage에 저장하지 않는다. 원격 IndexedDB snapshot은 schema v3의 `userId` 복합 키로 격리하며, 소유자를 알 수 없는 구형 원격 cache는 마이그레이션에서 폐기한다.
-- **PWA 인증 캐시 이행** — App을 mount하기 전 구형 `fmr-api` 캐시를 fail-closed로 삭제하고, 보안 generation이 표시된 `sw.js?fmr-safety=v1`의 제어권과 구형 worker 종료를 확인한 뒤 다시 purge한다. 캐시 확인·삭제·worker 전환을 증명하지 못하면 앱을 시작하지 않는다. Service Worker와 nginx는 `/api/*`를 캐시하지 않는다. 웹 PWA 설치에는 공개 PDF.js·PDF worker·OSMD 스크립트를 포함한다. 로컬 악보를 처음 여는 동안에도 네트워크가 필요하지 않으며 사용자 원본은 IndexedDB에만 저장한다.
+- **PWA 인증 캐시 이행** — App을 mount하기 전 구형 `fmr-api` 캐시를 fail-closed로 삭제하고, 보안 generation이 표시된 `sw.js?fmr-safety=v1`의 제어권과 구형 worker 종료를 확인한 뒤 다시 purge한다. 캐시 확인·삭제·worker 전환을 증명하지 못하면 앱을 시작하지 않는다. Service Worker와 nginx는 `/api/*`를 캐시하지 않는다. 웹 PWA 설치에는 공개 PDF.js·PDF worker·OSMD 스크립트를 포함한다. 로컬 악보를 처음 여는 동안에도 네트워크가 필요하지 않으며 브라우저의 악보 원본은 IndexedDB에 보관한다. Workbox에는 공개 앱 자산만 저장한다.
 - **`.env` 커밋 금지**. `FMR_*` / DB 자격증명 / `DEPLOY_*` 하드코딩 금지.
 - **배포 시크릿** — GitHub Repository Secret `DEPLOY_KEY`만 사용한다. 호스트·포트·사용자·서버 공개 host key는 워크플로에 고정되어 있다.
 - **공용 DB 보호** — 앱 배포에서 `cksDB` 컨테이너·네트워크·데이터를 생성, 재시작, 삭제하지 않는다.
@@ -194,7 +194,8 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - **OMR 반주** — 악보별로 초안 한 건과 승인본 한 건의 압축 MusicXML을 저장한다. 8 MiB 이하 음표 XML에서 worker의 임시 파일 경로를 제거한다. 리더만 초안을 읽고 승인·공유 해제하며 멤버는 승인본만 읽는다. 교체·해제는 검토 시점 승인 ID를 검사한다. 템포맵 저장, 마디 영역 저장, 음표 승인에는 각각 사용자의 선택이 필요하다.
 - 인식 반주의 마디 끝 교정은 리더가 후보의 음별 길이를 확인한 뒤 명시적으로 승인한다. 원래 XML·박자 초안과 음표의 기보 길이를 보존한다. 교정본에서만 MusicXML의 종료 지시를 사용한다. 같은 인식 작업에 이미 승인된 방식을 바꾸려면 공유를 먼저 해제해야 하며, 교체 전 저장한 그룹 연습 버전은 당시 승인한 소리를 사용한다.
 - **그룹 반주 파일** — 리더는 PDF·이미지에 맞는 MusicXML/MXL을 브라우저에서 미리 듣고 명시적으로 공유한다. 서버는 최대 8 MiB의 XML과 승인 ID를 확인하고 파일 이름·새 식별자를 승인본에 보존한다. 교체는 저장 버전의 기존 음표를 유지하며 공유 해제는 과거 버전에서도 음표를 거둔다. OMR 초안과 파일 승인은 독립적이다.
-- **연습 버전** — 로컬 IndexedDB v4는 버전명·그룹·태그·악기·반주 파트명 색인과 개별 연습 사본을 별도 store에 원자적으로 보관한다. 이름·그룹·태그를 정리할 때 두 store를 함께 갱신하고 저장된 연주 설정을 유지한다. 기존 v3의 계정별 원격 캐시를 보존한다. 이전 앱 창이 저장소 이행을 막으면 다른 창을 닫으라는 안내를 표시하고, 닫은 뒤 재시도하면 같은 이행 요청으로 이어간다. 사본에는 마디 매핑·오프셋, 템포맵, 반주 파일과 파트, 시작 마디·예비박 설정이 포함된다. 원격 템포맵 복원은 기존 revision을 보존하고 합주방은 생성 요청에서 지정한 곡의 revision을 고정한다.
+- **악보 목록** — IndexedDB v5는 개인 악보와 사용자별 원격 악보 캐시에서 곡·ID·파일명·종류·MIME·수정일과 선택 악기명을 인덱스 키로 조회한다. 원본 PDF·MusicXML·반주 첨부는 선택한 악보를 열 때 복원하고, 원격 목록 정리는 사용자·곡별 캐시 키만 조회한다. 기존 v3/v4 행과 악기명 미지정 악보도 색인한다.
+- **연습 버전** — 로컬 IndexedDB는 v4부터 버전명·그룹·태그·악기·반주 파트명 색인과 개별 연습 사본을 별도 store에 원자적으로 보관한다. 이름·그룹·태그를 정리할 때 두 store를 함께 갱신하고 저장된 연주 설정을 유지한다. 기존 v3의 계정별 원격 캐시를 보존한다. 이전 앱 창이 저장소 이행을 막으면 다른 창을 닫으라는 안내를 표시하고, 닫은 뒤 재시도하면 같은 이행 요청으로 이어간다. 사본에는 마디 매핑·오프셋, 템포맵, 반주 파일과 파트, 시작 마디·예비박 설정이 포함된다. 원격 템포맵 복원은 기존 revision을 보존하고 합주방은 생성 요청에서 지정한 곡의 revision을 고정한다.
 
 ### Application UX and install surface
 

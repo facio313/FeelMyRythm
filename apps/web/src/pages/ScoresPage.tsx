@@ -707,11 +707,11 @@ function ScoresPageContent({
         const records = await listRemoteScores(client, repertoireItemId);
         try {
           const remoteIds = new Set(records.map((record) => record.id));
-          const cached = await localDb.listScores(repertoireItemId, remoteCacheScope);
+          const cachedIds = await localDb.listCachedScoreIds(repertoireItemId, remoteCacheScope);
           await Promise.all(
-            cached
-              .filter((score) => !remoteIds.has(score.id))
-              .map((score) => localDb.deleteScore(score.id, remoteCacheScope)),
+            cachedIds
+              .filter((id) => !remoteIds.has(id))
+              .map((id) => localDb.deleteScore(id, remoteCacheScope)),
           );
         } catch (cacheError) {
           notify({
@@ -723,12 +723,12 @@ function ScoresPageContent({
         return records.filter((score) => score.uploadStatus === 'ready').map(scoreListItem);
       } catch (error) {
         if (!isNetworkFailure(error)) throw error;
-        const cached = await localDb.listScores(repertoireItemId, remoteCacheScope);
+        const cached = await localDb.listScoreSummaries(repertoireItemId, remoteCacheScope);
         if (cached.length) return cached.map(localScoreListItem);
         throw error;
       }
     }
-    return (await localDb.listScores()).map(localScoreListItem);
+    return (await localDb.listScoreSummaries()).map(localScoreListItem);
   }, [client, notify, remoteCacheScope, remoteMode, repertoireItemId]);
 
   const repertoireAccess = useAsync<{ role: 'owner' | 'leader' | 'member' }>(

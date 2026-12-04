@@ -1,7 +1,7 @@
 import { assertValidTempoMap, type TempoMap } from '@feelmyrythm/core';
 import type { ApiClient } from './api';
 import { ApiError } from './api';
-import type { LocalAnnotation, LocalMeasureMap, LocalScore } from './localDb';
+import type { LocalAnnotation, LocalMeasureMap, LocalScoreSummary } from './localDb';
 
 export interface ScoreRecord {
   id: string;
@@ -164,7 +164,7 @@ const errorMessage = async (response: Response, fallback: string): Promise<strin
   return response.statusText || fallback;
 };
 
-export function localScoreListItem(score: LocalScore): ScoreListItem {
+export function localScoreListItem(score: LocalScoreSummary): ScoreListItem {
   return {
     id: score.id,
     repertoireItemId: score.repertoireItemId,

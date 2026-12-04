@@ -9,7 +9,8 @@ import type * as ScoreApi from '../lib/scoreApi';
 import type { MetronomeController } from '../lib/useMetronome';
 
 const database = vi.hoisted(() => ({
-  listScores: vi.fn(),
+  listScoreSummaries: vi.fn(),
+  listCachedScoreIds: vi.fn(),
   getScore: vi.fn(),
   putScore: vi.fn(),
   deleteScore: vi.fn(),
@@ -131,7 +132,8 @@ describe('score playback ownership and tempo map connections', () => {
     authState.user = null;
     authState.client.get.mockResolvedValue({ role: 'owner' });
     for (const method of Object.values(database)) method.mockResolvedValue(undefined);
-    database.listScores.mockResolvedValue([makeScore()]);
+    database.listScoreSummaries.mockResolvedValue([makeScore()]);
+    database.listCachedScoreIds.mockResolvedValue([]);
     database.getScore.mockImplementation(async (id: string) => makeScore(id));
     database.listAnnotations.mockResolvedValue([]);
     database.listTempoMaps.mockResolvedValue([map]);
@@ -186,7 +188,7 @@ describe('score playback ownership and tempo map connections', () => {
       createdAt: '2026-09-28T00:00:00.000Z',
       updatedAt: '2026-09-28T00:00:00.000Z',
     }));
-    database.listScores.mockResolvedValue([]);
+    database.listCachedScoreIds.mockResolvedValue(['score-1', 'stale-score']);
     remoteScores.listScores.mockResolvedValue(records);
     remoteScores.getScore.mockImplementation(async (_client, id: string) =>
       records.find((score) => score.id === id),
@@ -220,6 +222,10 @@ describe('score playback ownership and tempo map connections', () => {
       ),
     );
     expect(await screen.findByRole('tab', { name: 'score-1', selected: true })).toBeInTheDocument();
+    expect(database.listCachedScoreIds).toHaveBeenCalledWith('shared-song', { userId: 'player' });
+    expect(database.deleteScore).toHaveBeenCalledWith('stale-score', { userId: 'player' });
+    expect(database.deleteScore).not.toHaveBeenCalledWith('score-1', { userId: 'player' });
+    expect(database.listScoreSummaries).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('tab', { name: 'score-2' }));
     await screen.findByRole('tab', { name: 'score-2', selected: true });
     expect(screen.getByLabelText('현재 경로')).toHaveTextContent('/session/room');

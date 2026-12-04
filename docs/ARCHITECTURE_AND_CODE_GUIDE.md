@@ -49,7 +49,7 @@ flowchart LR
     Core["packages/core\n템포맵·시계·보정"]
     Audio["packages/audio\nWeb Audio·튜너"]
     UI["packages/ui\n토큰·공용 UI"]
-    IDB["IndexedDB v3\n로컬·사용자별 snapshot"]
+    IDB["IndexedDB v5\n로컬·사용자별 snapshot"]
   end
 
   subgraph Edge["운영 진입점"]
@@ -1248,9 +1248,11 @@ b881b6589baa  initial schema
 - 네이티브 refresh token은 Keychain/Keystore에 두며 브라우저 저장소와 섞지 않는다.
 - 이메일 링크의 계정 삭제 증명은 URL fragment를 즉시 제거한 뒤 런타임 메모리에만 둔다: [`accountDeletionChallenge.ts`](../apps/web/src/lib/accountDeletionChallenge.ts).
 
-### IndexedDB v3
+### IndexedDB v5
 
 [`localDb.ts`](../apps/web/src/lib/localDb.ts)는 두 데이터 계층을 분리한다.
+
+악보 목록은 `scores`·`remoteScores`의 `scoreSummary`·`scoreInstrument` 인덱스 키를 같은 읽기 트랜잭션에서 읽는다. 같은 곡에서는 기존처럼 악보 ID 순서를 유지한다. 악기명이 없는 악보도 기본 목록에 포함된다. v5로 처음 열 때 브라우저가 기존 행을 색인하며 새 업로드·수정·삭제와 색인 변경은 같은 IndexedDB 쓰기에 포함된다. 원격 목록을 받은 뒤 만료된 캐시를 정리할 때는 사용자·곡 범위의 기본 키만 읽는다. 원본과 반주 파일은 선택한 악보를 열 때 복원한다.
 
 | 계층 | key | 쓰임 |
 |---|---|---|
@@ -1285,7 +1287,7 @@ b881b6589baa  initial schema
 
 `musicxml-accompaniment.ts`는 음높이·시작·길이를 읽는다. `scoreAccompaniment.ts`가 공통 코어의 마디 시계를 이용해 반복과 표현을 반영하고 오디오 스케줄러가 클릭과 같은 시계에 합성음을 예약한다. `musicxml-layout.ts`의 화면 좌표는 저장된 수동 매핑이 없는 마디를 보완한다. PDF 인식 작업은 `omr_geometry.py`에서 이미지 폭·높이와 마디 경계, 음표 열을 읽는다. 작업 파일의 경로는 공유용 XML에서 제거한다.
 
-`ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 리더가 확인한 PDF·이미지용 파일은 `PUT /api/scores/{id}/accompaniment/file`에서 압축을 푼 MusicXML 본문과 원래 파일 이름을 받는다. 이 경로는 OMR 설정과 독립적으로 승인본을 만든다. 지연된 인식 작업은 초안만 갱신한다. 브라우저 IndexedDB v4의 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
+`ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 리더가 확인한 PDF·이미지용 파일은 `PUT /api/scores/{id}/accompaniment/file`에서 압축을 푼 MusicXML 본문과 원래 파일 이름을 받는다. 이 경로는 OMR 설정과 독립적으로 승인본을 만든다. 지연된 인식 작업은 초안만 갱신한다. 브라우저 IndexedDB v4에 추가한 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
 
 브라우저의 MusicXML 파서와 서버의 동반 파일 검증은 동일한 기본 General MIDI 드럼 키를 지원한다. 0부터 세는 키는 35–38, 40–53, 55–57, 59이다. `note/instrument@id`를 같은 `score-part`의 `score-instrument@id`와 `midi-instrument@id`에 연결하고 `midi-unpitched` 값에서 1을 뺀다. 음표의 참조가 생략된 경우 선언된 악기가 하나일 때만 연결한다. 채널·뱅크·프로그램이 명시되면 각각 10·1·1이어야 한다. 중복 선언이나 잘못된 참조가 있는 타격은 생략하고, 마디 중간의 MIDI 매핑 변경은 그 마디부터 해당 악기의 타격을 생략한다. 보표의 `display-step`·`display-octave`는 렌더링에만 쓰인다. 재생 타격은 `percussion: true`와 MIDI 키를 전달하며 음높이 조옮김을 적용하지 않는다. 동반 파일을 보관할 때는 일부 타격을 생략해도 원본 XML을 유지한다. [MusicXML 타악기 표기](https://www.w3.org/2021/06/musicxml40/tutorial/percussion/) · [MIDI 키 번호 규칙](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/midi-unpitched/)
 
