@@ -4,12 +4,15 @@ import {
   maxMusicXmlMeasureSlots,
 } from './musicxml-measure-alignment';
 import { children, childText, firstChild, parseScoreDocument } from './musicxml-elements';
+import { readReviewMeter, type MeasureNotation } from './omr-notation';
 import { drumKey, omitChangingDrums, readDrumKit, type DrumKit } from './musicxml-percussion';
 
 export interface MusicXmlNote {
   /** Sounding MIDI pitch after transposition, or a zero-based GM drum key. */
   midi: number;
   percussion?: true;
+  /** A separately tied second octave from a transpose/double marking. */
+  octaveDouble?: true;
   /** MusicXML note-on dynamics, expressed as MIDI velocity. */
   velocity?: number;
   /** Quarter notes from the actual beginning of this visit to the written measure. */
@@ -21,6 +24,7 @@ export interface MusicXmlNote {
   tieStop: boolean;
 }
 export interface MusicXmlMeasure {
+  notation?: MeasureNotation;
   notes: MusicXmlNote[];
   /** Maximum extent of written notes, rests and forwards (no full-bar padding). */
   durationQuarters: number;
@@ -45,9 +49,10 @@ const semitones = new Map(Object.entries({ C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B
 
 interface PartState {
   divisions: number | undefined;
-  transpose: number;
-  staffTranspose: Map<string, number>;
+  transpositions: Map<string, { offset: number; doubling: number }>;
   kit: DrumKit;
+  reviewMeter?: number | undefined;
+  multiRestRemaining?: number;
   hasUnmappedPercussion?: true;
   velocity?: number;
 }
@@ -56,26 +61,28 @@ function numeric(text: string | undefined): number {
   return text && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN;
 }
 
-function updateAttributes(attributes: Element, state: PartState, warnings: Set<string>) {
+interface TransposeChange {
+  onset: number;
+  staff: string;
+  offset: number;
+  doubling: number;
+}
+
+function collectTranspositions(attributes: Element, onset: number, changes: TransposeChange[]) {
   for (const transpose of children(attributes, 'transpose')) {
     const offset =
       numeric(childText(transpose, 'chromatic')) +
       12 * numeric(childText(transpose, 'octave-change') ?? '0');
     if (!Number.isFinite(offset)) throw new Error('MusicXML 조옮김 값을 확인해 주세요.');
-    const staff = transpose.getAttribute('number');
-    if (staff) state.staffTranspose.set(staff, offset);
-    else {
-      state.transpose = offset;
-      state.staffTranspose.clear();
-    }
-    if (firstChild(transpose, 'double')) warnings.add('옥타브 중복 연주는 기본 음으로 재생합니다.');
+    const double = firstChild(transpose, 'double');
+    const doubling = double ? (double.getAttribute('above') === 'yes' ? 12 : -12) : 0;
+    changes.push({ onset, staff: transpose.getAttribute('number') ?? '', offset, doubling });
   }
 }
 
-function soundOf(
+function writtenSoundOf(
   note: Element,
   state: PartState,
-  staff: string,
   warnings: Set<string>,
 ): Pick<MusicXmlNote, 'midi' | 'percussion'> | undefined {
   if (firstChild(note, 'rest')) return undefined;
@@ -92,12 +99,11 @@ function soundOf(
   }
   const pitch = firstChild(note, 'pitch');
   if (!pitch) return undefined;
-  const transpose = state.staffTranspose.get(staff) ?? state.transpose;
   const step = semitones.get(childText(pitch, 'step') ?? '');
   const octave = numeric(childText(pitch, 'octave'));
   const alter = numeric(childText(pitch, 'alter') ?? '0');
-  const midi = (octave + 1) * 12 + (step ?? NaN) + alter + transpose;
-  if (!Number.isInteger(octave) || !Number.isInteger(midi) || midi < 0 || midi > 127) {
+  const midi = (octave + 1) * 12 + (step ?? NaN) + alter;
+  if (!Number.isInteger(octave) || !Number.isFinite(midi)) {
     warnings.add('반음보다 작은 음정이나 지원 음역 밖의 음은 반주에서 생략합니다.');
     return undefined;
   }
@@ -213,37 +219,116 @@ interface ParseBudget {
   noteCount: number;
 }
 
+function soundingNotes(
+  written: MusicXmlNote[],
+  changes: TransposeChange[],
+  state: PartState,
+  budget: ParseBudget,
+  warnings: Set<string>,
+): MusicXmlNote[] {
+  changes.sort((a, b) => a.onset - b.onset);
+  let next = 0;
+  function advanceTo(onset: number) {
+    while (next < changes.length && changes[next]!.onset <= onset + epsilon) {
+      const change = changes[next++]!;
+      // An unnumbered directive replaces the transposition of every staff.
+      if (!change.staff) state.transpositions.clear();
+      state.transpositions.set(change.staff, change);
+    }
+  }
+
+  const result: MusicXmlNote[] = [];
+  for (const note of written) {
+    advanceTo(note.onsetQuarters);
+    if (note.percussion) {
+      result.push(note);
+      continue;
+    }
+    const change = state.transpositions.get(note.staff) ?? state.transpositions.get('');
+    const midi = note.midi + (change?.offset ?? 0);
+    for (const octave of change?.doubling ? [0, change.doubling] : [0]) {
+      const sounding = midi + octave;
+      if (!Number.isInteger(sounding) || sounding < 0 || sounding > 127) {
+        warnings.add('반음보다 작은 음정이나 지원 음역 밖의 음은 반주에서 생략합니다.');
+        continue;
+      }
+      if (octave && ++budget.noteCount > maxNotes)
+        throw new Error('반주로 읽을 수 있는 전체 음표 수를 초과했습니다.');
+      if (octave) result.push({ ...note, midi: sounding, octaveDouble: true });
+      else {
+        note.midi = sounding;
+        result.push(note);
+      }
+    }
+  }
+  // Changes during a final rest or at the barline also apply in the next measure.
+  advanceTo(Infinity);
+  return result;
+}
+
 function parseMeasure(
   measure: Element | undefined,
   state: PartState,
   budget: ParseBudget,
   warnings: Set<string>,
   useOmrReleases: boolean,
+  reviewNotation: boolean,
+  implicit: boolean,
 ): MusicXmlMeasure {
   if (++budget.measureCount > maxMusicXmlMeasureSlots)
     throw new Error('반주로 읽을 수 있는 전체 마디 수를 초과했습니다.');
   const notes: MusicXmlNote[] = [];
-  if (!measure) return { notes, durationQuarters: 0 };
+  let multipleRest = (state.multiRestRemaining ?? 0) > 0;
+  if (multipleRest) state.multiRestRemaining = (state.multiRestRemaining ?? 1) - 1;
+  if (!measure) {
+    const result: MusicXmlMeasure = { notes, durationQuarters: 0 };
+    if (reviewNotation) result.notation = { kind: multipleRest ? 'fullRest' : 'empty' };
+    return result;
+  }
+  let hasNote = false;
+  let hasRest = false;
+  let hasFullRest = false;
+  let meterUncertain = implicit;
   omitChangingDrums(measure, state.kit);
   const changes: DynamicChange[] = [];
+  const transpositions: TransposeChange[] = [];
   const furthest = scanMeasureRhythm(measure, state, (event, onset, duration) => {
     if (event.localName === 'sound' || event.localName === 'direction') {
       collectDynamics(event, onset, state, changes, warnings);
       return;
     }
     if (event.localName === 'attributes') {
-      updateAttributes(event, state, warnings);
+      collectTranspositions(event, onset, transpositions);
+      if (reviewNotation) {
+        if (firstChild(event, 'time')) {
+          state.reviewMeter = readReviewMeter(event);
+          if (onset > epsilon) meterUncertain = true;
+        }
+        for (const style of children(event, 'measure-style')) {
+          const span = numeric(childText(style, 'multiple-rest'));
+          if (Number.isInteger(span) && span > 0 && !style.hasAttribute('number')) {
+            multipleRest = true;
+            state.multiRestRemaining = span - 1;
+          }
+        }
+      }
       return;
     }
     if (++budget.noteCount > maxNotes)
       throw new Error('반주로 읽을 수 있는 전체 음표 수를 초과했습니다.');
+    if (reviewNotation) {
+      const rest = firstChild(event, 'rest');
+      if (!rest) hasNote = true;
+      else if (rest.getAttribute('measure') === 'yes') hasFullRest = true;
+      else hasRest = true;
+    }
     if (duration === 0) {
       warnings.add('길이가 지정되지 않은 꾸밈음은 반주에서 생략합니다.');
       return;
     }
     const voice = childText(event, 'voice') ?? '1';
     const staff = childText(event, 'staff') ?? '1';
-    const sound = soundOf(event, state, staff, warnings);
+    const sound = writtenSoundOf(event, state, warnings);
     if (!sound) return;
     let tieStart = false;
     let tieStop = false;
@@ -294,7 +379,25 @@ function parseMeasure(
     if (change.onset <= furthest + epsilon) state.velocity = change.velocity;
     else warnings.add('마디 밖에 놓인 강약 지시는 건너뜁니다.');
   }
-  return { notes, durationQuarters: furthest };
+  const result: MusicXmlMeasure = {
+    notes: soundingNotes(notes, transpositions, state, budget, warnings),
+    durationQuarters: furthest,
+  };
+  if (reviewNotation) {
+    result.notation = {
+      kind: hasNote
+        ? 'notes'
+        : hasFullRest || multipleRest
+          ? 'fullRest'
+          : hasRest
+            ? 'rests'
+            : 'empty',
+      ...(!meterUncertain && state.reviewMeter !== undefined
+        ? { meterQuarters: state.reviewMeter }
+        : {}),
+    };
+  }
+  return result;
 }
 
 function partId(element: Element): string {
@@ -306,7 +409,10 @@ function partId(element: Element): string {
 /** readMusicXml normalizes MXL to the same score string used for uncompressed input. */
 export function parseMusicXmlAccompaniment(
   xml: string,
-  { useOmrReleases = false }: { useOmrReleases?: boolean } = {},
+  {
+    useOmrReleases = false,
+    reviewNotation = false,
+  }: { useOmrReleases?: boolean; reviewNotation?: boolean } = {},
 ): MusicXmlAccompaniment {
   if (xml.length > maxXmlCharacters)
     throw new Error('MusicXML 반주 분석 크기 제한을 초과했습니다.');
@@ -329,8 +435,7 @@ export function parseMusicXmlAccompaniment(
     parts.set(id, { id, name, measures: [] });
     states.set(id, {
       divisions: undefined,
-      transpose: 0,
-      staffTranspose: new Map(),
+      transpositions: new Map(),
       kit: readDrumKit(declaration),
     });
   }
@@ -354,7 +459,15 @@ export function parseMusicXmlAccompaniment(
         const content = atMeasure.get(part.id);
         if (!content) warnings.add('일부 마디에 없는 파트는 해당 마디에서 쉽니다.');
         part.measures.push(
-          parseMeasure(content, states.get(part.id)!, budget, warnings, useOmrReleases),
+          parseMeasure(
+            content,
+            states.get(part.id)!,
+            budget,
+            warnings,
+            useOmrReleases,
+            reviewNotation,
+            measure.getAttribute('implicit') === 'yes',
+          ),
         );
       }
     }
@@ -369,7 +482,15 @@ export function parseMusicXmlAccompaniment(
       const part = parts.get(id)!;
       for (const measure of children(content, 'measure')) {
         part.measures.push(
-          parseMeasure(measure, states.get(id)!, budget, warnings, useOmrReleases),
+          parseMeasure(
+            measure,
+            states.get(id)!,
+            budget,
+            warnings,
+            useOmrReleases,
+            reviewNotation,
+            measure.getAttribute('implicit') === 'yes',
+          ),
         );
       }
       expectedMeasures ??= part.measures.length;

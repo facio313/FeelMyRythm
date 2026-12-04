@@ -86,7 +86,12 @@ def _pending_upload_query(storage_key: str) -> Select[tuple[Score]]:
 
 def _lock_score_for_measure_map(db: DbSession, user: CurrentUser, score_id: str) -> Score:
     require_score(db, user, score_id, "leader")
-    score = db.scalar(select(Score).where(Score.id == score_id).with_for_update())
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Reserve the writer without changing score metadata.
+        db.execute(update(Score).where(Score.id == score_id).values(updated_at=Score.updated_at))
+    score = db.scalar(
+        select(Score).where(Score.id == score_id).with_for_update().execution_options(populate_existing=True)
+    )
     if score is None:
         raise HTTPException(status_code=404, detail="score not found")
     return score
@@ -384,7 +389,7 @@ def create_omr_draft(
     db: DbSession,
     user: CurrentUser,
 ) -> OmrDraftOut:
-    score, _ = require_score(db, user, score_id, "leader")
+    score = _lock_score_for_measure_map(db, user, score_id)
     if score.upload_status != "ready":
         raise HTTPException(status_code=409, detail="score upload is not complete")
     if score.content_type != "application/pdf" and not score.content_type.startswith("image/"):
@@ -404,6 +409,19 @@ def create_omr_draft(
             },
         )
 
+    active = db.scalar(
+        select(OmrDraftJob)
+        .where(
+            OmrDraftJob.score_id == score_id,
+            OmrDraftJob.expected_measure_map_revision == actual_revision,
+            OmrDraftJob.status.in_(("pending", "running")),
+        )
+        .order_by(OmrDraftJob.created_at.desc(), OmrDraftJob.id.desc())
+        .limit(1)
+    )
+    if active is not None:
+        return omr_draft_out(active)
+
     job = OmrDraftJob(
         score_id=score_id,
         requested_by_id=user.id,
@@ -420,6 +438,20 @@ def create_omr_draft(
         db.commit()
         db.refresh(job)
     return omr_draft_out(job)
+
+
+@router.get("/scores/{score_id}/omr-drafts/latest", response_model=OmrDraftOut | None)
+def latest_omr_draft(score_id: str, db: DbSession, user: CurrentUser) -> OmrDraftOut | None:
+    score, _ = require_score(db, user, score_id, "leader")
+    if score.upload_status != "ready":
+        raise HTTPException(status_code=404, detail="score not found")
+    job = db.scalar(
+        select(OmrDraftJob)
+        .where(OmrDraftJob.score_id == score_id)
+        .order_by(OmrDraftJob.created_at.desc(), OmrDraftJob.id.desc())
+        .limit(1)
+    )
+    return omr_draft_out(job) if job else None
 
 
 @router.get("/omr-drafts/{job_id}", response_model=OmrDraftOut)

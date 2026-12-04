@@ -1,20 +1,21 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { TunerReading } from '@feelmyrythm/audio';
+import type * as Audio from '@feelmyrythm/audio';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tunerEngine = vi.hoisted(() => ({
-  onReading: null as ((reading: TunerReading | null) => void) | null,
+  onReading: null as ((reading: Audio.TunerReading | null) => void) | null,
   setA4: vi.fn(),
   setInputPaused: vi.fn(),
   start: vi.fn<() => Promise<void>>(),
   stop: vi.fn(),
 }));
 
-vi.mock('@feelmyrythm/audio', () => ({
+vi.mock('@feelmyrythm/audio', async (importOriginal) => ({
+  ...(await importOriginal<typeof Audio>()),
   REFERENCE_TONE_SECONDS: 4,
   TUNER_A4_PRESETS: [415, 430, 440, 442, 443],
   TunerEngine: class {
-    set onReading(handler: ((reading: TunerReading | null) => void) | null) {
+    set onReading(handler: ((reading: Audio.TunerReading | null) => void) | null) {
       tunerEngine.onReading = handler;
     }
 
@@ -27,7 +28,7 @@ vi.mock('@feelmyrythm/audio', () => ({
 
 import { TunerPage } from './TunerPage';
 
-const concertA: TunerReading = {
+const concertA: Audio.TunerReading = {
   a4: 440,
   cents: 0,
   clarity: 0.98,
@@ -154,6 +155,29 @@ describe('TunerPage accessibility', () => {
     expect(container.querySelector('.tuner-reading strong')).toHaveTextContent('조금 높이세요');
     fireEvent.click(screen.getByRole('radio', { name: '442' }));
     expect(screen.queryByRole('meter')).not.toBeInTheDocument();
+  });
+
+  it('uses concert notes for an unknown stored notation and never changes a fixed-string target', async () => {
+    localStorage.setItem('fmr.tuner.notation', 'unknown');
+    const { container } = render(<TunerPage />);
+    fireEvent.click(screen.getByText('측정 상세 · 기보음 설정'));
+    const notation = screen.getByLabelText('음이름 표시');
+    expect(notation).toHaveValue('concert');
+    fireEvent.change(notation, { target: { value: 'bb-tenor' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    act(() => tunerEngine.onReading?.({ ...concertA, cents: -8 }));
+    expect(container.querySelector('.tuner-note__name')).toHaveTextContent('B');
+    expect(container.querySelector('.tuner-note__octave')).toHaveTextContent('5');
+    expect(screen.getByRole('meter')).toHaveAttribute(
+      'aria-valuetext',
+      '기보 B5 · 실음 A4 기준 -8.0센트',
+    );
+    fireEvent.change(screen.getByLabelText('목표음 (실제 울리는 음)'), {
+      target: { value: '바이올린-A4' },
+    });
+    expect(screen.queryByLabelText('음이름 표시')).toBeNull();
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A4 기준 -8.0센트');
+    expect(localStorage.getItem('fmr.tuner.notation')).toBe('bb-tenor');
   });
 
   it('uses roving focus and arrow/Home/End keys for the A4 radio group', () => {

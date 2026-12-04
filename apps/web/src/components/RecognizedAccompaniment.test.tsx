@@ -25,7 +25,7 @@ function requestUrl(input: RequestInfo | URL) {
   return new URL(input instanceof Request ? input.url : input, window.location.href);
 }
 
-function mountReview(canManage: boolean) {
+function mountReview(canManage: boolean, reviewLocation?: ReviewProps['reviewLocation']) {
   const client = new ApiClient(() => null, vi.fn());
   const onSelect = vi.fn<ReviewProps['onChange']>();
   function Review() {
@@ -40,6 +40,7 @@ function mountReview(canManage: boolean) {
         scoreName="봄 합주.op.12.PDF"
         canManage={canManage}
         playing={false}
+        {...(reviewLocation ? { reviewLocation } : {})}
         {...(selection ? { selection } : {})}
         onRelease={release}
         onTempoDraft={vi.fn()}
@@ -292,4 +293,46 @@ it.each([
   fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
   await screen.findByText('결과 수신');
   expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
+});
+
+it('looks up the matching earlier successful ink region only when reviewing a candidate, keeps saved coordinates on failure and retries without approving', async () => {
+  const region = { page: 2, measureNumber: 1, rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } };
+  const saved = { ...region, page: 3, measureNumber: 2 };
+  const draft = { id: 'older', scoreId: 'score-a', status: 'succeeded', regions: [region] };
+  let reads = 0;
+  const requests: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input, init = {}) => {
+      const url = requestUrl(input);
+      expect(init.method ?? 'GET').toBe('GET');
+      requests.push(url.pathname);
+      if (url.pathname.endsWith('/status'))
+        return Response.json({ draftJobId: 'older', approvedJobId: null });
+      if (url.pathname.endsWith('/omr-drafts/older')) {
+        reads++;
+        return Response.json(reads === 1 ? { ...draft, scoreId: 'other-score' } : draft);
+      }
+      expect(url.searchParams.get('draftJobId')).toBe('older');
+      return Response.json({
+        jobId: 'older',
+        musicXml:
+          '<score-partwise><part id="s"><measure number="i"/><measure number="ii"/></part></score-partwise>',
+      });
+    }),
+  );
+  const inspect = vi.fn();
+  mountReview(true, { offset: 3, savedRegions: [saved], onInspect: inspect });
+  const open = await screen.findByRole('button', { name: '인식한 반주 검토' });
+  expect(requests).toHaveLength(1);
+  fireEvent.click(open);
+  await screen.findByText('원본과 대조할 마디 · 파트별 2건');
+  expect(await screen.findByText('인식 초안 위치 확인 실패')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /원본 2쪽/ })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /원본 3쪽 보기 · 저장 영역/ }));
+  expect(inspect).toHaveBeenLastCalledWith(saved, 5);
+  fireEvent.click(screen.getByRole('button', { name: '인식 위치 다시 확인' }));
+  fireEvent.click(await screen.findByRole('button', { name: /원본 2쪽 보기 · 인식 초안 영역/ }));
+  expect(inspect).toHaveBeenLastCalledWith(region, 4);
+  expect(reads).toBe(2);
 });

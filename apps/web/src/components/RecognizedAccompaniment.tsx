@@ -1,18 +1,24 @@
 import { Button } from '@feelmyrythm/ui';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from 'react';
 import { ApiError, type ApiClient } from '../lib/api';
 import { MUSIC_XML_FILES, readMusicXml } from '../lib/musicxml';
 import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
 import {
+  getOmrDraft,
   getRecognizedNotes,
   getRecognizedNotesStatus,
   approveRecognizedNotes,
   publishAccompanimentFile,
 } from '../lib/scoreApi';
 import { useAsync } from '../lib/useAsync';
+import type { OmrReviewLocation, ReviewRegion } from './OmrMeasureReview';
 import { ScoreAccompanimentControls } from './ScoreAccompanimentControls';
 
+const noRegions: readonly ReviewRegion[] = [];
+
 interface Props {
+  reviewLocation?: OmrReviewLocation;
+  panelRef?: Ref<HTMLDetailsElement>;
   client: ApiClient;
   scoreId: string;
   scoreName: string;
@@ -77,9 +83,11 @@ export function RecognizedNoteReview({
 }
 
 export function RecognizedAccompaniment({
+  panelRef,
   client,
   scoreId,
   scoreName,
+  reviewLocation,
   draftId,
   canManage,
   playing,
@@ -133,6 +141,33 @@ export function RecognizedAccompaniment({
     !source.trimMeasureOverruns
       ? approvedOrDraftBlob
       : undefined;
+  const activeReview =
+    reviewing &&
+    source?.jobId === reviewing &&
+    Boolean(source.trimMeasureOverruns) === trim &&
+    source.sourceKind !== 'file' &&
+    reviewLocation
+      ? reviewing
+      : undefined;
+  const suppliedDraft = reviewLocation?.draft;
+  const knownDraft =
+    suppliedDraft?.scoreId === scoreId &&
+    suppliedDraft.id === activeReview &&
+    suppliedDraft.status === 'succeeded'
+      ? suppliedDraft
+      : undefined;
+  const fetchDraft = activeReview && !knownDraft ? activeReview : undefined;
+  const lookup = useAsync(
+    async () => (fetchDraft ? getOmrDraft(client, fetchDraft) : null),
+    [client, fetchDraft],
+  );
+  const candidateDraft =
+    knownDraft ??
+    (lookup.data?.id === activeReview &&
+    lookup.data?.scoreId === scoreId &&
+    lookup.data.status === 'succeeded'
+      ? lookup.data
+      : undefined);
   const blob = localFile?.blob ?? approvedOrDraftBlob;
   useEffect(
     () => () => {
@@ -230,6 +265,7 @@ export function RecognizedAccompaniment({
   }
   return (
     <details
+      ref={panelRef}
       className="score-accompaniment"
       onToggle={(e) => {
         if (e.currentTarget.open) setOpened(true);
@@ -324,10 +360,31 @@ export function RecognizedAccompaniment({
           messages={source.reviewMessages ?? []}
         />
       ) : null}
+      {fetchDraft && !lookup.loading && !candidateDraft && (
+        <p role="status">
+          이 인식 작업의 원본 위치를 확인하지 못했습니다. 저장된 마디 영역은 계속 사용할 수
+          있습니다.
+          <Button onClick={lookup.reload}>인식 위치 다시 확인</Button>
+        </p>
+      )}
       {blob ? (
         <ScoreAccompanimentControls
           blob={blob}
           selectedParts={selectedParts}
+          {...(activeReview && reviewLocation
+            ? {
+                review: {
+                  ...reviewLocation,
+                  draftRegions: candidateDraft?.regions ?? noRegions,
+                  regionStatus:
+                    fetchDraft && lookup.loading
+                      ? 'loading'
+                      : fetchDraft && !candidateDraft
+                        ? 'error'
+                        : 'ready',
+                },
+              }
+            : {})}
           useOmrReleases={Boolean(source?.trimMeasureOverruns)}
           playing={playing || saving}
           onChange={(parts) => {

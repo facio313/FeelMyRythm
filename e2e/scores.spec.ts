@@ -45,6 +45,8 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
   page,
 }) => {
   let jobPolls = 0;
+  let attempts = 0;
+  let retryPolls = 0;
   let savedBody: Record<string, unknown> | undefined;
   const regions = [
     { page: 1, measureNumber: 1, rect: { x: 0.1, y: 0.2, w: 0.35, h: 0.12 } },
@@ -189,11 +191,42 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
       await route.fulfill({ json: [] });
       return;
     }
+    if (request.method() === 'GET' && path === `/scores/${remoteScoreId}/omr-drafts/latest`) {
+      await route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify(
+          attempts === 0
+            ? null
+            : attempts === 1
+              ? { ...job, status: 'failed', error: 'Audiveris recognition timed out', regions: [] }
+              : job,
+        ),
+      });
+      return;
+    }
+    if (request.method() === 'GET' && path === `/scores/${remoteScoreId}/accompaniment/status`) {
+      await route.fulfill({ json: { draftJobId: null, approvedJobId: null } });
+      return;
+    }
     if (request.method() === 'POST' && path === `/scores/${remoteScoreId}/omr-drafts`) {
+      attempts++;
       await route.fulfill({ status: 202, json: job });
       return;
     }
     if (request.method() === 'GET' && path === '/omr-drafts/omr-job-1') {
+      if (attempts === 1) {
+        await route.fulfill({ json: { ...job, status: 'running' } });
+        return;
+      }
+      retryPolls++;
+      if (retryPolls === 1) {
+        await route.fulfill({ status: 503, json: { detail: 'temporary interruption' } });
+        return;
+      }
+      if (retryPolls === 2) {
+        await route.fulfill({ json: { ...job, status: 'running' } });
+        return;
+      }
       jobPolls += 1;
       await route.fulfill({ json: { ...job, status: 'succeeded', regions } });
       return;
@@ -280,12 +313,26 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
   }, remoteRepertoireId);
   await expect(page.getByText('실시간 포르테')).toHaveCount(0);
   await page.getByRole('button', { name: 'OMR 초안 생성' }).click();
+  await expect(page.getByText('악보 분석 중…')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(/제한 시간 안에 악보 인식을 마치지 못했습니다/)).toBeVisible();
+  await page.getByRole('button', { name: '마디 직접 지정' }).click();
+  await expect(page.getByRole('button', { name: '마디 매핑' })).toBeFocused();
+  await expect(page.getByText('한 시스템(단) 전체를 드래그하세요.')).toBeVisible();
+  await page.getByRole('button', { name: '그룹 반주 열기' }).click();
+  await expect(page.getByRole('button', { name: '반주 파일 선택' })).toBeVisible();
+  expect(attempts).toBe(1);
+  expect(savedBody).toBeUndefined();
+  await page.getByRole('button', { name: '다시 분석', exact: true }).click();
+  await page.getByRole('button', { name: '상태 다시 확인', exact: true }).click();
   await expect(page.getByText('2개 마디 영역을 인식했습니다.')).toBeVisible();
   await page.getByRole('button', { name: '초안 영역 미리보기' }).click();
   await expect(page.locator('.measure-region--omr-draft')).toHaveCount(2);
   await page.getByRole('button', { name: '초안을 마디 맵으로 저장' }).click();
   await expect(page.getByText(/2마디 매핑됨/)).toBeVisible();
   expect(savedBody).toMatchObject({ expectedRevision: 0, regions });
+  await expect(page.getByRole('button', { name: '초안을 마디 맵으로 저장' })).toBeDisabled();
+  expect(attempts).toBe(2);
 });
 
 test('maps a score, preserves canonical measure across parts, and persists practice-aware pen notes', async ({

@@ -100,17 +100,22 @@ export function detectPitch(
 
 export const detectPitchYin = detectPitch;
 
+const noteNames = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+
+export function midiNoteName(midi: number): Pick<NoteReading, 'name' | 'octave'> {
+  if (!Number.isInteger(midi)) throw new RangeError('MIDI note must be an integer.');
+  return { name: noteNames[((midi % 12) + 12) % 12]!, octave: Math.floor(midi / 12) - 1 };
+}
+
 export function frequencyToNote(frequency: number, a4 = 440): NoteReading {
   const validFrequency = positive(frequency, 'frequency');
   const validA4 = validateA4(a4);
   const midiFloat = 69 + 12 * Math.log2(validFrequency / validA4);
   const midi = Math.round(midiFloat);
   const cents = 1_200 * Math.log2(validFrequency / (validA4 * 2 ** ((midi - 69) / 12)));
-  const noteNames = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
   return {
     midi,
-    name: noteNames[((midi % 12) + 12) % 12]!,
-    octave: Math.floor(midi / 12) - 1,
+    ...midiNoteName(midi),
     cents: Math.abs(cents) < 1e-10 ? 0 : cents,
   };
 }

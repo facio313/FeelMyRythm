@@ -126,7 +126,7 @@ graph LR
 | 권한 | `/repertoire/:id/access` role로 leader/owner 전용 upload·metadata·map UI를 선제 제한하고 서버에서 재검증 |
 | 오프라인 | IndexedDB schema v3의 `userId` 복합 키 store에 원격 템포맵·악보·map·주석·연습일지를 성공 응답 단위로 snapshot. 구형 unscoped remote row는 migration에서 폐기하고 network failure만 현재 사용자의 읽기 전용 fallback 허용 |
 | compact UI | 독립 재생 바는 재생 중+보기 모드만 sticky, 정지·매핑·필기 중은 일반 흐름. 600px 이상 2열 압축과 재생 중 맵 연결 상세 숨김. 세션의 상단 sticky와 520px 이상 2열 유지. 독립 악보의 좁은 화면 도구는 top:auto의 하단 overlay, 세션 내 악보 도구는 일반 흐름. 짧은 재생/정지·구간 편집 라벨과 자세한 접근성 이름 유지 |
-| OMR 보조 | Audiveris 서버 OMR을 persistent background job으로 실행하고 PDF/이미지 마디맵 초안을 생성. 시작 revision을 고정하며 미리보기·명시적 저장 전에는 기존 맵을 변경하지 않음 |
+| OMR 보조 | Audiveris 서버 OMR을 persistent background job으로 실행하고 PDF/이미지 마디맵 초안을 생성. 시작 revision을 고정하며 미리보기·명시적 저장 전에는 기존 맵을 변경하지 않음 · 같은 revision의 진행 작업을 재사용하고 악보 재진입 때 마지막 작업을 복구. 시간 초과 시 직접 매핑하거나 동반 파일로 연습 |
 
 **DoD**: MusicXML 업로드 → 마디 수 자동 인식·템포맵 초안 생성. PDF 업로드 → 10분 내 수동 매핑 완료 → atomic settings 저장·재생 하이라이트·파트보 점프 동작. network failure에서는 snapshot으로 열리고, 403/404/409/5xx는 캐시로 숨기지 않는다.
 

@@ -8986,6 +8986,61 @@
         ]
       }
     },
+    "/api/scores/{score_id}/omr-drafts/latest": {
+      "get": {
+        "operationId": "latest_omr_draft_api_scores__score_id__omr_drafts_latest_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OmrDraftOut"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Latest Omr Draft Api Scores  Score Id  Omr Drafts Latest Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Latest Omr Draft",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
     "/api/scores/{score_id}/practice-versions": {
       "get": {
         "operationId": "list_versions_api_scores__score_id__practice_versions_get",

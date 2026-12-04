@@ -50,6 +50,38 @@ describe('score accompaniment on the click timeline', () => {
     ]);
   });
 
+  it('keeps ties of an octave-doubled chord independent where their sounding pitches meet', () => {
+    const G2 = '<pitch><step>G</step><octave>2</octave></pitch>';
+    const G3 = '<pitch><step>G</step><octave>3</octave></pitch>';
+    const xml =
+      '<score-partwise><part id="P"><measure><attributes><divisions>1</divisions>' +
+      '<transpose><chromatic>0</chromatic><double/></transpose></attributes>' +
+      '<note><rest/><duration>3</duration></note>' +
+      '<note>' +
+      G2 +
+      '<duration>1</duration><tie type="start"/></note>' +
+      '<note><chord/>' +
+      G3 +
+      '<duration>1</duration><tie type="start"/></note></measure><measure>' +
+      '<note>' +
+      G2 +
+      '<duration>2</duration><tie type="stop"/></note>' +
+      '<note><chord/>' +
+      G3 +
+      '<duration>1</duration><tie type="stop"/></note></measure></part></score-partwise>';
+    const { parts } = parseMusicXmlAccompaniment(xml);
+    const tones = buildAccompanimentTones(map, expandTimeline(map), {
+      parts,
+      measureNumberOffset: 0,
+    });
+    expect(tones.map((t) => [t.midi, t.durationSec])).toEqual([
+      [43, 1.5],
+      [31, 1.5],
+      [55, 1],
+      [43, 1],
+    ]);
+  });
+
   it('ties across adjacent written bars on each repeat and follows the beat through a fermata', () => {
     const practice: TempoMap = {
       ...map,

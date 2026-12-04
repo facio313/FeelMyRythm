@@ -409,6 +409,13 @@ export async function createOmrDraft(
   });
 }
 
+export async function getLatestOmrDraft(
+  client: ApiClient,
+  scoreId: string,
+): Promise<OmrDraft | null> {
+  return client.get<OmrDraft | null>(`/scores/${segment(scoreId)}/omr-drafts/latest`);
+}
+
 export async function getOmrDraft(client: ApiClient, jobId: string): Promise<OmrDraft> {
   return client.get<OmrDraft>(`/omr-drafts/${segment(jobId)}`);
 }

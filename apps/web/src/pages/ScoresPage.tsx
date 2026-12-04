@@ -14,6 +14,7 @@ import {
   RecognizedAccompaniment,
   RecognizedNoteReview,
 } from '../components/RecognizedAccompaniment';
+import type { ReviewRegion } from '../components/OmrMeasureReview';
 import type { ScoreRegion } from '../lib/musicxml-layout';
 import { ScoreAccompanimentControls } from '../components/ScoreAccompanimentControls';
 import { parseMusicXmlAccompaniment, type MusicXmlPart } from '../lib/musicxml-accompaniment';
@@ -100,6 +101,7 @@ import {
   downloadScore,
   getMeasureMap as getRemoteMeasureMap,
   getOmrDraft,
+  getLatestOmrDraft,
   getScore as getRemoteScore,
   listRepertoireAnnotations,
   listScores as listRemoteScores,
@@ -629,9 +631,16 @@ function ScoresPageContent({
   const [instrument, setInstrument] = useState('');
   const [measureNumberOffset, setMeasureNumberOffset] = useState(0);
   const [pendingTempoDraft, setPendingTempoDraft] = useState<PendingTempoDraft>();
-  const [omrDraft, setOmrDraft] = useState<OmrDraft>();
+  const mappingButtonRef = useRef<HTMLButtonElement>(null);
+  const accompanimentPanelRef = useRef<HTMLDetailsElement>(null);
+  const [pollAttempt, setPollAttempt] = useState(0);
   const [omrRequesting, setOmrRequesting] = useState(false);
   const [omrPollingError, setOmrPollingError] = useState<string>();
+  const [omrInspection, setOmrInspection] = useState<{
+    blob: Blob;
+    region: ReviewRegion;
+    current: number;
+  }>();
   const [showOmrPreview, setShowOmrPreview] = useState(false);
   const [savingMetadata, setSavingMetadata] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
@@ -743,6 +752,38 @@ function ScoresPageContent({
     (!remoteMode ||
       repertoireAccess.data?.role === 'owner' ||
       repertoireAccess.data?.role === 'leader');
+
+  const recoverableScoreId =
+    omrDraftCreationEnabled &&
+    remoteMode &&
+    canManageScores &&
+    !usingOfflineCache &&
+    selected?.id === scoreId &&
+    (selected?.mimeType === 'application/pdf' || selected?.mimeType.startsWith('image/'))
+      ? scoreId
+      : undefined;
+  const omrUserId = user?.id;
+  const omrScope = useMemo(
+    () =>
+      recoverableScoreId && omrUserId
+        ? { scoreId: recoverableScoreId, client, userId: omrUserId }
+        : undefined,
+    [client, recoverableScoreId, omrUserId],
+  );
+  const activeOmrScope = useRef(omrScope);
+  useLayoutEffect(() => {
+    activeOmrScope.current = omrScope;
+  }, [omrScope]);
+  const latestOmr = useAsync(
+    async () => (omrScope ? getLatestOmrDraft(omrScope.client, omrScope.scoreId) : null),
+    [omrScope],
+  );
+  const [omrUpdate, setOmrUpdate] = useState<{
+    scope: NonNullable<typeof omrScope>;
+    job: OmrDraft;
+  }>();
+  const omrDraft =
+    omrUpdate && omrUpdate.scope === omrScope ? omrUpdate.job : (latestOmr.data ?? undefined);
 
   const localTempoMaps = useAsync<TempoMap[]>(
     async () => (remoteMode || embedded ? [] : localDb.listTempoMaps()),
@@ -895,10 +936,11 @@ function ScoresPageContent({
       setSelected(undefined);
       setMeasureMap(undefined);
       setMeasureMapRevision(0);
-      setOmrDraft(undefined);
+      setOmrUpdate(undefined);
       setOmrRequesting(false);
       setOmrPollingError(undefined);
       setShowOmrPreview(false);
+      setOmrInspection(undefined);
       setAnnotations([]);
       annotationVersionsRef.current.clear();
       setPracticeMarkers([]);
@@ -1237,20 +1279,21 @@ function ScoresPageContent({
   useEffect(() => {
     const jobId = omrDraft?.id;
     const scoreAtStart = omrDraft?.scoreId;
-    if (!jobId || !scoreAtStart || !['pending', 'running'].includes(omrDraft.status)) return;
+    if (!omrScope || !jobId || !scoreAtStart || !['pending', 'running'].includes(omrDraft.status))
+      return;
     let active = true;
     let timer: number | undefined;
     const poll = async () => {
       try {
         const next = await getOmrDraft(client, jobId);
-        if (!active || activeScoreIdRef.current !== scoreAtStart) return;
-        setOmrDraft(next);
+        if (!active || activeOmrScope.current !== omrScope) return;
+        setOmrUpdate({ scope: omrScope, job: next });
         setOmrPollingError(undefined);
         if (next.status === 'pending' || next.status === 'running') {
           timer = window.setTimeout(() => void poll(), 1_000);
         }
       } catch (error) {
-        if (!active || activeScoreIdRef.current !== scoreAtStart) return;
+        if (!active || activeOmrScope.current !== omrScope) return;
         setOmrPollingError(error instanceof Error ? error.message : String(error));
       }
     };
@@ -1259,7 +1302,7 @@ function ScoresPageContent({
       active = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [client, omrDraft?.id, omrDraft?.scoreId, omrDraft?.status]);
+  }, [client, omrDraft?.id, omrDraft?.scoreId, omrDraft?.status, omrScope, pollAttempt]);
 
   useEffect(() => {
     let active = true;
@@ -1903,22 +1946,22 @@ function ScoresPageContent({
   };
 
   const requestOmrDraft = async () => {
-    if (!selected || !remoteMode || usingOfflineCache || !canManageScores) return;
+    if (!selected || !omrScope || omrRequesting) return;
     const targetScore = selected;
     setOmrRequesting(true);
     setOmrPollingError(undefined);
     setShowOmrPreview(false);
     try {
       const created = await createOmrDraft(client, targetScore.id, measureMapRevision);
-      if (activeScoreIdRef.current !== targetScore.id) return;
-      setOmrDraft(created);
+      if (activeOmrScope.current !== omrScope) return;
+      setOmrUpdate({ scope: omrScope, job: created });
       notify({
-        title: 'OMR 마디맵 초안 생성을 시작했습니다.',
-        description: 'Audiveris가 악보를 분석하는 동안 이 화면을 계속 사용할 수 있습니다.',
+        title: '악보 인식 요청을 확인했습니다.',
+        description: '이 악보를 다시 열어 진행 상황을 확인할 수 있습니다.',
         tone: 'info',
       });
     } catch (error) {
-      if (activeScoreIdRef.current !== targetScore.id) return;
+      if (activeOmrScope.current !== omrScope) return;
       if (error instanceof ApiError && error.status === 409) {
         try {
           await refreshScoreSettingsAfterConflict(targetScore);
@@ -1932,19 +1975,7 @@ function ScoresPageContent({
         tone: 'danger',
       });
     } finally {
-      if (activeScoreIdRef.current === targetScore.id) setOmrRequesting(false);
-    }
-  };
-
-  const refreshOmrDraft = async () => {
-    if (!omrDraft || activeScoreIdRef.current !== omrDraft.scoreId) return;
-    try {
-      const next = await getOmrDraft(client, omrDraft.id);
-      if (activeScoreIdRef.current !== next.scoreId) return;
-      setOmrDraft(next);
-      setOmrPollingError(undefined);
-    } catch (error) {
-      setOmrPollingError(error instanceof Error ? error.message : String(error));
+      if (activeOmrScope.current === omrScope) setOmrRequesting(false);
     }
   };
 
@@ -2410,6 +2441,21 @@ function ScoresPageContent({
     }
   }
 
+  const inspectedOmrRegion =
+    omrInspection &&
+    omrInspection.blob === selected?.blob &&
+    omrInspection.region.page === page &&
+    currentMeasure === omrInspection.current &&
+    mode === 'view' &&
+    !metronome.playing
+      ? omrInspection
+      : undefined;
+  useEffect(() => {
+    const stage = viewerRef.current;
+    if (!stage || !inspectedOmrRegion) return;
+    stage.querySelector<HTMLElement>('.score-page-surface')?.focus({ preventScroll: true });
+    return followScoreRegion(stage, '[data-omr-inspection]');
+  }, [inspectedOmrRegion]);
   const visibleRegions = navigationRegions.filter((region) => region.page === page);
   const pageMeasures = useMemo(
     () => indexedMeasures.filter(([, region]) => region.page === page),
@@ -3062,12 +3108,31 @@ function ScoresPageContent({
       !usingOfflineCache &&
       (selected.mimeType === 'application/pdf' || selected.mimeType.startsWith('image/')) ? (
         <RecognizedAccompaniment
+          panelRef={accompanimentPanelRef}
           key={`${user?.id}:${selected.id}`}
           client={client}
           scoreId={selected.id}
           scoreName={selected.name}
           canManage={canManageScores}
           playing={metronome.playing}
+          reviewLocation={{
+            ...(playbackReady ? { map: playbackMap } : {}),
+            offset: measureMap?.measureNumberOffset ?? 0,
+            savedRegions: navigationRegions,
+            ...(omrDraft ? { draft: omrDraft } : {}),
+            onInspect: (region, canonical) => {
+              if (metronome.playing) return;
+              setMode('view');
+              setToolsOpen(false);
+              if (canonical === undefined) setPage(region.page);
+              else void selectCanonicalMeasure(canonical, region.page);
+              setOmrInspection({
+                blob: selected.blob,
+                region,
+                current: canonical ?? currentMeasure,
+              });
+            },
+          }}
           {...(omrDraft?.scoreId === selected.id && omrDraft.status === 'succeeded'
             ? { draftId: omrDraft.id }
             : {})}
@@ -3177,6 +3242,7 @@ function ScoresPageContent({
                     <MousePointer2 size={17} /> 보기
                   </Button>
                   <Button
+                    ref={mappingButtonRef}
                     variant={mode === 'system' || mode === 'boundaries' ? 'primary' : 'secondary'}
                     aria-pressed={mode === 'system' || mode === 'boundaries'}
                     disabled={usingOfflineCache || !canManageScores}
@@ -3419,7 +3485,16 @@ function ScoresPageContent({
                           자동 인식은 시작점만 제공합니다. 저장하기 전에 모든 페이지와 마디 영역을
                           확인하세요.
                         </p>
-                        {!omrDraft ? (
+                        {omrScope && latestOmr.loading && !omrDraft ? (
+                          <p role="status">최근 인식 작업을 확인하는 중입니다.</p>
+                        ) : null}
+                        {omrScope && latestOmr.error && !omrDraft ? (
+                          <div className="omr-draft-status" role="alert">
+                            <span>이 악보의 최근 인식 작업을 불러오지 못했습니다.</span>
+                            <Button onClick={latestOmr.reload}>인식 상태 다시 확인</Button>
+                          </div>
+                        ) : null}
+                        {!omrDraft && (!omrScope || (!latestOmr.loading && !latestOmr.error)) ? (
                           <Button
                             disabled={omrRequesting || usingOfflineCache || !canManageScores}
                             onClick={() => void requestOmrDraft()}
@@ -3436,7 +3511,12 @@ function ScoresPageContent({
                             {omrPollingError ? (
                               <>
                                 <span className="danger-text">{omrPollingError}</span>
-                                <Button onClick={() => void refreshOmrDraft()}>
+                                <Button
+                                  onClick={() => {
+                                    setOmrPollingError(undefined);
+                                    setPollAttempt((current) => current + 1);
+                                  }}
+                                >
                                   상태 다시 확인
                                 </Button>
                               </>
@@ -3445,13 +3525,59 @@ function ScoresPageContent({
                         ) : null}
                         {omrDraft?.status === 'failed' ? (
                           <div role="alert" className="omr-draft-status">
-                            <span>{omrDraft.error ?? 'OMR 분석에 실패했습니다.'}</span>
-                            <Button onClick={() => void requestOmrDraft()}>다시 생성</Button>
+                            <span>
+                              {omrDraft.error === 'Audiveris recognition timed out'
+                                ? '제한 시간 안에 악보 인식을 마치지 못했습니다.'
+                                : '악보 인식을 마치지 못했습니다.'}{' '}
+                              원본을 보며 마디를 직접 지정하거나 반주 파일을 선택할 수 있습니다.
+                            </span>
+                            <div className="omr-draft-actions">
+                              <Button
+                                onClick={() => {
+                                  setMode('system');
+                                  mappingButtonRef.current?.focus();
+                                }}
+                              >
+                                마디 직접 지정
+                              </Button>
+                              {!embedded ? (
+                                <Button
+                                  onClick={() => {
+                                    const panel = accompanimentPanelRef.current;
+                                    if (!panel) return;
+                                    panel.open = true;
+                                    panel.querySelector('summary')?.focus();
+                                  }}
+                                >
+                                  그룹 반주 열기
+                                </Button>
+                              ) : null}
+                              <Button
+                                variant="ghost"
+                                disabled={omrRequesting}
+                                onClick={() => void requestOmrDraft()}
+                              >
+                                {omrRequesting ? '요청 중…' : '다시 분석'}
+                              </Button>
+                            </div>
+                            {omrDraft.error ? (
+                              <details>
+                                <summary>인식 오류 상세</summary>
+                                <p>{omrDraft.error}</p>
+                              </details>
+                            ) : null}
                           </div>
                         ) : null}
                         {omrDraft?.status === 'succeeded' ? (
                           <div className="omr-draft-result">
                             <span>{omrDraft.regions.length}개 마디 영역을 인식했습니다.</span>
+                            {omrDraft.expectedMeasureMapRevision !== measureMapRevision ? (
+                              <p className="subtle">
+                                이 초안은 마디 맵 r{omrDraft.expectedMeasureMapRevision}에서
+                                만들었습니다. 현재 맵은 r{measureMapRevision}입니다. 새 영역을
+                                저장하려면 다시 분석하세요.
+                              </p>
+                            ) : null}
                             {omrDraft.warnings.map((warning) => (
                               <span key={warning} className="subtle">
                                 {warning}
@@ -3466,12 +3592,20 @@ function ScoresPageContent({
                               </Button>
                               <Button
                                 variant="primary"
-                                disabled={usingOfflineCache || !canManageScores}
+                                disabled={
+                                  usingOfflineCache ||
+                                  !canManageScores ||
+                                  omrDraft.expectedMeasureMapRevision !== measureMapRevision
+                                }
                                 onClick={() => void applyOmrDraft()}
                               >
                                 초안을 마디 맵으로 저장
                               </Button>
-                              <Button variant="ghost" onClick={() => void requestOmrDraft()}>
+                              <Button
+                                variant="ghost"
+                                disabled={omrRequesting}
+                                onClick={() => void requestOmrDraft()}
+                              >
                                 다시 분석
                               </Button>
                             </div>
@@ -3642,6 +3776,22 @@ function ScoresPageContent({
                         <title>OMR 초안 {region.measureNumber}마디</title>
                       </rect>
                     ))}
+                    {inspectedOmrRegion && (
+                      <rect
+                        data-omr-inspection={inspectedOmrRegion.region.measureNumber}
+                        className="measure-region measure-region--current"
+                        data-browsed="true"
+                        pointerEvents="none"
+                        x={inspectedOmrRegion.region.rect.x}
+                        y={inspectedOmrRegion.region.rect.y}
+                        width={inspectedOmrRegion.region.rect.w}
+                        height={inspectedOmrRegion.region.rect.h}
+                      >
+                        <title>
+                          원본 대조 · 악보 {inspectedOmrRegion.region.measureNumber}마디
+                        </title>
+                      </rect>
+                    )}
                     {systemRect ? (
                       <>
                         <rect

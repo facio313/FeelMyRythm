@@ -1,4 +1,5 @@
 import {
+  midiNoteName,
   playTunerReferenceTone,
   REFERENCE_TONE_SECONDS,
   TUNER_A4_PRESETS,
@@ -23,6 +24,19 @@ const targetGroups = [
   options: Object.entries(notes).map(([note, midi]) => ({ id: `${label}-${note}`, note, midi })),
 }));
 const targets = targetGroups.flatMap(({ options }) => options);
+
+// The offsets convert the detected concert pitch to the usual treble-clef part.
+const concertNotation = { id: 'concert', label: '실음', semitones: 0 };
+const notationOptions = [
+  concertNotation,
+  { id: 'bb', label: 'B♭ 클라리넷·트럼펫', semitones: 2 },
+  { id: 'f-horn', label: 'F 호른', semitones: 7 },
+  { id: 'eb-alto', label: 'E♭ 알토 색소폰', semitones: 9 },
+  { id: 'bb-tenor', label: 'B♭ 테너 색소폰', semitones: 14 },
+];
+function notationFor(id: string | null) {
+  return notationOptions.find((option) => option.id === id) ?? concertNotation;
+}
 
 function microphoneErrorMessage(error: unknown) {
   if (
@@ -75,6 +89,9 @@ export function TunerPage() {
     return TUNER_A4_PRESETS.some((preset) => preset === stored) ? stored : 440;
   });
   const [targetId, setTargetId] = useState('auto');
+  const [notation, setNotation] = useState(() =>
+    notationFor(localStorage.getItem('fmr.tuner.notation')),
+  );
   const [reading, setReading] = useState<TunerReading | null>(null);
   const [startError, setStartError] = useState<string>();
   const engineRef = useRef<TunerEngine | null>(null);
@@ -237,7 +254,14 @@ export function TunerPage() {
     }
   }
 
-  const reference = target?.note ?? (reading ? `${reading.name}${reading.octave}` : '');
+  const written = !target && notation.semitones > 0;
+  const displayNote =
+    reading && (written ? midiNoteName(reading.midi + notation.semitones) : reading);
+  const soundingName = reading ? `${reading.name}${reading.octave}` : '';
+  const displayedName = displayNote ? `${displayNote.name}${displayNote.octave}` : '';
+  const reference = target?.note ?? displayedName;
+  const meterReference = written ? `기보 ${reference} · 실음 ${soundingName}` : reference;
+  const writtenA = written ? midiNoteName(69 + notation.semitones) : null;
   const cents = reading ? reading.cents + (target ? 100 * (reading.midi - target.midi) : 0) : 0;
   const meterCents = Math.max(-50, Math.min(50, cents));
   const inTune = Math.abs(cents) <= 3;
@@ -288,15 +312,15 @@ export function TunerPage() {
       <Card className="tuner-card">
         <div className="tuner-note">
           <span className="sr-only">
-            {reading
-              ? `측정한 음 ${reading.name.replace('♯', ' 샵')}, ${reading.octave}옥타브`
+            {displayNote
+              ? `${written ? '기보음' : '측정한 음'} ${displayNote.name.replace('♯', ' 샵')}, ${displayNote.octave}옥타브${written ? `, 실음 ${soundingName.replace('♯', ' 샵 ')}` : ''}`
               : '측정한 음 없음'}
           </span>
           <span className="tuner-note__name" aria-hidden>
-            {reading?.name ?? '—'}
+            {displayNote?.name ?? '—'}
           </span>
           <span className="tuner-note__octave" aria-hidden>
-            {reading?.octave ?? ''}
+            {displayNote?.octave ?? ''}
           </span>
         </div>
         <div
@@ -307,7 +331,7 @@ export function TunerPage() {
           aria-valuemin={reading ? -50 : undefined}
           aria-valuemax={reading ? 50 : undefined}
           aria-valuenow={reading ? meterCents : undefined}
-          aria-valuetext={reading ? `${reference} 기준 ${deviation}` : undefined}
+          aria-valuetext={reading ? `${meterReference} 기준 ${deviation}` : undefined}
         >
           <div className="tuner-meter__ticks" aria-hidden>
             {[-50, -25, 0, 25, 50].map((value) => (
@@ -328,7 +352,11 @@ export function TunerPage() {
           <span className="sr-only" role="status" aria-label="조율 안내" aria-atomic="true">
             {running && tonePhase === 'off' ? (
               <StableTuningMessage
-                message={reading ? `${reference.replace('♯', ' 샵 ')} 기준. ${guidance}` : guidance}
+                message={
+                  reading
+                    ? `${written ? '기보 ' : ''}${reference.replace('♯', ' 샵 ')} 기준. ${guidance}`
+                    : guidance
+                }
               />
             ) : (
               guidance
@@ -336,7 +364,7 @@ export function TunerPage() {
           </span>
           {reading ? (
             <span className="fmr-tabular">
-              {reference} 기준 {deviation}
+              {meterReference} 기준 {deviation}
             </span>
           ) : null}
         </div>
@@ -385,8 +413,10 @@ export function TunerPage() {
             {tonePhase === 'off' ? '기준음 듣기' : '기준음 끄기'}
           </Button>
           <small id="tuner-reference-pitch">
-            {target?.note ?? 'A4'} · {Number(referenceHz.toFixed(2))} Hz · {REFERENCE_TONE_SECONDS}
-            초
+            {writtenA
+              ? `실음 A4 · 기보 ${writtenA.name}${writtenA.octave}`
+              : (target?.note ?? 'A4')}{' '}
+            · {Number(referenceHz.toFixed(2))} Hz · {REFERENCE_TONE_SECONDS}초
           </small>
         </div>
         {toneError && (
@@ -423,7 +453,28 @@ export function TunerPage() {
         </div>
       </Card>
       <details className="tuner-signal">
-        <summary>측정 상세</summary>
+        <summary>{target ? '측정 상세' : '측정 상세 · 기보음 설정'}</summary>
+        {!target && (
+          <div className="fmr-field">
+            <label htmlFor="tuner-notation">음이름 표시</label>
+            <select
+              id="tuner-notation"
+              className="fmr-input"
+              value={notation.id}
+              onChange={(event) => {
+                const next = notationFor(event.target.value);
+                setNotation(next);
+                localStorage.setItem('fmr.tuner.notation', next.id);
+              }}
+            >
+              {notationOptions.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         {reading ? (
           <p className="fmr-tabular">
             {reading.frequency.toFixed(2)} Hz · 신호 주기성 {Math.round(reading.clarity * 100)}%

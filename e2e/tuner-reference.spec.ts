@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 
 type ReferenceProbe = {
   tones: OscillatorNode[];
+  inputs: OscillatorNode[];
   analysers: AnalyserNode[];
   tracks: MediaStreamTrack[];
   denyInput: boolean;
@@ -19,6 +20,7 @@ test.beforeEach(async ({ page }) => {
     const OriginalContext = window.AudioContext;
     const probe: ReferenceProbe = {
       tones: [],
+      inputs: [],
       analysers: [],
       tracks: [],
       denyInput: false,
@@ -52,6 +54,7 @@ test.beforeEach(async ({ page }) => {
           await input.resume();
           const signal = input.createOscillator();
           signal.frequency.value = 440;
+          probe.inputs.push(signal);
           const microphone = input.createMediaStreamDestination();
           signal.connect(microphone);
           signal.start();
@@ -113,6 +116,94 @@ test('plays the calibrated A or selected string and closes after four seconds wi
       return { count: tones.length, context: tones[0]?.context.state, microphones: tracks.length };
     }),
   ).toEqual({ count: 1, context: 'closed', microphones: 0 });
+});
+
+test('reads written wind notes at concert pitch and preserves the fixed-string and reference-tone controls', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 650 });
+  await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+  const input = page.getByRole('button', { name: '튜닝 시작' });
+  const meter = page.getByRole('meter', { name: '튜닝 편차' });
+  const details = page.locator('.tuner-signal summary');
+  const notation = page.getByLabel('음이름 표시', { exact: true });
+  const displayed = page.locator('.tuner-note');
+  const target = page.getByRole('combobox', { name: '목표음 (실제 울리는 음)', exact: true });
+  const reference = page.getByRole('button', { name: '기준음 듣기' });
+  const playHz = (hz: number) =>
+    page.evaluate((f) => {
+      window.tunerReferenceProbe.inputs.at(-1)!.frequency.value = f;
+    }, hz);
+  await input.click();
+  await expect(displayed).toHaveText(/측정한 음 A, 4옥타브/);
+  await details.click();
+  await expect(notation).toHaveValue('concert');
+  await page.getByRole('radio', { name: '442' }).click();
+  const frequency = (midi: number) => 442 * 2 ** ((midi - 69) / 12);
+  for (const [mode, midi, actual, writtenA] of [
+    ['bb', 70, 'A♯4', 'B4'],
+    ['f-horn', 65, 'F4', 'E5'],
+    ['eb-alto', 63, 'D♯4', 'F♯5'],
+    ['bb-tenor', 58, 'A♯3', 'B5'],
+  ] as const) {
+    await notation.selectOption(mode);
+    const played = frequency(midi) * 2 ** (10 / 1200);
+    await playHz(played);
+    await expect(displayed).toHaveText(/기보음 C, 5옥타브/);
+    await expect(meter).toHaveAttribute(
+      'aria-valuetext',
+      new RegExp('기보 C5 · 실음 ' + actual + ' 기준'),
+    );
+    await expect
+      .poll(async () => Number(await meter.getAttribute('aria-valuenow')))
+      .toBeCloseTo(10, 0);
+    await expect
+      .poll(async () => parseFloat(await page.locator('.tuner-signal p').innerText()))
+      .toBeCloseTo(played, 0);
+    await expect(reference).toHaveAccessibleDescription(
+      '실음 A4 · 기보 ' + writtenA + ' · 442 Hz · 4초',
+    );
+  }
+  const bounds = await page.evaluate(() => ({
+    width: document.documentElement.clientWidth,
+    content: document.documentElement.scrollWidth,
+    controls: [
+      '.tuner-mic-button',
+      '#tuner-notation',
+      '.tuner-note__name',
+      '.tuner-note__octave',
+    ].map((s) => {
+      const r = document.querySelector(s)!.getBoundingClientRect();
+      return [r.left, r.right];
+    }),
+  }));
+  expect(bounds.content).toBeLessThanOrEqual(bounds.width + 1);
+  for (const [left, right] of bounds.controls) {
+    expect(left).toBeGreaterThanOrEqual(-1);
+    expect(right).toBeLessThanOrEqual(bounds.width + 1);
+  }
+  const live = page.getByRole('status', { name: '조율 안내' });
+  await expect(live).toContainText('기보 C5 기준. 조금 낮추세요');
+  await reference.click();
+  await expect
+    .poll(() => page.evaluate(() => window.tunerReferenceProbe.tones.at(-1)?.frequency.value))
+    .toBe(442);
+  await page.getByRole('button', { name: '기준음 끄기' }).click();
+  await target.selectOption('첼로-A3');
+  await expect(notation).toHaveCount(0);
+  await playHz(221);
+  await expect(displayed).toHaveText(/측정한 음 A, 3옥타브/);
+  await expect(reference).toHaveAccessibleDescription('A3 · 221 Hz · 4초');
+  await target.selectOption('auto');
+  await expect(notation).toHaveValue('bb-tenor');
+  await page.reload();
+  await details.click();
+  await expect(notation).toHaveValue('bb-tenor');
+  await notation.selectOption('concert');
+  await page.reload();
+  await details.click();
+  await expect(notation).toHaveValue('concert');
+  await expect(reference).toHaveAccessibleDescription('A4 · 442 Hz · 4초');
 });
 
 test('mutes microphone analysis during the reference and respects a later microphone stop', async ({

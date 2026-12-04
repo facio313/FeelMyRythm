@@ -176,7 +176,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - 공동 주석은 REST 저장을 유일한 mutation 경계로 유지하고 `/ws/repertoires/{id}/annotations`에서 commit 이후 upsert/delete 이벤트만 전송한다. 첫 frame은 `JOIN_ANNOTATIONS`이며 접속·재접속마다 현재 사용자가 볼 수 있는 전체 DB snapshot을 먼저 보내 누락·중복 이벤트를 복구한다. 작성자만 자신의 주석을 개인/프로젝트 사이에 전환한다. 비공개 필기의 본문은 작성자 연결에만 전송하며, 공개를 철회하면 그때 접속 중인 다른 단원에게 좌표·내용 없는 삭제 알림을 보낸다. 지연된 이벤트는 현재 DB 가시성과 revision을 다시 확인한다. 저장·삭제는 revision과 멤버십을 조건으로 원자 처리한다. 각 이벤트/keepalive에서 멤버십을 다시 확인한다.
 - 비로그인 웹 데이터는 기존 local IndexedDB/localStorage store에 남고, 로그인한 공유 데이터만 REST API를 사용한다. IndexedDB schema v3는 원격 템포맵·악보 원본·`MeasureMap`·주석·연습일지를 `userId`별 store에 마지막 성공 응답으로 snapshot한다. network failure일 때만 현재 사용자의 snapshot을 읽기 전용으로 사용하며, 이 규칙은 Editor의 원격 템포맵에도 동일하게 적용되어 편집·가져오기·저장을 잠근다.
 - 악보 원본은 final key와 분리된 presigned staging key에 인증 헤더 없이 업로드한다. complete는 잠근 pending `Score`를 기준으로 staging을 final로 멱등 promote한 뒤 `ready`와 staging 삭제 outbox를 한 transaction으로 확정한다. pending은 목록·GET에서 숨기고, 만료 reaper가 client 정리 실패를 회수하며 레파토리 악보 수는 `ready`만 집계한다.
-- PDF·이미지 OMR은 revision에 묶인 persistent `OmrDraftJob`으로 Audiveris를 bounded background worker에서 실행한다. worker는 pending job을 원자 claim하고 timeout을 넘긴 orphan만 복구해 rolling startup이 다른 인스턴스의 정상 작업을 되돌리지 않는다. 결과는 정규화된 마디 영역의 best-effort 초안이며 기존 `MeasureMap`을 자동으로 덮어쓰지 않는다. 사용자가 미리보기 후 명시적으로 저장할 때도 시작 시점 revision으로 충돌을 검사한다.
+- PDF·이미지 OMR은 revision에 묶인 persistent `OmrDraftJob`으로 Audiveris를 headless batch 자식 프로세스에서 실행한다. 리더의 같은 악보·revision에 대기/실행 중인 작업이 있으면 새 작업을 만들지 않고 해당 ID를 반환한다. 악보 재진입은 최근 작업을 조회하며 시간 초과 시 부분 산출물을 승인 후보로 사용하지 않는다. worker는 pending job을 원자 claim하고 timeout을 넘긴 orphan만 복구해 rolling startup이 다른 인스턴스의 정상 작업을 되돌리지 않는다. 결과는 정규화된 마디 영역의 best-effort 초안이며 기존 `MeasureMap`을 자동으로 덮어쓰지 않는다. 사용자가 미리보기 후 명시적으로 저장할 때도 시작 시점 revision으로 충돌을 검사한다.
 - 악보 좌표는 zoom과 무관한 score page surface 기준 0–1 정규화 값이다. 펜의 저장 좌표는 0–1로 유지하되 표시 선은 `non-scaling-stroke`로 zoom과 무관한 3 CSS px 두께를 사용한다. 재생 중 수동 페이지 이동은 auto-follow를 멈추고 재생 바 또는 세션 조작에 복귀 버튼을 제공한다. PDF 크기가 바뀌면 현재 마디를 고정 조작 사이에 다시 표시하고, 단독 악보 하단에 도구 높이만큼 공간을 확보한다. 독립 악보 화면의 compact 도구는 `top: auto`로 상단 위치를 해제한 고정 하단 overlay이고, 세션 안에 표시한 악보 도구는 일반 문서 흐름에 둔다. 독립 악보 재생 바는 재생 중이며 보기 모드일 때만 본문 상단 sticky이고, 정지·매핑·필기 중에는 일반 흐름에 둔다. 폭 600px 이상은 압축된 2열로 배치하고 재생 중에는 템포맵 연결 상세를 숨긴다. 세션 악보의 박·조작은 상단 sticky를 유지하며 520px 이상 무대는 압축된 2열을 사용한다. 세션 악보의 마디 선택은 화면 탐색만 바꾸며 방의 transport를 바꾸지 않는다.
 
 - 개인 악보 가져오기는 파일과 인식한 템포맵을 원자적으로 저장한다. WebKit이 Blob/File 저장을 거부하는 경우에만 바이트와 MIME으로 재시도하며 원격 악보 캐시의 계정 격리를 유지한다.
@@ -220,7 +220,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 
 ### Realtime and audio
 
-- 튜너는 단음의 가장 가까운 음 또는 선택한 실음 개방현·A4를 기준으로 안내한다. ±3센트를 조율 범위로 사용하며 무음·대기에는 바늘을 숨긴다. 고정 목표에서 반음 이상 차이가 나면 높고 낮음을 알리고 줄과 옥타브를 먼저 확인하게 한다. 실시간 화면과 별도로 화면 읽기 상태 안내는 지속된 음·방향 변화만 전달한다. 센트 편차는 바늘 끝을 넘어도 실제 값을 보존하고 일반 텍스트로도 탐색할 수 있다.
+- 튜너는 단음의 가장 가까운 음 또는 선택한 실음 개방현·A4를 기준으로 안내한다. ±3센트를 조율 범위로 사용하며 무음·대기에는 바늘을 숨긴다. 고정 목표에서 반음 이상 차이가 나면 높고 낮음을 알리고 줄과 옥타브를 먼저 확인하게 한다. 실시간 화면과 별도로 화면 읽기 상태 안내는 지속된 음·방향 변화만 전달한다. 센트 편차는 바늘 끝을 넘어도 실제 값을 보존하고 일반 텍스트로도 탐색할 수 있다. 자동 모드의 기보음 표시만 실음 MIDI에 악기별 반음 수(B♭ 클라리넷·트럼펫 +2, F호른 +7, E♭ 알토 +9, B♭ 테너 +14)를 더한다. 측정 주파수·센트·A4 기준음과 고정 현 표시는 실음 기준을 유지한다.
 - 튜너는 주기성이 약한 옥타브 후보의 RMS 진폭이 확인 중 절반 이하로 줄면 현재 레벨에서 다시 확인한다. 단음·전환 녹음의 기준과 결과는 [오디오 벤치마크](scripts/audio_quality/README.md#저음-여음옥타브-전환-검증)에 기록한다.
 - 튜너의 기준음 듣기는 자동 A4 또는 선택 개방현을 현재 기준 피치로 4초간 재생한다. 마이크 허용 없이 들을 수 있고 재생 중 기존 마이크의 트랙과 검출을 함께 일시정지한다. 끝나면 활성 마이크만 복원하고, 화면 숨김·이탈 시 기준음의 오디오 그래프를 해제한다.
 

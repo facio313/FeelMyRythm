@@ -63,7 +63,13 @@ export function buildAccompanimentTones(
           entry.startTimeSec + clock.secondsAt(Math.min(clock.lengthQuarters, note.onsetQuarters));
         const end =
           entry.startTimeSec + clock.secondsAt(Math.min(clock.lengthQuarters, endQuarter));
-        const key = JSON.stringify([note.voice, note.staff, note.midi, Boolean(note.percussion)]);
+        const key = JSON.stringify([
+          note.voice,
+          note.staff,
+          note.midi,
+          Boolean(note.percussion),
+          Boolean(note.octaveDouble),
+        ]);
         const tied = note.tieStop ? ties.get(key) : undefined;
         let tone: SoundingNote;
         if (tied && Math.abs(tied.timeSec + tied.durationSec - start) < 1e-7) {

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gzip
 import logging
+import os
 import shlex
 import subprocess
 import tempfile
@@ -179,9 +180,13 @@ class AudiverisProcessor:
         self.timeout_seconds = settings.omr_timeout_seconds
 
     def process(self, source: Path, output_dir: Path) -> OmrDraftResult:
+        # The macOS batch launcher can leave AWT running after writing the score.
+        env = os.environ.copy()
+        env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + " -Djava.awt.headless=true").strip()
         try:
             completed = subprocess.run(
                 [*self.command, "-batch", "-export", "-output", str(output_dir), str(source)],
+                env=env,
                 check=False,
                 capture_output=True,
                 text=True,

@@ -37,7 +37,7 @@ docker volume inspect feelmyrythm-fmr-uploads
 
 External volume은 container 교체와 Compose 삭제 명령으로부터 파일 수명을 분리하지만 host disk 자체의 고장·분실까지 복구하는 backup은 아니다. 아직 보존을 약속하지 않는 시험 운영에서는 별도 backup/restore 자동화가 기능 gate가 아니며, 악보 보존이 중요해질 때 S3 도입 여부와 별개로 snapshot·restore rehearsal을 추가한다.
 
-활성화된 환경은 마디 영역과 함께 8 MiB 이하의 인식 MusicXML을 악보별 검토본·승인본으로 저장한다. 서버 도입 시 Alembic의 `aa4c932fd127` 테이블 생성과 기존 데이터 보존을 확인한다. macOS ARM64의 Audiveris 5.11.0을 배치로 시험할 때 JVM에 `-Djava.awt.headless=true`를 지정하니 GUI 종료 대기 없이 결과를 반환했다. PDF에 마디 표시를 덧씌우면 인식 결과가 달라질 수 있어 표시 없는 원본과 비교해 승인한다.
+활성화된 환경은 마디 영역과 함께 8 MiB 이하의 인식 MusicXML을 악보별 검토본·승인본으로 저장한다. 서버 도입 시 Alembic의 `aa4c932fd127` 테이블 생성과 기존 데이터 보존을 확인한다. 작업 관리기는 Audiveris 자식 프로세스의 기존 `JAVA_TOOL_OPTIONS`에 `-Djava.awt.headless=true`를 추가한다. macOS ARM64의 5.11.0에서 배치 작업이 파일을 쓰고도 그래픽 환경 종료를 기다리는 현상을 막는다. 제한 시간을 넘기거나 종료 코드가 0이 아니면 작업을 실패 처리한다. PDF에 마디 표시를 덧씌우면 인식 결과가 달라질 수 있어 표시 없는 원본과 비교해 승인한다.
 
 OMR은 PDF나 사진 악보를 읽어 마디 영역의 **초안**을 만드는 Optical Music Recognition 보조 기능이다. 정확도를 보장하지 않고 사용자가 미리 본 뒤 저장해야 하며, 수동 마디 매핑은 Audiveris 없이 계속 동작한다. 현재 Compose는 `FMR_OMR_ENABLED=false`이고 runtime image에 Audiveris를 넣지 않으므로, OMR을 실제로 제공하기로 결정할 때만 실행 파일·CPU/RAM·timeout·대표 악보 정확도를 검증한다.
 

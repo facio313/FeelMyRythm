@@ -117,6 +117,56 @@ describe('MusicXML accompaniment', () => {
     ]);
   });
 
+  it('applies mid-bar instrument changes by score time across backups, including later bars', () => {
+    const xml = partwise(
+      '<measure>' +
+        divisions +
+        '<attributes><transpose><chromatic>-2</chromatic></transpose></attributes>' +
+        tone('C', 4) +
+        '<attributes><transpose><chromatic>-7</chromatic></transpose></attributes>' +
+        tone('D', 4) +
+        '<backup><duration>8</duration></backup>' +
+        tone('G', 4, '<voice>2</voice>') +
+        tone('A', 4, '<voice>2</voice>') +
+        '</measure><measure>' +
+        tone('C', 4) +
+        '</measure>',
+    );
+    const { parts, warnings } = parseMusicXmlAccompaniment(xml);
+    expect(warnings).toEqual([]);
+    expect(parts[0]!.measures.map((m) => m.notes.map((n) => n.midi))).toEqual([
+      [58, 65, 55, 62],
+      [53],
+    ]);
+  });
+
+  it('keeps octave doubling scoped to its staff and independent from clef and concert part display', () => {
+    const xml = partwise(
+      '<measure>' +
+        divisions +
+        '<attributes><clef><sign>G</sign><line>2</line><clef-octave-change>-1</clef-octave-change></clef>' +
+        '<transpose number="2"><chromatic>0</chromatic><double/></transpose></attributes>' +
+        tone('C', 4) +
+        tone('G', 4, '<staff>2</staff>') +
+        '<attributes><transpose><chromatic>0</chromatic><double above="yes"/></transpose></attributes>' +
+        tone('D', 4, '<staff>2</staff>') +
+        '<attributes><transpose><chromatic>0</chromatic></transpose></attributes>' +
+        '<attributes><for-part><part-transpose><chromatic>-2</chromatic></part-transpose></for-part></attributes>' +
+        tone('E', 4) +
+        '</measure>',
+    ).replace('<part-list>', '<defaults><concert-score/></defaults><part-list>');
+    const { parts, warnings } = parseMusicXmlAccompaniment(xml);
+    expect(warnings).toEqual([]);
+    expect(parts[0]!.measures[0]!.notes.map((n) => [n.onsetQuarters, n.midi])).toEqual([
+      [0, 60],
+      [1, 67],
+      [1, 55],
+      [2, 62],
+      [2, 74],
+      [3, 64],
+    ]);
+  });
+
   it('preserves timewise part alignment, including a missing part in the middle', () => {
     const xml =
       '<score-timewise xmlns="http://www.musicxml.org/ns/musicxml">' +

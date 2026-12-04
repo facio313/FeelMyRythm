@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import os
+import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
-from app.omr import OmrDraftResult, _measure_layouts, _regions_from_layouts
+from app.config import Settings
+from app.omr import (
+    AudiverisProcessor,
+    OmrDraftResult,
+    OmrProcessingError,
+    _measure_layouts,
+    _regions_from_layouts,
+)
 
 from .conftest import auth
 
@@ -16,6 +28,31 @@ def test_sparse_recognized_part_preserves_missing_bars_on_the_correct_page() -> 
     warnings: list[str] = []
     assert _measure_layouts(source, warnings) == [(1, 0), (2, 0), (2, 1)]
     assert any("P1: 1마디" in message for message in warnings)
+
+
+def test_batch_recognizer_requires_clean_exit_and_scopes_headless_mode_to_the_child(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Xmx512m")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    xml = b'<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>'
+    timed_out = False
+
+    def run(command: list[str], *, env: dict[str, str], timeout: float, **_: Any):
+        assert env["JAVA_TOOL_OPTIONS"] == "-Xmx512m -Djava.awt.headless=true"
+        (output_dir / "partial.musicxml").write_bytes(xml)
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    processor = AudiverisProcessor(settings)
+    assert len(processor.process(tmp_path / "input.png", output_dir).regions) == 1
+    timed_out = True
+    with pytest.raises(OmrProcessingError, match="timed out"):
+        processor.process(tmp_path / "input.png", output_dir)
+    assert os.environ["JAVA_TOOL_OPTIONS"] == "-Xmx512m"
 
 
 class FakeOmrProcessor:
@@ -121,6 +158,58 @@ def test_omr_job_is_persistent_permission_checked_and_revision_guarded(
     )
     assert stale.status_code == 409
     assert stale.json()["detail"]["actualRevision"] == 1
+
+
+def test_leaders_resume_one_active_job_and_can_retry_after_a_timeout(
+    client: TestClient, ensemble: dict[str, Any]
+) -> None:
+    score = _upload_pdf(client, ensemble)
+    path = f"/api/scores/{score['id']}/omr-drafts"
+    leader = auth(ensemble["leader"]["accessToken"])
+    owner = auth(ensemble["owner"]["accessToken"])
+    assert client.get(f"{path}/latest", headers=leader).json() is None
+    for role in ("member", "outsider"):
+        assert client.get(f"{path}/latest", headers=auth(ensemble[role]["accessToken"])).status_code == 403
+
+    release = Event()
+    started = Event()
+    barrier = Barrier(2)
+    calls = []
+
+    class SlowProcessor:
+        def process(self, source: Path, output_dir: Path) -> OmrDraftResult:
+            calls.append(source.name)
+            started.set()
+            assert release.wait(10)
+            raise OmrProcessingError("Audiveris recognition timed out")
+
+    def request_job(headers: dict[str, str]) -> str:
+        barrier.wait(timeout=5)
+        response = client.post(path, headers=headers, json={"expectedMeasureMapRevision": 0})
+        assert response.status_code == 202, response.text
+        return str(response.json()["id"])
+
+    client.app.state.omr_drafts.processor = SlowProcessor()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ids = list(pool.map(request_job, (leader, owner)))
+        assert ids[0] == ids[1]
+        assert started.wait(2)
+        active = client.get(f"{path}/latest", headers=owner).json()
+        assert active["id"] == ids[0] and active["status"] == "running"
+    finally:
+        release.set()
+    failed = _wait_for_job(client, ids[0], ensemble["leader"]["accessToken"])
+    assert failed["status"] == "failed" and failed["regions"] == []
+    assert client.get(f"{path}/latest", headers=leader).json() == failed
+    assert len(calls) == 1
+
+    client.app.state.omr_drafts.processor = FakeOmrProcessor()
+    retry = client.post(path, headers=owner, json={"expectedMeasureMapRevision": 0}).json()
+    assert retry["id"] != failed["id"]
+    finished = _wait_for_job(client, retry["id"], ensemble["owner"]["accessToken"])
+    assert finished["status"] == "succeeded"
+    assert client.get(f"{path}/latest", headers=leader).json() == finished
 
 
 def test_recognized_notes_remain_private_until_approved_and_survive_another_draft(
