@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
@@ -275,13 +276,118 @@ def analyze_device_offset(
         },
         "crossCorrelation": correlation,
     }
+    alignment = _align_clicks(reference, target, max_lag_ms, max_offset_ms)
+    result["beatAlignment"] = alignment
     if max_offset_ms is not None:
-        offset = float(correlation["offsetMs"])
         result["qualityGate"] = {
-            "criteria": {"maxAbsoluteOffsetMs": _rounded(max_offset_ms)},
-            "passed": abs(offset) <= max_offset_ms,
+            "criteria": {
+                "maxAbsoluteOffsetMs": _rounded(max_offset_ms),
+                "requireEveryDetectedClickPaired": True,
+            },
+            "passed": alignment["unpairedReferenceCount"] == 0
+            and alignment["unpairedTargetCount"] == 0
+            and alignment["outsideLimitCount"] == 0,
         }
     return result
+
+
+def _align_clicks(
+    reference: DetectionResult,
+    target: DetectionResult,
+    max_lag_ms: float,
+    max_offset_ms: float | None,
+) -> dict[str, Any]:
+    """Pair clicks on their common recording clock, independent of the correlation peak."""
+
+    # Compare sample positions on an exact shared grid. Subtracting two rounded
+    # millisecond timestamps can push a true 441-frame / 44.1-kHz lag just over 10 ms.
+    reference_rate = reference.spec.sample_rate
+    target_rate = target.spec.sample_rate
+    grid_rate = math.lcm(reference_rate, target_rate)
+    reference_step = grid_rate // reference_rate
+    target_step = grid_rate // target_rate
+    reference_ticks = [
+        round(ms * reference_rate / 1_000) * reference_step
+        for ms in reference.onsets_ms
+    ]
+    candidates = [0] * len(reference_ticks)
+    candidate_lags = [0.0] * len(reference_ticks)
+    ambiguous: set[int] = set()
+    equidistant_count = 0
+    outside_search_count = 0
+    first_outside_search = None
+    for onset in target.onsets_ms:
+        tick = round(onset * target_rate / 1_000) * target_step
+        right = bisect_left(reference_ticks, tick)
+        if right == 0:
+            nearest = 0
+        elif right == len(reference_ticks):
+            nearest = right - 1
+        else:
+            left_distance = tick - reference_ticks[right - 1]
+            right_distance = reference_ticks[right] - tick
+            if (
+                left_distance == right_distance
+                and left_distance * 1_000 / grid_rate <= max_lag_ms
+            ):
+                equidistant_count += 1
+                ambiguous.update((right - 1, right))
+                continue
+            nearest = right - 1 if left_distance < right_distance else right
+
+        lag = (tick - reference_ticks[nearest]) * 1_000 / grid_rate
+        if abs(lag) > max_lag_ms:
+            outside_search_count += 1
+            if first_outside_search is None:
+                first_outside_search = onset
+            continue
+        candidates[nearest] += 1
+        candidate_lags[nearest] = lag
+        if candidates[nearest] > 1:
+            ambiguous.add(nearest)
+
+    lags: list[float] = []
+    worst_lag = None
+    worst_reference = None
+    first_missing = None
+    missing_count = 0
+    for index, ref in enumerate(reference.onsets_ms):
+        if index in ambiguous:
+            continue
+        if candidates[index] == 0:
+            missing_count += 1
+            if first_missing is None:
+                first_missing = ref
+            continue
+        lag = candidate_lags[index]
+        lags.append(lag)
+        if worst_lag is None or abs(lag) > abs(worst_lag):
+            worst_lag = lag
+            worst_reference = ref
+
+    return {
+        "pairedClickCount": len(lags),
+        "unpairedReferenceCount": len(reference.onsets_ms) - len(lags),
+        "unpairedTargetCount": len(target.onsets_ms) - len(lags),
+        "referenceWithoutTargetCount": missing_count,
+        "surplusTargetCount": sum(max(0, count - 1) for count in candidates),
+        "ambiguousReferenceCount": len(ambiguous),
+        "equidistantTargetCount": equidistant_count,
+        "targetOutsideSearchCount": outside_search_count,
+        "firstReferenceWithoutTargetMs": first_missing,
+        "firstTargetOutsideSearchMs": first_outside_search,
+        "medianOffsetMs": _rounded(median(lags)) if lags else None,
+        "p95AbsoluteOffsetMs": _rounded(_percentile([abs(v) for v in lags], 0.95))
+        if lags
+        else None,
+        "maximumAbsoluteOffsetMs": _rounded(abs(worst_lag))
+        if worst_lag is not None
+        else None,
+        "worstReferenceOnsetMs": worst_reference,
+        "outsideLimitCount": sum(abs(v) > max_offset_ms for v in lags)
+        if max_offset_ms is not None
+        else None,
+    }
 
 
 def cross_correlate_onsets(

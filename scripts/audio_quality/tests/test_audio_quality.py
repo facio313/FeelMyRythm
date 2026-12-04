@@ -157,6 +157,135 @@ class AudioQualityTests(unittest.TestCase):
         self.assertEqual(payload["inputMode"], "two-mono-files")
         self.assertEqual(payload["crossCorrelation"]["offsetMs"], 12.5)
 
+    def test_full_track_gate_detects_delay_changes_missing_and_extra_clicks(
+        self,
+    ) -> None:
+        path = self.directory / "stepped-offset.wav"
+        # One sample = 1 ms. The expected results come from the written frame indices.
+        reference_ms = [200 + 500 * i for i in range(24)]
+        offsets_ms = [2] * 16 + [30] * 4 + [180] * 4
+        target_ms = [
+            ref + delay
+            for i, (ref, delay) in enumerate(zip(reference_ms, offsets_ms, strict=True))
+            if i != 4
+        ]
+        target_ms.append(reference_ms[9] + 140)
+        _write_pcm(
+            path,
+            1_000,
+            2,
+            [
+                _click_track(1_000, 12, [ms / 1_000 for ms in onsets])
+                for onsets in (reference_ms, target_ms)
+            ],
+        )
+        script = REPOSITORY_ROOT / "scripts/audio_quality/device_offset.py"
+        for lag, limit in [(250, 10), (250, 200), (100, 200)]:
+            with self.subTest(lag=lag, limit=limit):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        str(path),
+                        "--max-lag-ms",
+                        str(lag),
+                        "--max-offset-ms",
+                        str(limit),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                result = json.loads(completed.stdout)
+                self.assertFalse(result["qualityGate"]["passed"])
+                self.assertEqual(result["crossCorrelation"]["offsetMs"], 2)
+                self.assertEqual(result["crossCorrelation"]["matchedClickCount"], 15)
+                track = result["beatAlignment"]
+                if lag == 250:
+                    self.assertEqual(track["pairedClickCount"], 22)
+                    self.assertEqual(track["maximumAbsoluteOffsetMs"], 180)
+                    self.assertEqual(track["p95AbsoluteOffsetMs"], 180)
+                    self.assertEqual(track["worstReferenceOnsetMs"], 10_200)
+                    self.assertEqual(track["referenceWithoutTargetCount"], 1)
+                    self.assertEqual(track["firstReferenceWithoutTargetMs"], 2_200)
+                    self.assertEqual(track["ambiguousReferenceCount"], 1)
+                    self.assertEqual(track["surplusTargetCount"], 1)
+                    self.assertEqual(
+                        track["outsideLimitCount"], 8 if limit == 10 else 0
+                    )
+                else:
+                    self.assertEqual(track["pairedClickCount"], 19)
+                    self.assertEqual(track["maximumAbsoluteOffsetMs"], 30)
+                    self.assertEqual(track["unpairedReferenceCount"], 5)
+                    self.assertEqual(track["unpairedTargetCount"], 5)
+                    self.assertEqual(track["targetOutsideSearchCount"], 5)
+                    self.assertEqual(track["outsideLimitCount"], 0)
+
+    def test_gate_rejects_an_outlier_even_when_every_click_has_a_partner(self) -> None:
+        path = self.directory / "single-outlier.wav"
+        _write_pcm(
+            path,
+            1_000,
+            2,
+            [
+                _click_track(1_000, 2, [0.2, 0.7, 1.2, 1.7]),
+                _click_track(1_000, 2, [0.202, 0.702, 1.38, 1.702]),
+            ],
+        )
+        result = analyze_device_offset(
+            path, path, target_channel=1, max_lag_ms=200, max_offset_ms=10
+        )
+        self.assertEqual(result["crossCorrelation"]["offsetMs"], 2)
+        self.assertEqual(result["beatAlignment"]["pairedClickCount"], 4)
+        self.assertEqual(result["beatAlignment"]["outsideLimitCount"], 1)
+        self.assertEqual(result["beatAlignment"]["maximumAbsoluteOffsetMs"], 180)
+        self.assertFalse(result["qualityGate"]["passed"])
+
+    def test_gate_accepts_an_exact_sample_limit_at_fractional_millisecond_onsets(
+        self,
+    ) -> None:
+        path = self.directory / "exact-sample-limit.wav"
+        rate = 44_100
+        frames = [265, 22_315, 44_365]
+        _write_pcm(
+            path,
+            rate,
+            2,
+            [
+                _click_track(rate, 1.2, [(frame + delay) / rate for frame in frames])
+                for delay in (0, 441)
+            ],
+        )
+        result = analyze_device_offset(
+            path, path, target_channel=1, max_lag_ms=250, max_offset_ms=10
+        )
+        self.assertEqual(result["beatAlignment"]["pairedClickCount"], 3)
+        self.assertEqual(result["beatAlignment"]["outsideLimitCount"], 0)
+        self.assertEqual(result["beatAlignment"]["maximumAbsoluteOffsetMs"], 10)
+        self.assertTrue(result["qualityGate"]["passed"])
+
+    def test_midpoint_click_cannot_prove_either_neighboring_beat(self) -> None:
+        path = self.directory / "midpoint.wav"
+        _write_pcm(
+            path,
+            1_000,
+            2,
+            [
+                _click_track(1_000, 2, [0.2, 0.7, 1.2, 1.7]),
+                _click_track(1_000, 2, [0.201, 0.45, 1.201, 1.701]),
+            ],
+        )
+        result = analyze_device_offset(
+            path, path, target_channel=1, max_lag_ms=250, max_offset_ms=250
+        )
+        track = result["beatAlignment"]
+        self.assertEqual(track["pairedClickCount"], 2)
+        self.assertEqual(track["ambiguousReferenceCount"], 2)
+        self.assertEqual(track["equidistantTargetCount"], 1)
+        self.assertEqual(track["outsideLimitCount"], 0)
+        self.assertFalse(result["qualityGate"]["passed"])
+
     def test_stereo_cross_correlation_uses_selected_channels(self) -> None:
         sample_rate = 8_000
         path = self.directory / "stereo.wav"

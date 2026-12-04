@@ -72,12 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--peak-window-ms",
         type=_positive_float,
         default=5.0,
-        help="smoothing/matching width around the correlation peak (default: 5)",
+        help="width of the dominant correlation peak, independent of beat alignment (default: 5)",
     )
     parser.add_argument(
         "--max-offset-ms",
         type=_non_negative_float,
-        help="optional acceptance limit; a failure exits with status 2",
+        help="limit for every click pair; unmatched or ambiguous clicks also fail (exit 2)",
     )
     parser.add_argument(
         "--block-frames",

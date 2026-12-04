@@ -86,6 +86,16 @@ cross-correlation은 원본 전체 sample 배열 대신 검출한 onset을 impul
 `--bin-width-ms`는 lag 해상도, `--peak-window-ms`는 실제 녹음 jitter를 모으는 peak 폭이다.
 기본값은 각각 0.25 ms와 5 ms다.
 
+`crossCorrelation.offsetMs`는 녹음에서 가장 자주 나타난 시차이고 `matchedClickCount`는 그 피크 안의 클릭 쌍 수다. 연주 전체의 변동은 `beatAlignment`에서 확인한다. 각 대상 클릭을 공통 녹음 시간에서 가장 가까운 기준 클릭에 대응시킨다. 탐색 폭은 `--max-lag-ms`이고, 이때 상관 피크 폭은 적용하지 않는다. 한 기준 클릭에 여러 후보가 몰리거나 두 기준 클릭의 한가운데에 후보가 있으면 그 박을 모호하다고 표시하고 시차 계산에서 제외한다.
+
+- `pairedClickCount`는 일대일로 확인한 쌍 수다. `medianOffsetMs`, `p95AbsoluteOffsetMs`, `maximumAbsoluteOffsetMs`는 그 쌍 전체의 중앙값·절댓값 95백분위·최댓값이다. `worstReferenceOnsetMs`로 가장 큰 시차가 난 기준 클릭을 원본 녹음에서 찾을 수 있다.
+- `unpairedReferenceCount`와 `unpairedTargetCount`는 각 채널 검출 수에서 확정 쌍 수를 뺀 값이다. `referenceWithoutTargetCount`는 주변 후보가 없는 기준 클릭 수, `targetOutsideSearchCount`는 가장 가까운 기준 클릭도 탐색 폭 밖에 있는 대상 클릭 수다. `ambiguousReferenceCount`는 후보를 확정할 수 없는 기준 클릭 수다. `surplusTargetCount`는 한 기준 클릭에 모인 후보 중 하나를 초과하는 개수이고 `equidistantTargetCount`는 두 기준 클릭의 중앙에 있는 대상 클릭 수다.
+- `--max-offset-ms 10`을 주면 확정 쌍 중 절댓값이 10ms를 넘은 수가 `outsideLimitCount`에 표시된다. 한 쌍이라도 한도를 넘거나 어느 채널에든 미대응 클릭이 있으면 종료 코드 2다. 이 옵션을 생략하면 측정 통계를 돌려주고 판정은 생략한다. 탐색 폭 안에 후보가 한 쌍도 없어 상관 분석 자체가 불가능하면 기존 분석 오류(종료 코드 1)를 반환한다.
+
+120 BPM의 합성 스테레오 WAV로 검증했다. 기준은 200ms부터 500ms마다 24박이다. 대상은 앞 16박을 2ms, 다음 4박을 30ms, 마지막 4박을 180ms 늦췄다. 5번째 박을 빼고 10번째 기준 박의 140ms 뒤에 클릭 하나를 더해 양쪽 수를 24개로 맞췄다. 기본 250ms 탐색 폭과 10ms 합격 기준에서 상관 피크는 +2ms(15쌍)였지만, 확정 22쌍 중 8쌍이 한도를 넘었고 최대는 180ms였다. 누락 위치 1개와 후보가 둘인 위치 1개도 보고되어 판정은 실패했다. 탐색 폭을 100ms로 줄이면 최대 **관측** 시차는 30ms가 되며 각 채널의 미대응 5개 때문에 여전히 실패한다. 동일 샘플 시계에 직접 작성한 검증용 파형이다.
+
+실제 측정은 두 기기가 함께 연주하도록 한 구간으로 맞추고 예비박·재합류 중 의도한 무음 경계를 기록한다. 파형만으로는 두 기기가 동시에 같은 박을 빠뜨리거나, 주기적인 클릭이 정확히 한 박만큼 밀린 상황을 판별하기 어렵다. 악보의 예상 클릭 수와 시작·재합류 마디의 고유한 신호를 녹음과 별도로 대조한다. `--max-lag-ms`를 짧게 둔 경우에는 창 밖 실제 시차 크기를 미대응 횟수만으로 추정할 수 없다.
+
 ## Detection tuning
 
 기본 검출은 첫 pass에서 전체 파일의 median magnitude와 peak를 스트리밍 집계하고, 두 번째
@@ -101,7 +111,7 @@ pass에서 자동 threshold, hysteresis, 50 ms refractory interval을 적용한�
 
 WAV sample은 기본 65,536 frame 블록으로 읽으며 전체 audio를 메모리에 올리지 않는다.
 `click_intervals.py`가 보관하는 것은 고정 크기 level histogram과 onset 시각뿐이다.
-`device_offset.py`도 두 onset 목록과 제한된 lag histogram만 보관한다.
+`device_offset.py`도 두 onset 목록, 클릭 개수에 비례하는 대응·통계용 배열, 제한된 lag histogram을 보관한다.
 
 기본 50 ms 최소 간격이면 30분 파일 한 채널의 onset은 최대 36,000개다. correlation histogram은
 비정상적인 CLI 인자로 메모리가 커지지 않도록 최대 2,000,001 bin으로 제한된다. 테스트에는
