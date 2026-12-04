@@ -375,6 +375,7 @@ function MusicXmlPage({
 }
 
 function ScoreSurface({
+  preparePage,
   prepareAdjacent,
   score,
   page,
@@ -383,6 +384,7 @@ function ScoreSurface({
 }: {
   onMusicXmlLayout: (blob: Blob, regions: ScoreRegion[], warnings: string[]) => void;
   prepareAdjacent: boolean;
+  preparePage: number | undefined;
   score: LocalScore;
   page: number;
   onPageCount: (count: number) => void;
@@ -393,6 +395,7 @@ function ScoreSurface({
         blob={score.blob}
         pageNumber={page}
         prepareAdjacent={prepareAdjacent}
+        preparePage={preparePage}
         onPageCount={onPageCount}
       />
     );
@@ -2587,6 +2590,32 @@ function ScoresPageContent({
     metronome.playing || embedded
       ? metronome.position.measureNumber
       : (practiceLoop?.startMeasure ?? currentMeasure);
+  const nextMeasure = metronome.position.nextMeasureNumber;
+  const nextPdfPage = useMemo(() => {
+    if (
+      !metronome.playing ||
+      !autoPageFollowing ||
+      selected?.mimeType !== 'application/pdf' ||
+      selected.id !== measureMap?.scoreId
+    )
+      return undefined;
+    const pageFor = (measure: number) => {
+      const number = scoreMeasureNumber(measure, measureMap.measureNumberOffset);
+      return measureMap.regions.find((region) => region.measureNumber === number)?.page;
+    };
+    // The follow effect moves the page after the beat update. Keep the incoming bitmap until then.
+    const incoming = pageFor(playbackMeasure);
+    if (incoming !== undefined && incoming !== page) return incoming;
+    return nextMeasure === undefined ? undefined : pageFor(nextMeasure);
+  }, [
+    autoPageFollowing,
+    measureMap,
+    metronome.playing,
+    nextMeasure,
+    page,
+    playbackMeasure,
+    selected,
+  ]);
   const playbackSection = playbackMap.sections.find(
     (section) => section.startMeasure <= playbackMeasure && section.endMeasure >= playbackMeasure,
   );
@@ -3792,6 +3821,7 @@ function ScoresPageContent({
                     <ScoreSurface
                       key={selected.id}
                       prepareAdjacent={mode === 'view'}
+                      preparePage={nextPdfPage}
                       score={selected}
                       page={page}
                       onMusicXmlLayout={onMusicXmlLayout}

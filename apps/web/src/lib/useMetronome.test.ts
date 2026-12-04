@@ -819,6 +819,34 @@ describe('scheduled playback display phase', () => {
     expect(result.current.frameSource().isWaiting).not.toBe(true);
   });
 
+  it('reports the next performed measure across a repeat and its final pass', async () => {
+    const advanceAudio = controllableEngine();
+    const repeated: TempoMap = {
+      ...mixedMap,
+      jumps: [{ type: 'repeat', startMeasure: 2, endMeasure: 5, times: 2 }],
+    };
+    const { result } = renderHook(() => useMetronome(repeated));
+    await act(async () => result.current.start(5, 1, false));
+    const start = powerMocks.starts.at(-1)!;
+    advanceAudio(start.anchorAudioTime + 0.05);
+    expect(result.current.position).toMatchObject({
+      measureNumber: 5,
+      pass: 1,
+      nextMeasureNumber: 2,
+    });
+    const nextPass = start.timeline.entries.find(
+      (entry) => entry.measureNumber === 5 && entry.pass === 2,
+    )!;
+    advanceAudio(
+      start.anchorAudioTime + nextPass.startTimeSec - start.anchorTimelineTimeSec + 0.05,
+    );
+    expect(result.current.position).toMatchObject({
+      measureNumber: 5,
+      pass: 2,
+      nextMeasureNumber: 6,
+    });
+  });
+
   it('keeps anchor meter, section and repeated pass through waiting, count-in and the first main beat', async () => {
     const advanceAudio = controllableEngine();
     powerMocks.scheduledAudioTime = 4;

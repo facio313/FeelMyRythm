@@ -169,6 +169,33 @@ describe('PDF document lifetime', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('redirects a prepared page at a repeat without repainting the page being played', async () => {
+    const pages = Array.from({ length: 5 }, () => makePage());
+    const pdf = { numPages: 5, getPage: vi.fn(async (n: number) => pages[n - 1]!) };
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    getDocument.mockReturnValue({
+      promise: Promise.resolve(pdf),
+      destroy: vi.fn(async () => undefined),
+    });
+    const props = { blob: makeBlob().blob, onPageCount: vi.fn(), prepareAdjacent: true };
+    const view = render(<PdfPage {...props} pageNumber={2} />);
+    await waitFor(() => expect(pages[2]!.cleanup).toHaveBeenCalledOnce());
+    const unused = pages[2]!.render.mock.calls[0]![0].canvas;
+    view.rerender(<PdfPage {...props} pageNumber={2} preparePage={5} />);
+    await waitFor(() => expect(pages[4]!.cleanup).toHaveBeenCalledOnce());
+    expect(unused.width).toBe(0);
+    expect(pages[1]!.render).toHaveBeenCalledOnce();
+    expect(drawImage).not.toHaveBeenCalled();
+    view.rerender(<PdfPage {...props} pageNumber={5} preparePage={2} />);
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(pages[4]!.render).toHaveBeenCalledOnce();
+    await waitFor(() => expect(pages[1]!.render).toHaveBeenCalledTimes(2));
+    expect(pages[3]!.render).not.toHaveBeenCalled();
+  });
+
   it('cancels and releases an in-progress adjacent bitmap when the document changes', async () => {
     const first = makePage();
     const pendingPage = makePage();

@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createDefaultTempoMap } from '../lib/defaultTempoMap';
-import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
+import { parseMusicXmlAccompaniment, type MusicXmlPart } from '../lib/musicxml-accompaniment';
 import { OmrMeasureReview } from './OmrMeasureReview';
 
 afterEach(cleanup);
@@ -72,4 +72,31 @@ it('shows missing practice ranges once per part even when all its source bars ar
   view.rerender(<OmrMeasureReview parts={parts} options={options} disabled={false} />);
   expect(screen.getByText(/연결한 템포맵이 없어/)).toBeInTheDocument();
   expect(screen.queryByText(/전체 64마디/)).toBeNull();
+});
+
+it('locates the first parsed note in score order after rests, transposition, and a second voice', () => {
+  const score =
+    '<score-partwise><part id="C"><measure number="0"><attributes><divisions>2</divisions>' +
+    '<transpose><chromatic>-2</chromatic></transpose></attributes><note><rest/><duration>8</duration></note></measure>' +
+    '<measure number="1"><forward><duration>4</duration></forward><note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration></note>' +
+    '<backup><duration>5</duration></backup><note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><voice>2</voice></note>' +
+    '<note><chord/><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>2</voice></note></measure></part></score-partwise>';
+  const { parts } = parseMusicXmlAccompaniment(score, { reviewNotation: true });
+  const region = { page: 3, measureNumber: 2, rect: { x: 0.2, y: 0.4, w: 0.4, h: 0.2 } };
+  const options = {
+    savedRegions: [region],
+    draftRegions: [],
+    regionStatus: 'ready' as const,
+    offset: 1,
+    onInspect: vi.fn(),
+  };
+  const view = render(<OmrMeasureReview parts={parts} options={options} disabled={false} />);
+  expect(screen.getByText(/파일의 첫 반주 음표/)).toHaveTextContent(
+    '악보 2마디 (연습 3마디) 처음부터 4분음표 0.5개 뒤 · 실음 C4 외 1음',
+  );
+  const jump = screen.getByRole('button', { name: '첫 음표 위치 보기 · 원본 3쪽' });
+  fireEvent.click(jump);
+  expect(options.onInspect).toHaveBeenCalledWith(region, 3);
+  view.rerender(<OmrMeasureReview parts={parts} options={options} disabled />);
+  expect(jump).toBeDisabled();
 });

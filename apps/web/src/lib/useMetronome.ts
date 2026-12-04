@@ -32,6 +32,7 @@ import { createPlatformAudioEngine, type ManagedAudioEngine } from './audioEngin
 
 export interface MetronomePosition {
   measureNumber: number;
+  nextMeasureNumber?: number;
   pass: number;
   practiceIteration?: number;
   beatIndex: number;
@@ -131,6 +132,8 @@ function beatProgress(time: number, start: number, end: number): number {
   return end > start ? Math.min(1, Math.max(0, (time - start) / (end - start))) : 0;
 }
 
+type PlaybackFrame = BeatFrame & Pick<MetronomePosition, 'practiceIteration' | 'nextMeasureNumber'>;
+
 function frameFor(
   engine: AudioEngine | null,
   transport: TimelineTransport | null,
@@ -138,7 +141,7 @@ function frameFor(
   fallback: MetronomePosition,
   visualOffsetMs: number,
   anchor: DisplayAnchor | null,
-): BeatFrame & { practiceIteration?: number } {
+): PlaybackFrame {
   if (!engine || !transport?.isPlaying) {
     return {
       beatIndex: fallback.beatIndex,
@@ -160,6 +163,9 @@ function frameFor(
       progress: 0,
       accent: 0,
       measureNumber: anchor.position.measureNumber,
+      ...(anchor.position.nextMeasureNumber === undefined
+        ? {}
+        : { nextMeasureNumber: anchor.position.nextMeasureNumber }),
       pass: anchor.position.pass,
       ...(anchor.position.practiceIteration === undefined
         ? {}
@@ -186,6 +192,9 @@ function frameFor(
         isCountIn: true,
         countInValue: current.countdown,
         measureNumber: anchor.position.measureNumber,
+        ...(anchor.position.nextMeasureNumber === undefined
+          ? {}
+          : { nextMeasureNumber: anchor.position.nextMeasureNumber }),
         pass: anchor.position.pass,
         ...(anchor.position.practiceIteration === undefined
           ? {}
@@ -208,6 +217,7 @@ function frameFor(
   const nextEntry = activeTimeline.entries[located.entryIndex + 1];
   const context = {
     measureNumber: entry.measureNumber,
+    ...(nextEntry && { nextMeasureNumber: nextEntry.measureNumber }),
     pass: entry.pass,
     ...(entry.practiceIteration === undefined
       ? {}
@@ -238,6 +248,7 @@ function frameFor(
   ) {
     const index = cues.findLastIndex((cue) => cue.timeSec <= timelinePosition);
     const cue = cues[index]!;
+    const afterCueMeasure = activeTimeline.entries[located.entryIndex + 2]?.measureNumber;
     return {
       beatIndex: 0,
       beatCount: primaryBeatCount(activeTimeline, located.entryIndex + 1),
@@ -250,6 +261,7 @@ function frameFor(
       isCountIn: true,
       countInValue: cue.countdown,
       measureNumber: nextEntry.measureNumber,
+      ...(afterCueMeasure === undefined ? {} : { nextMeasureNumber: afterCueMeasure }),
       pass: nextEntry.pass,
       ...(nextEntry.practiceIteration === undefined
         ? {}
@@ -286,7 +298,7 @@ function frameFor(
 }
 
 function positionFromFrame(
-  frame: BeatFrame & { practiceIteration?: number },
+  frame: PlaybackFrame,
   timeline: PerformanceTimeline,
   scheduled: ScheduledBeat | null,
   fallback: MetronomePosition,
@@ -294,6 +306,9 @@ function positionFromFrame(
   const entry = scheduled?.entryIndex === undefined ? null : timeline.entries[scheduled.entryIndex];
   return {
     measureNumber: frame.measureNumber ?? entry?.measureNumber ?? 1,
+    ...(frame.nextMeasureNumber === undefined
+      ? {}
+      : { nextMeasureNumber: frame.nextMeasureNumber }),
     ...(frame.practiceIteration === undefined
       ? {}
       : { practiceIteration: frame.practiceIteration }),
@@ -383,8 +398,10 @@ export function useMetronome(
       const located = locate(timeline, anchorTime);
       const entry = timeline.entries[located.entryIndex]!;
       const anchorBeat = entry.beats[located.beatIndex]!;
+      const nextEntry = timeline.entries[located.entryIndex + 1];
       const position: MetronomePosition = {
         measureNumber: entry.measureNumber,
+        ...(nextEntry && { nextMeasureNumber: nextEntry.measureNumber }),
         pass: entry.pass,
         ...(entry.practiceIteration === undefined
           ? {}
@@ -628,6 +645,7 @@ export function useMetronome(
       setPosition((current) => {
         if (
           current.measureNumber === nextPosition.measureNumber &&
+          current.nextMeasureNumber === nextPosition.nextMeasureNumber &&
           current.pass === nextPosition.pass &&
           current.practiceIteration === nextPosition.practiceIteration &&
           current.beatIndex === nextPosition.beatIndex &&

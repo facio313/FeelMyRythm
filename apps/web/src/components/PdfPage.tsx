@@ -42,11 +42,13 @@ export function PdfPage({
   blob,
   pageNumber,
   prepareAdjacent = false,
+  preparePage,
   onPageCount,
 }: {
   blob: Blob;
   pageNumber: number;
   prepareAdjacent?: boolean;
+  preparePage?: number | undefined;
   onPageCount: (count: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -66,6 +68,13 @@ export function PdfPage({
   const [renderError, setRenderError] = useState<string>();
   const [renderAttempt, setRenderAttempt] = useState(0);
   const [sizeRevision, setSizeRevision] = useState(0);
+  const [painted, setPainted] = useState<{
+    pdf: PDFDocumentProxy;
+    page: number;
+    width: number;
+    ratio: number;
+    sizeRevision: number;
+  }>();
   const pdf = document?.blob === blob && document.attempt === renderAttempt ? document.pdf : null;
 
   // The document owns its worker. Page changes and layout changes only render a
@@ -140,42 +149,8 @@ export function PdfPage({
     if (!canvas || !pdf || width <= 0) return;
     const ratio = window.devicePixelRatio || 1;
     const current = Math.max(1, Math.min(pageNumber, pdf.numPages));
-    const neighbor = current < pdf.numPages ? current + 1 : current - 1;
     let cancelled = false;
     let task: RenderTask | undefined;
-    let cancelIdle: (() => void) | undefined;
-
-    async function prepare(document: PDFDocumentProxy) {
-      let bitmap: HTMLCanvasElement | undefined;
-      try {
-        const page = await document.getPage(neighbor);
-        try {
-          if (cancelled) return;
-          const frame = pageFrame(page, width, ratio);
-          if (frame.pixelsWide * frame.pixelsHigh > maxPreparedPixels) return;
-          bitmap = window.document.createElement('canvas');
-          task = paintPage(page, bitmap, frame, ratio);
-          await task.promise;
-          if (!cancelled) {
-            prepared.current = {
-              pdf: document,
-              pageNumber: neighbor,
-              width,
-              ratio,
-              cssHeight: frame.cssHeight,
-              bitmap,
-            };
-            bitmap = undefined;
-          }
-        } finally {
-          page.cleanup();
-        }
-      } catch {
-        // A speculative page can fail independently. Opening it uses the normal error and retry UI.
-      } finally {
-        if (bitmap) releaseBitmap(bitmap);
-      }
-    }
 
     void (async () => {
       try {
@@ -219,17 +194,7 @@ export function PdfPage({
         }
         if (cancelled) return;
         setRenderError(undefined);
-        if (!prepareAdjacent || neighbor < 1) return;
-        const start = () => {
-          if (!cancelled) void prepare(pdf);
-        };
-        if (typeof window.requestIdleCallback === 'function') {
-          const id = window.requestIdleCallback(start, { timeout: 250 });
-          cancelIdle = () => window.cancelIdleCallback(id);
-        } else {
-          const id = window.setTimeout(start, 0);
-          cancelIdle = () => window.clearTimeout(id);
-        }
+        setPainted({ pdf, page: current, width, ratio, sizeRevision });
       } catch (error) {
         if (!cancelled) {
           setRenderError(error instanceof Error ? error.message : 'PDF를 렌더링하지 못했습니다.');
@@ -238,10 +203,95 @@ export function PdfPage({
     })();
     return () => {
       cancelled = true;
-      cancelIdle?.();
       task?.cancel();
     };
-  }, [pdf, pageNumber, sizeRevision, prepareAdjacent]);
+  }, [pdf, pageNumber, sizeRevision]);
+
+  useLayoutEffect(() => {
+    if (
+      !pdf ||
+      !prepareAdjacent ||
+      !painted ||
+      painted.pdf !== pdf ||
+      painted.sizeRevision !== sizeRevision ||
+      painted.page !== pageNumber
+    )
+      return;
+    const { width, ratio, page: current } = painted;
+    const neighbor =
+      preparePage !== undefined &&
+      Number.isInteger(preparePage) &&
+      preparePage > 0 &&
+      preparePage <= pdf.numPages &&
+      preparePage !== current
+        ? preparePage
+        : current < pdf.numPages
+          ? current + 1
+          : current - 1;
+    if (neighbor < 1) return;
+    if (prepared.current) {
+      if (
+        prepared.current.pageNumber === neighbor &&
+        prepared.current.pdf === pdf &&
+        prepared.current.width === width &&
+        prepared.current.ratio === ratio
+      )
+        return;
+      releaseBitmap(prepared.current.bitmap);
+      prepared.current = null;
+    }
+    let cancelled = false;
+    let task: RenderTask | undefined;
+    let cancelIdle: () => void;
+
+    async function prepare(document: PDFDocumentProxy) {
+      let bitmap: HTMLCanvasElement | undefined;
+      try {
+        const page = await document.getPage(neighbor);
+        try {
+          if (cancelled) return;
+          const frame = pageFrame(page, width, ratio);
+          if (frame.pixelsWide * frame.pixelsHigh > maxPreparedPixels) return;
+          bitmap = window.document.createElement('canvas');
+          task = paintPage(page, bitmap, frame, ratio);
+          await task.promise;
+          if (!cancelled) {
+            prepared.current = {
+              pdf: document,
+              pageNumber: neighbor,
+              width,
+              ratio,
+              cssHeight: frame.cssHeight,
+              bitmap,
+            };
+            bitmap = undefined;
+          }
+        } finally {
+          page.cleanup();
+        }
+      } catch {
+        // A speculative page can fail independently. Opening it uses the normal error and retry UI.
+      } finally {
+        if (bitmap) releaseBitmap(bitmap);
+      }
+    }
+
+    const start = () => {
+      if (!cancelled) void prepare(pdf);
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(start, { timeout: 250 });
+      cancelIdle = () => window.cancelIdleCallback(id);
+    } else {
+      const id = window.setTimeout(start, 0);
+      cancelIdle = () => window.clearTimeout(id);
+    }
+    return () => {
+      cancelled = true;
+      cancelIdle();
+      task?.cancel();
+    };
+  }, [pdf, painted, pageNumber, prepareAdjacent, preparePage, sizeRevision]);
 
   return (
     <>

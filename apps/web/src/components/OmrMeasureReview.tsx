@@ -1,9 +1,10 @@
+import { midiNoteName } from '@feelmyrythm/audio';
 import type { TempoMap } from '@feelmyrythm/core';
 import { Button } from '@feelmyrythm/ui';
 import { useMemo, useState } from 'react';
 import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
 import { findOmrMeasureIssues, omrPartCoverage, type MeasureToReview } from '../lib/omr-notation';
-import type { OmrDraft } from '../lib/scoreApi';
+import { canonicalMeasureNumber, type OmrDraft } from '../lib/scoreApi';
 
 export type ReviewRegion = OmrDraft['regions'][number];
 
@@ -81,6 +82,25 @@ function Coverage({ range }: { range: ReturnType<typeof omrPartCoverage> }) {
   );
 }
 
+function firstPartNote(part?: MusicXmlPart) {
+  if (!part) return;
+  // The parser orders voices by onset within each written measure.
+  const index = part.measures.findIndex((bar) => bar.notes.length > 0);
+  const notes = part.measures[index]?.notes;
+  const first = notes?.[0];
+  if (!notes || !first) return;
+  const pitch = midiNoteName(first.midi);
+  const name = first.percussion ? '타악기 MIDI ' + first.midi : '실음 ' + pitch.name + pitch.octave;
+  const chord = notes.filter(
+    (note) => Math.abs(note.onsetQuarters - first.onsetQuarters) < 1e-7,
+  ).length;
+  return {
+    measure: index + 1,
+    onset: first.onsetQuarters,
+    name: chord > 1 ? name + ' 외 ' + (chord - 1) + '음' : name,
+  };
+}
+
 const pageSize = 12;
 export function OmrMeasureReview({
   parts,
@@ -121,6 +141,17 @@ export function OmrMeasureReview({
         (part) => issues.has(part.id) || coverages.get(part.id)?.practice?.uncovered.length,
       )?.id ?? parts[0]?.id);
   const coverage = active ? coverages.get(active) : undefined;
+  const firstNote = useMemo(
+    () => firstPartNote(parts.find((part) => part.id === active)),
+    [active, parts],
+  );
+  const entryRegion = firstNote && regions.get(firstNote.measure);
+  const entryMeasure = firstNote && canonicalMeasureNumber(firstNote.measure, options.offset);
+  const entryCanonical =
+    entryMeasure !== undefined && (totalMeasures === undefined || entryMeasure <= totalMeasures)
+      ? entryMeasure
+      : undefined;
+
   const rows = (active ? issues.get(active) : undefined) ?? [];
   const total = [...issues.values()].reduce((count, partRows) => count + partRows.length, 0);
   const first = Math.min(start, Math.max(0, Math.floor((rows.length - 1) / pageSize) * pageSize));
@@ -153,6 +184,30 @@ export function OmrMeasureReview({
         </select>
       </label>
       {coverage && <Coverage range={coverage} />}
+      {firstNote ? (
+        <div>
+          <p>
+            파일의 첫 반주 음표 · 악보 {firstNote.measure}마디
+            {entryCanonical !== undefined &&
+              entryCanonical !== firstNote.measure &&
+              ' (연습 ' + entryCanonical + '마디)'}
+            {firstNote.onset === 0
+              ? ' 처음'
+              : ' 처음부터 4분음표 ' + number.format(firstNote.onset) + '개 뒤'}
+            {' · ' + firstNote.name}
+          </p>
+          {entryRegion && (
+            <Button
+              disabled={disabled}
+              onClick={() => options.onInspect(entryRegion.region, entryCanonical)}
+            >
+              첫 음표 위치 보기 · 원본 {entryRegion.region.page}쪽
+            </Button>
+          )}
+        </div>
+      ) : (
+        <p>이 파트에서 반주로 읽은 음표가 없습니다.</p>
+      )}
       {coverage?.source && !rows.length && (
         <p>이 파트의 기보 범위에서 빈 기보나 확인할 길이 차이를 찾지 못했습니다.</p>
       )}

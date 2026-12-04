@@ -1271,7 +1271,7 @@ b881b6589baa  initial schema
 
 | 라이브러리 | 실제 사용 경로와 판단 | 적용한 개선 |
 |---|---|---|
-| PDF.js 6.2.108 | PDF 해석·폰트·worker는 유지한다. 페이지마다 Blob 전체 읽기와 문서 생성을 반복하던 비용이 문제였다. | [`PdfPage`](../apps/web/src/components/PdfPage.tsx)가 문서 로드와 페이지 렌더를 분리한다. 폭/DPR/페이지 변경은 문서를 재사용하고 이전 RenderTask를 취소한다. 보기 모드는 현재 페이지 완료 후 인접 페이지 하나를 최대 400만 픽셀의 임시 canvas에 그린다. 같은 문서·폭·DPR에서 해당 페이지로 이동하면 브라우저가 다음 화면을 그리기 전에 복사한다. 완료 페이지 graphics는 cleanup, 교체·이탈은 문서 task를 destroy한다. 고해상도 canvas 변환은 PDF.js의 `transform` 인수로 전달한다. |
+| PDF.js 6.2.108 | PDF 해석·폰트·worker는 유지한다. 페이지마다 Blob 전체 읽기와 문서 생성을 반복하던 비용이 문제였다. | [`PdfPage`](../apps/web/src/components/PdfPage.tsx)가 문서 로드와 페이지 렌더를 분리한다. 폭/DPR/페이지 변경은 문서를 재사용하고 이전 RenderTask를 취소한다. 보기 모드는 현재 페이지 완료 후 최대 400만 픽셀의 임시 canvas 한 장을 준비한다. 자동 추적 중에는 오디오 타임라인의 다음 방문 마디를 해당 파트의 마디 맵으로 찾아 쪽이 바뀔 때 이를 우선한다. 그 밖에는 인접 쪽을 준비한다. 예상 쪽만 바뀌면 본문은 다시 그리지 않는다. 같은 문서·폭·DPR에서 해당 페이지로 이동하면 브라우저가 다음 화면을 그리기 전에 복사한다. 완료 페이지 graphics는 cleanup, 교체·이탈은 문서 task를 destroy한다. 고해상도 canvas 변환은 PDF.js의 `transform` 인수로 전달한다. |
 | OSMD 2.1.2 | 최신 온라인 문서의 dispose는 이 설치 버전에 없다. 내장 autoResize는 제거할 수 없는 window listener를 붙인다. | [`renderMusicXml`](../apps/web/src/lib/musicxml.ts)는 autoResize를 끄고 폭 변경만 관찰한다. AbortSignal로 observer·예약 frame·sheet를 정리하고 인스턴스마다 별도 surface를 사용해 늦은 load가 새 악보를 덮지 않게 한다. |
 | fflate 0.8.3 | 압축 알고리즘은 유지한다. 모든 항목을 동기 해제하던 호출을 바꾼다. | unzipSync의 filter=false로 목록만 조사한 뒤 container와 선택 XML만 unzip의 비동기 경로로 해제한다. 입력/선택 XML 50 MiB, container 64 KiB, 항목 2048개 제한과 중복 이름 검증을 적용한다. META-INF XML을 악보로 선택하지 않는다. |
 | 브라우저 Blob URL | 렌더 중 URL을 생성하면 StrictMode에서 버려진 렌더의 URL이 남을 수 있다. | [`ScoreImage`](../apps/web/src/components/ScoreImage.tsx)의 effect가 이미지 src와 URL 수명을 함께 소유한다. 교체·이탈 시 revoke하며 별도 상태 갱신 없이 표시한다. |
