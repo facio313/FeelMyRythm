@@ -31,6 +31,25 @@ function tiedPart() {
 }
 
 describe('score accompaniment on the click timeline', () => {
+  it('keeps pitched and percussion ties separate even at the same MIDI, staff, voice and time', () => {
+    const part = tiedPart()[0]!;
+    const measures = part.measures.map((measure) => ({
+      ...measure,
+      notes: measure.notes.flatMap((note) => [
+        { ...note, midi: 36, velocity: 45, percussion: true as const },
+        { ...note, midi: 36, velocity: 90 },
+      ]),
+    }));
+    const tones = buildAccompanimentTones(map, expandTimeline(map), {
+      parts: [{ ...part, measures }],
+      measureNumberOffset: 0,
+    });
+    expect(tones).toEqual([
+      { timeSec: 1.5, durationSec: 1.5, midi: 36, velocity: 45, percussion: true },
+      { timeSec: 1.5, durationSec: 1.5, midi: 36, velocity: 90 },
+    ]);
+  });
+
   it('ties across adjacent written bars on each repeat and follows the beat through a fermata', () => {
     const practice: TempoMap = {
       ...map,

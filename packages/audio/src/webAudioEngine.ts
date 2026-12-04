@@ -5,6 +5,7 @@ import {
   type ClickKind,
 } from './engine.js';
 import { AudioEnvironmentError, assertFiniteNumber } from './errors.js';
+import { createPercussionBuffer } from './percussion.js';
 import { LOOKAHEAD_SEC } from './scheduler.js';
 
 export type ClickSampleSource = AudioBuffer | ArrayBuffer;
@@ -20,7 +21,8 @@ export interface WebAudioEngineOptions {
 
 interface ScheduledSource {
   readonly source: AudioScheduledSourceNode;
-  readonly toneEnd?: number;
+  toneEnd?: number;
+  readonly release?: () => void;
   readonly atAudioTime: number;
 }
 
@@ -29,7 +31,7 @@ const MAX_OUTPUT_FRAME_AGE_MS = 1_000;
 const OUTPUT_FRAME_POLL_MS = 12;
 const MAX_OUTPUT_WAIT_MS = 144;
 
-/** Web/Capacitor implementation that only schedules prebuilt AudioBuffer samples. */
+/** Web Audio clicks and selected foreground score voices share one output clock and master gain. */
 export class WebAudioEngine implements AudioEngine {
   private context: AudioContext | null;
   private readonly ownsContext: boolean;
@@ -37,6 +39,7 @@ export class WebAudioEngine implements AudioEngine {
   private readonly configuredSamples: Partial<Record<ClickKind, ClickSampleSource>>;
   private readonly buffers = new Map<ClickKind, AudioBuffer>();
   private readonly scheduled = new Set<ScheduledSource>();
+  private readonly drumBuffers = new Map<number, AudioBuffer>();
   private gain: GainNode | null = null;
   private preparePromise: Promise<void> | null = null;
   private lifecyclePromise: Promise<void> = Promise.resolve();
@@ -132,17 +135,87 @@ export class WebAudioEngine implements AudioEngine {
     envelope.gain.linearRampToValueAtTime(peakGain, start + Math.min(0.008, length / 3));
     envelope.gain.setValueAtTime(peakGain, end - Math.min(0.035, length / 3));
     envelope.gain.linearRampToValueAtTime(0, end);
-    oscillator.connect(envelope);
-    envelope.connect(this.gain);
-    const scheduled = { source: oscillator, atAudioTime: start, toneEnd: end };
-    this.scheduled.add(scheduled);
-    oscillator.onended = () => {
-      oscillator.disconnect();
-      envelope.disconnect();
-      this.scheduled.delete(scheduled);
-    };
+    this.connectScoreVoice(oscillator, envelope, this.gain, start, end);
     oscillator.start(start);
     oscillator.stop(end);
+  }
+
+  preparePercussion(keys: ReadonlySet<number>): void {
+    if (!this.started || !this.context)
+      throw new AudioEnvironmentError(
+        'audio-engine-not-started',
+        'Start the audio engine before preparing drums.',
+      );
+    for (const key of keys) this.drumBuffer(this.context, key);
+  }
+
+  private drumBuffer(context: AudioContext, midi: number): AudioBuffer {
+    const cached = this.drumBuffers.get(midi);
+    if (cached) return cached;
+    const buffer = createPercussionBuffer(context, midi);
+    this.drumBuffers.set(midi, buffer);
+    return buffer;
+  }
+
+  schedulePercussion(
+    atAudioTime: number,
+    durationSec: number,
+    midi: number,
+    velocity = 90,
+    offsetSec = 0,
+  ): void {
+    const context = this.context;
+    if (!this.started || !context || !this.gain) {
+      throw new AudioEnvironmentError(
+        'audio-engine-not-started',
+        'Start the audio engine before scheduling drums.',
+      );
+    }
+    assertFiniteNumber(atAudioTime, 'atAudioTime');
+    assertFiniteNumber(durationSec, 'durationSec');
+    assertFiniteNumber(offsetSec, 'offsetSec');
+    if (durationSec <= 0 || offsetSec < 0)
+      throw new RangeError('Invalid percussion duration or offset.');
+    if (!Number.isInteger(velocity) || velocity < 0 || velocity > 127)
+      throw new RangeError('Invalid note velocity.');
+    if (velocity === 0) return;
+
+    const buffer = this.drumBuffer(context, midi);
+    const start = Math.max(atAudioTime, context.currentTime);
+    const offset = offsetSec + (start - atAudioTime);
+    const length = Math.min(durationSec - (start - atAudioTime), buffer.duration - offset);
+    if (length <= 0) return;
+    const end = start + length;
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    const envelope = context.createGain();
+    const peak = (0.22 * velocity) / 90;
+    envelope.gain.setValueAtTime(0, start);
+    envelope.gain.linearRampToValueAtTime(peak, start + Math.min(0.001, length / 3));
+    envelope.gain.setValueAtTime(peak, end - Math.min(0.006, length / 3));
+    envelope.gain.linearRampToValueAtTime(0, end);
+    this.connectScoreVoice(source, envelope, this.gain, start, end);
+    source.start(start, offset, length);
+  }
+
+  private connectScoreVoice(
+    source: AudioScheduledSourceNode,
+    envelope: GainNode,
+    output: GainNode,
+    start: number,
+    end: number,
+  ): void {
+    source.connect(envelope);
+    envelope.connect(output);
+    const release = () => {
+      if (!this.scheduled.delete(scheduled)) return;
+      source.onended = null;
+      source.disconnect();
+      envelope.disconnect();
+    };
+    const scheduled: ScheduledSource = { source, atAudioTime: start, toneEnd: end, release };
+    this.scheduled.add(scheduled);
+    source.onended = release;
   }
 
   now(): number {
@@ -219,10 +292,12 @@ export class WebAudioEngine implements AudioEngine {
       if (scheduled.atAudioTime + Number.EPSILON < atAudioTime) {
         if (scheduled.toneEnd !== undefined && scheduled.toneEnd > atAudioTime) {
           scheduled.source.stop(atAudioTime);
+          scheduled.toneEnd = atAudioTime;
         }
         continue;
       }
       stopSource(scheduled.source);
+      scheduled.release?.();
       this.scheduled.delete(scheduled);
     }
   }
@@ -230,6 +305,7 @@ export class WebAudioEngine implements AudioEngine {
   cancelScheduled(): void {
     for (const scheduled of [...this.scheduled]) {
       stopSource(scheduled.source);
+      scheduled.release?.();
       this.scheduled.delete(scheduled);
     }
   }
@@ -250,8 +326,10 @@ export class WebAudioEngine implements AudioEngine {
     await this.lifecyclePromise;
     const context = this.context;
     this.context = null;
+    this.gain?.disconnect();
     this.gain = null;
     this.buffers.clear();
+    this.drumBuffers.clear();
     this.preparePromise = null;
     this.lifecyclePromise = Promise.resolve();
     if (this.ownsContext && context !== null && context.state !== 'closed') await context.close();
@@ -291,6 +369,7 @@ export class WebAudioEngine implements AudioEngine {
     }
 
     this.buffers.clear();
+    this.drumBuffers.clear();
     for (const [kind, buffer] of prepared) this.buffers.set(kind, buffer);
   }
 }

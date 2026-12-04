@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import basicDrumKeys from '../../../server/tests/fixtures/musicxml/basic-gm-drum-keys.json';
 import { parseMusicXmlAccompaniment } from './musicxml-accompaniment';
 
 const partList =
@@ -231,4 +232,105 @@ it('honors audio offsets over graphical placement and reports invalid or pass-sp
     55, 80, 127, 72, 127,
   ]);
   expect(warnings).toHaveLength(2);
+});
+
+describe('General MIDI percussion', () => {
+  const declaration = (id: string) =>
+    `<score-instrument id="${id}"><instrument-name>Kit</instrument-name></score-instrument>`;
+  const mapping = (id: string, key: number, options = '') =>
+    `<midi-instrument id="${id}">${options}<midi-unpitched>${key + 1}</midi-unpitched></midi-instrument>`;
+  const hit = (id?: string, extra = '', dynamics = '') =>
+    `<note ${dynamics}>${extra}<unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>1</duration>${id === undefined ? '' : `<instrument id="${id}"/>`}</note>`;
+  const part = (header: string, measures: string) =>
+    `<score-partwise><part-list><score-part id="P1"><part-name>Kit</part-name>${header}</score-part></part-list><part id="P1">${measures}</part></score-partwise>`;
+  const bar = (notes: string) =>
+    `<measure><attributes><divisions>1</divisions></attributes>${notes}</measure>`;
+
+  it('accepts the same zero-based kit keys as the server for every MusicXML value 1 to 128', () => {
+    const accepted: number[] = [];
+    for (let key = 0; key < 128; key++) {
+      const xml = part(declaration('kit') + mapping('kit', key), bar(hit()));
+      const note = parseMusicXmlAccompaniment(xml).parts[0]?.measures[0]?.notes[0];
+      if (note) {
+        expect(note.percussion).toBe(true);
+        accepted.push(note.midi);
+      }
+    }
+    expect(accepted).toEqual(basicDrumKeys);
+  });
+
+  it('resolves same-line hits by instrument, preserves chord, velocity and onset, and leaves pitched notes transposed', () => {
+    const setup =
+      declaration('kick') + declaration('hat') + mapping('kick', 36) + mapping('hat', 42);
+    const notes =
+      '<attributes><transpose><chromatic>2</chromatic></transpose></attributes><sound dynamics="50"/>' +
+      hit('kick') +
+      hit('hat', '<chord/>', 'dynamics="100"') +
+      hit() +
+      tone('C', 1);
+    const parsed = parseMusicXmlAccompaniment(part(setup, bar(notes)));
+    expect(parsed.parts[0]?.hasUnmappedPercussion).toBe(true);
+    expect(
+      parsed.parts[0]?.measures[0]?.notes.map((n) => [
+        n.midi,
+        n.percussion,
+        n.velocity,
+        n.onsetQuarters,
+      ]),
+    ).toEqual([
+      [36, true, 45, 0],
+      [42, true, 90, 0],
+      [62, undefined, 45, 2],
+    ]);
+    expect(parsed.warnings).toHaveLength(1);
+  });
+
+  it('keeps unmapped and empty parts distinct and rejects ambiguous or nonstandard mapping', () => {
+    const basic = declaration('a') + mapping('a', 38);
+    for (const [setup, sound] of [
+      [basic + mapping('a', 42), hit('a')],
+      [declaration('a') + basic, hit('a')],
+      [basic, hit('missing')],
+      [basic, hit('a', '<instrument id="a"/>')],
+      [basic + declaration('b'), hit()],
+      [declaration('a') + mapping('a', 38, '<midi-channel>1</midi-channel>'), hit()],
+      [declaration('a') + mapping('a', 38, '<midi-program>2</midi-program>'), hit()],
+      [declaration('a') + mapping('a', 38, '<midi-bank>128</midi-bank>'), hit()],
+      [
+        declaration('a') +
+          '<midi-instrument id="a"><midi-unpitched>39.0</midi-unpitched></midi-instrument>',
+        hit(),
+      ],
+    ] as const) {
+      const result = parseMusicXmlAccompaniment(part(setup, bar(sound)));
+      expect(result.parts[0]?.measures[0]?.notes).toEqual([]);
+      expect(result.parts[0]?.hasUnmappedPercussion).toBe(true);
+    }
+    expect(
+      parseMusicXmlAccompaniment(part(basic, bar('<note><rest/><duration>1</duration></note>')))
+        .parts[0]?.hasUnmappedPercussion,
+    ).toBeUndefined();
+  });
+
+  it('handles timewise parts, skipping an instrument with a mid-score kit change from that bar onward', () => {
+    const setup = declaration('a') + declaration('b') + mapping('a', 38) + mapping('b', 42);
+    const xml =
+      '<score-timewise xmlns="urn:score"><part-list><score-part id="P1"><part-name>kit</part-name>' +
+      setup +
+      '</score-part></part-list>' +
+      '<measure><part id="P1"><attributes><divisions>1</divisions></attributes>' +
+      hit('a') +
+      '</part></measure>' +
+      '<measure><part id="P1">' +
+      hit('a') +
+      '<direction><sound><midi-instrument id="a"><midi-bank>9</midi-bank></midi-instrument></sound></direction>' +
+      hit('b') +
+      '</part></measure>' +
+      '<measure><part id="P1">' +
+      hit('a') +
+      '</part></measure></score-timewise>';
+    expect(
+      parseMusicXmlAccompaniment(xml).parts[0]?.measures.map((m) => m.notes.map((n) => n.midi)),
+    ).toEqual([[38], [42], []]);
+  });
 });

@@ -17,6 +17,7 @@ interface SoundingNote {
   durationSec: number;
   midi: number;
   velocity?: number;
+  percussion?: true;
 }
 
 // Limit expanded work as repeats can multiply even a small source score.
@@ -62,7 +63,7 @@ export function buildAccompanimentTones(
           entry.startTimeSec + clock.secondsAt(Math.min(clock.lengthQuarters, note.onsetQuarters));
         const end =
           entry.startTimeSec + clock.secondsAt(Math.min(clock.lengthQuarters, endQuarter));
-        const key = JSON.stringify([note.voice, note.staff, note.midi]);
+        const key = JSON.stringify([note.voice, note.staff, note.midi, Boolean(note.percussion)]);
         const tied = note.tieStop ? ties.get(key) : undefined;
         let tone: SoundingNote;
         if (tied && Math.abs(tied.timeSec + tied.durationSec - start) < 1e-7) {
@@ -71,6 +72,7 @@ export function buildAccompanimentTones(
         } else {
           tone = {
             midi: note.midi,
+            ...(note.percussion ? { percussion: true } : {}),
             timeSec: start,
             durationSec: end - start,
             ...(note.velocity === undefined ? {} : { velocity: note.velocity }),

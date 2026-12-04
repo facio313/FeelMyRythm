@@ -28,7 +28,11 @@ export function LocalAccompanimentFile({
       const xml = await readMusicXml(file);
       const notes = parseMusicXmlAccompaniment(xml);
       if (!notes.parts.some((part) => part.measures.some((bar) => bar.notes.length))) {
-        throw new Error('이 파일에는 반주로 재생할 음표가 없습니다.');
+        throw new Error(
+          notes.parts.some((part) => part.hasUnmappedPercussion)
+            ? '이 파일의 타악기 음표에 지원되는 MIDI 음색이 연결되어 있지 않습니다.'
+            : '이 파일에는 반주로 재생할 음표가 없습니다.',
+        );
       }
       const map = !score.tempoMapId ? musicXmlToTempoMap(xml, file.name) : undefined;
       if (map) assertValidTempoMap(map);

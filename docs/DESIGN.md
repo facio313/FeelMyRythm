@@ -297,7 +297,8 @@ interface AudioEngine {
 }
 ```
 
-- 브라우저 구현: `WebAudioEngine`. Worker는 120ms lookahead 안의 `AudioBuffer`만 예약한다.
+- 브라우저의 `WebAudioEngine`은 120ms 룩어헤드 안에서 클릭과 악보 반주를 같은 오디오 시각에 예약한다. 음정 악기는 삼각파, 지원하는 GM 드럼 키는 킥·스네어·림·톰·하이햇·심벌·벨의 합성 타격음을 사용한다. 악보에서 선택한 드럼 키의 24kHz 모노 PCM을 첫 예약 전에 한 번 생성하고 같은 출력 컨텍스트에서 재사용한다.
+- 드럼은 강약을 반영하고 무음(velocity 0)을 건너뛴다. 타격은 기보 길이와 고유 감쇠 시간 중 먼저 끝나는 시점에 멈춘다. 예약이 늦거나 중간 시각에서 진입하면 이미 지난 어택을 건너뛴다. 붙임줄은 같은 파트·성부·보표·MIDI 키와 소리 종류가 일치하는 연속된 음끼리 잇는다. 결과적으로 같은 번호의 드럼과 음정 악기를 함께 울릴 수 있다. 재생 정지는 예약한 타격과 울리는 감쇠음을 함께 끊고 연결을 해제한다.
 - Capacitor 구현: `NativeAudioEngine`. 전체 타임라인을 한 native batch로 넘겨 WebView가 suspend되어도 iOS `AVAudioEngine` 또는 Android Oboe callback이 절대 monotonic 시각에 클릭을 재생한다.
 - `cancelScheduledFrom()`은 다음 마디 revision 전환과 stop에서 경계 이후 native queue를 제거한다. Android는 `mediaPlayback` foreground service, audio focus, MediaStyle stop action, 자연 종료 deadline을 함께 관리한다.
 

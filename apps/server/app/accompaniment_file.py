@@ -11,6 +11,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from .models import ScoreAccompaniment
+from .musicxml_percussion import DrumKit, mapped_drum_key, omit_changing_drums, read_drum_kit
 from .omr_review import FILE_PREFIX, MAX_XML
 from .schemas import AccompanimentOut
 
@@ -50,29 +51,40 @@ def pack_companion_file(content: bytearray, name: str, source_id: str) -> bytes:
     kind = root.tag.rsplit("}", 1)[-1]
     if kind == "score-partwise":
         parts = root.findall("{*}part")
-        measures = root.findall("{*}part/{*}measure")
         part_count = len(parts)
-        measure_count = len(measures)
+        measure_count = sum(len(part.findall("{*}measure")) for part in parts)
+        measures = ((part.get("id"), bar) for part in parts for bar in part.iterfind("{*}measure"))
     elif kind == "score-timewise":
         bars = root.findall("{*}measure")
-        measures = root.findall("{*}measure/{*}part")
-        part_count = len({part.get("id") for part in measures})
+        parts = root.findall("{*}measure/{*}part")
+        measures = ((part.get("id"), part) for part in parts)
+        part_count = len({part.get("id") for part in parts})
         measure_count = len(bars) * part_count
     else:
         raise ValueError("MusicXML 총보 또는 파트보 문서를 선택해 주세요.")
     if part_count > 64 or measure_count > 32_000:
         raise ValueError("반주가 64개 파트 또는 전체 32,000개 파트 마디를 초과했습니다.")
-    for measure in measures:
+    kits: dict[str, DrumKit] = {}
+    for part in root.iterfind("{*}part-list/{*}score-part"):
+        part_id = (part.get("id") or "").strip()
+        if part_id:
+            kits[part_id] = {} if part_id in kits else read_drum_kit(part)
+    for measure_part_id, measure in measures:
+        kit = kits.get((measure_part_id or "").strip(), {})
+        omit_changing_drums(measure, kit)
         for note in measure.iterfind("{*}note"):
             step = note.findtext("{*}pitch/{*}step", "").strip()
             octave = note.findtext("{*}pitch/{*}octave", "").strip()
-            if (
+            if note.find("{*}unpitched") is not None:
+                if mapped_drum_key(note, kit) is None:
+                    continue
+            elif (
                 step not in {"A", "B", "C", "D", "E", "F", "G"}
                 or len(octave) > 2
                 or not octave.lstrip("-").isdecimal()
             ):
                 continue
-            if note.find("{*}cue") is not None or note.find("{*}rest") is not None:
+            if any(note.find("{*}" + kind) is not None for kind in ("cue", "rest", "grace")):
                 continue
             try:
                 duration = float(note.findtext("{*}duration", ""))
@@ -83,4 +95,4 @@ def pack_companion_file(content: bytearray, name: str, source_id: str) -> bytes:
                 return gzip.compress(
                     FILE_PREFIX + source.model_dump_json().encode(), compresslevel=3, mtime=0
                 )
-    raise ValueError("반주로 재생할 음높이와 길이가 있는 음표를 찾지 못했습니다.")
+    raise ValueError("길이가 있는 음표 중 재생할 음높이나 지원되는 MIDI 타악기 음색을 찾지 못했습니다.")

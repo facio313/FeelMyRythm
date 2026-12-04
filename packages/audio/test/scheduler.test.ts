@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   BeatQueue,
@@ -140,6 +140,47 @@ describe('LookaheadScheduler', () => {
     engine.time = 1.41;
     timer.fire();
     expect(notes).toHaveLength(1);
+  });
+
+  it('prepares only audible kit keys, preserving a drum decay offset on anchor entry and late ticks', () => {
+    const timer = new ManualTimer();
+    const engine = Object.assign(new FakeEngine(), {
+      schedulePercussion: vi.fn(),
+      preparePercussion: vi.fn(),
+      scheduleTone: vi.fn(),
+    });
+    const scheduler = new LookaheadScheduler(engine, { timer });
+    scheduler.start({
+      timeline: {
+        ...timeline(),
+        totalDurationSec: 3,
+        tones: [
+          { timeSec: 0.75, durationSec: 1, midi: 36, percussion: true, velocity: 70 },
+          { timeSec: 1, durationSec: 0.5, midi: 36 },
+          { timeSec: 1.5, durationSec: 0.5, midi: 42, percussion: true },
+          { timeSec: 1, durationSec: 1, midi: 56, percussion: true, velocity: 0 },
+        ],
+      },
+      anchorTimelineTimeSec: 1,
+      anchorAudioTime: 1,
+    });
+    expect(engine.preparePercussion).toHaveBeenCalledWith(new Set([36, 42]));
+    expect(engine.schedulePercussion).not.toHaveBeenCalled();
+    engine.time = 0.95;
+    timer.fire();
+    expect(engine.schedulePercussion).toHaveBeenCalledWith(1, 0.75, 36, 70, 0.25);
+    expect(engine.scheduleTone).toHaveBeenCalledWith(1, 0.5, 36, undefined);
+    engine.time = 1.5625;
+    timer.fire();
+    expect(engine.schedulePercussion).toHaveBeenLastCalledWith(
+      1.5625,
+      0.4375,
+      42,
+      undefined,
+      0.0625,
+    );
+    expect(engine.schedulePercussion).toHaveBeenCalledTimes(2);
+    scheduler.stop();
   });
 
   it('keeps initial and reentry cues, sounding notes and visual beats when accompaniment has no metronome clicks', () => {

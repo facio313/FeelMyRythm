@@ -4,10 +4,12 @@ import {
   maxMusicXmlMeasureSlots,
 } from './musicxml-measure-alignment';
 import { children, childText, firstChild, parseScoreDocument } from './musicxml-elements';
+import { drumKey, omitChangingDrums, readDrumKit, type DrumKit } from './musicxml-percussion';
 
 export interface MusicXmlNote {
-  /** Sounding MIDI pitch, including the active transposition. */
+  /** Sounding MIDI pitch after transposition, or a zero-based GM drum key. */
   midi: number;
+  percussion?: true;
   /** MusicXML note-on dynamics, expressed as MIDI velocity. */
   velocity?: number;
   /** Quarter notes from the actual beginning of this visit to the written measure. */
@@ -27,6 +29,7 @@ export interface MusicXmlPart {
   id: string;
   name: string;
   measures: MusicXmlMeasure[];
+  hasUnmappedPercussion?: true;
 }
 export interface MusicXmlAccompaniment {
   parts: MusicXmlPart[];
@@ -44,6 +47,8 @@ interface PartState {
   divisions: number | undefined;
   transpose: number;
   staffTranspose: Map<string, number>;
+  kit: DrumKit;
+  hasUnmappedPercussion?: true;
   velocity?: number;
 }
 
@@ -67,17 +72,27 @@ function updateAttributes(attributes: Element, state: PartState, warnings: Set<s
   }
 }
 
-function pitchOf(note: Element, transpose: number, warnings: Set<string>): number | undefined {
+function soundOf(
+  note: Element,
+  state: PartState,
+  staff: string,
+  warnings: Set<string>,
+): Pick<MusicXmlNote, 'midi' | 'percussion'> | undefined {
   if (firstChild(note, 'rest')) return undefined;
   if (firstChild(note, 'cue')) {
     warnings.add('다른 파트의 진입을 알려 주는 큐 음표는 반주에서 생략합니다.');
     return undefined;
   }
-  const pitch = firstChild(note, 'pitch');
-  if (!pitch) {
-    warnings.add('음높이가 정해지지 않은 타악기 소리는 반주에서 생략합니다.');
+  if (firstChild(note, 'unpitched')) {
+    const key = drumKey(note, state.kit);
+    if (key !== undefined) return { midi: key, percussion: true };
+    state.hasUnmappedPercussion = true;
+    warnings.add('악기와 지원 MIDI 음색을 연결할 수 없는 타악기 타격은 생략합니다.');
     return undefined;
   }
+  const pitch = firstChild(note, 'pitch');
+  if (!pitch) return undefined;
+  const transpose = state.staffTranspose.get(staff) ?? state.transpose;
   const step = semitones.get(childText(pitch, 'step') ?? '');
   const octave = numeric(childText(pitch, 'octave'));
   const alter = numeric(childText(pitch, 'alter') ?? '0');
@@ -86,7 +101,7 @@ function pitchOf(note: Element, transpose: number, warnings: Set<string>): numbe
     warnings.add('반음보다 작은 음정이나 지원 음역 밖의 음은 반주에서 생략합니다.');
     return undefined;
   }
-  return midi;
+  return { midi };
 }
 
 /** Walk MusicXML's single document cursor, including writes by parallel voices. */
@@ -209,6 +224,7 @@ function parseMeasure(
     throw new Error('반주로 읽을 수 있는 전체 마디 수를 초과했습니다.');
   const notes: MusicXmlNote[] = [];
   if (!measure) return { notes, durationQuarters: 0 };
+  omitChangingDrums(measure, state.kit);
   const changes: DynamicChange[] = [];
   const furthest = scanMeasureRhythm(measure, state, (event, onset, duration) => {
     if (event.localName === 'sound' || event.localName === 'direction') {
@@ -227,8 +243,8 @@ function parseMeasure(
     }
     const voice = childText(event, 'voice') ?? '1';
     const staff = childText(event, 'staff') ?? '1';
-    const midi = pitchOf(event, state.staffTranspose.get(staff) ?? state.transpose, warnings);
-    if (midi === undefined) return;
+    const sound = soundOf(event, state, staff, warnings);
+    if (!sound) return;
     let tieStart = false;
     let tieStop = false;
     for (const tie of children(event, 'tie')) {
@@ -248,7 +264,7 @@ function parseMeasure(
     }
     const velocity = readVelocity(event, warnings);
     notes.push({
-      midi,
+      ...sound,
       ...(velocity === undefined ? {} : { velocity }),
       onsetQuarters: onset,
       durationQuarters: soundingDuration,
@@ -306,17 +322,22 @@ export function parseMusicXmlAccompaniment(
   const states = new Map<string, PartState>();
   const budget = { measureCount: 0, noteCount: 0 };
   const list = firstChild(root, 'part-list');
-  function addPart(id: string, name: string) {
+  function addPart(id: string, name: string, declaration?: Element) {
     if (parts.has(id)) throw new Error('MusicXML 파트 식별자가 중복되었습니다.');
     if (parts.size >= maxMusicXmlParts)
       throw new Error('반주로 읽을 수 있는 파트 수를 초과했습니다.');
     parts.set(id, { id, name, measures: [] });
-    states.set(id, { divisions: undefined, transpose: 0, staffTranspose: new Map() });
+    states.set(id, {
+      divisions: undefined,
+      transpose: 0,
+      staffTranspose: new Map(),
+      kit: readDrumKit(declaration),
+    });
   }
   if (list) {
     for (const entry of children(list, 'score-part')) {
       const id = partId(entry);
-      addPart(id, childText(entry, 'part-name') || id);
+      addPart(id, childText(entry, 'part-name') || id, entry);
     }
   }
   if (root.localName === 'score-timewise') {
@@ -365,5 +386,8 @@ export function parseMusicXmlAccompaniment(
     }
   }
   if (!budget.measureCount) throw new Error('MusicXML 반주에서 마디를 찾지 못했습니다.');
+  for (const part of parts.values()) {
+    if (states.get(part.id)?.hasUnmappedPercussion) part.hasUnmappedPercussion = true;
+  }
   return { parts: [...parts.values()], warnings: [...warnings] };
 }

@@ -166,6 +166,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - `fermata.extraBeats`는 0 초과 16 이하의 추가 박 길이이고 optional `beat`는 해당 마디에 실제 존재하는 1부터 시작하는 본박 번호다. 생략하면 마지막 본박이며 못갖춘마디에서는 실제 연주하는 뒤쪽 박 번호만 허용한다. 지정 본박의 원래 길이를 `extraBeats`배만큼 더하고 그 본박의 분할 클릭을 생략한다. `breath.durationSec`는 0 초과 300 이하의 마디 뒤 무음 초이고 `countIn`은 필수 boolean이다. 소수와 `false`를 저장·직렬화에서 보존한다.
 - 마디별 표현은 반복·이동 후 해당 마디를 방문할 때마다 적용한다. 쉼표의 무음 시간이 끝나면 자동 재개하며, 그 쉼표의 `countIn`이 켜져 있으면 실제 다음 연주 마디의 박자·템포로 맵의 `countIn.measures`만큼 예비박을 먼저 넣는다. 마지막 연주 항목에는 페르마타·무음 꼬리를 유지하되 재진입 예비박은 만들지 않는다. 모든 시간은 공용 코어 타임라인에 포함하며 별도 수동 재개 명령·WS transport·DB migration을 추가하지 않는다.
 - 악보 반주의 수치 강약은 MusicXML 100%=MIDI 90을 따른다. 동일 파트에서 실제 음표 시작 시각 순으로 지시를 적용하고 음표별 값은 해당 음만 덮어쓴다. 웹 출력은 기존 기본 음량을 유지하며 0이면 발음을 생략한다.
+- 무음정 타악기는 같은 파트에서 악기가 식별되고 지원하는 General MIDI 드럼 키가 명시된 타격만 합성한다. 타악기의 오선상 위치로 음높이를 추정하지 않는다. 팀파니 등 음높이가 적힌 악기는 기존 유음정 경로를 따른다. 브라우저와 서버가 같은 키 집합을 검증한다.
 - 개인·그룹 연습 버전은 optional `practiceLoop = { startMeasure, endMeasure, times }`를 저장한다. 독립 악보에서만 재생하며 두 경계는 템포맵 안의 마디 번호, 횟수는 1~8 정수다. 범위가 있으면 버전의 시작 마디와 구간 시작이 같아야 한다. 구형 버전은 전체 악보 흐름으로 연다. 코어의 마디별 반복 회차는 `practiceIteration`, 누적 마디 방문은 `pass`다.
 - 동기 룸은 생성 시 템포맵 revision을 고정하고, 모든 참가자는 그 정확한 revision을 내려받아 로컬에서 같은 타임라인을 전개한다. 세션 안의 악보는 route를 유지한 채 같은 map·position·frame source를 받아 표시하며 독립 오디오 엔진을 만들거나 최신 revision으로 교체하지 않는다. 편집 결과로 합주하려면 새 방을 만든다.
 - `GET /repertoire/{id}/access`의 `role`로 leader/owner 전용 악보 UI를 선제 제한하되, 서버 권한 검사를 대체하지 않는다.

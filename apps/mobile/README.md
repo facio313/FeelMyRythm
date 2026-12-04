@@ -39,7 +39,7 @@ adb shell am start -W -a android.intent.action.VIEW -d 'https://bonifacio.work/f
 - iOS와 Android 모두 튜너용 마이크 권한을 선언한다. 권한은 WebView가 실제로 마이크를 요청할 때 사용자에게 표시된다.
 - Android `NativeAudioEngine`은 Gradle Prefab이 CMake에 제공하는 Oboe 1.10.0 low-latency float stream으로 전체 타임라인을 재생한다. `mediaPlayback` foreground service는 audio focus, MediaStyle 정지 action, 자연 종료를 관리하며 하드웨어 볼륨 키는 music stream을 제어한다.
 - `@capacitor-community/keep-awake`는 재생 중 화면 꺼짐을 막고 정지 시 다시 허용한다. Android 구현은 `FLAG_KEEP_SCREEN_ON`을 사용하므로 별도 `WAKE_LOCK` 권한이 필요하지 않다.
-- 단독 악보에서 음높이가 있는 반주를 선택하면 전경의 Web Audio 엔진 하나에 반주와 클릭을 함께 예약한다. 이후 클릭만 재생할 때는 기존 네이티브 큐를 다시 사용한다. 엔진을 교체할 때는 이전 출력 세션의 종료를 기다리고, 새 엔진을 한 번 준비한 뒤 그 시계에 첫 박을 예약한다. 이때 정지하거나 악보를 닫으면 새 재생을 취소한다. 단독 악보의 예비박 길이는 저장된 템포맵을 따른다. 반주를 선택한 상태의 앱 잠금·화면 꺼짐 재생은 실제 기기 검증 대상이다.
+- 단독 악보에서 음높이가 있는 파트나 지원하는 General MIDI 드럼·심벌 파트를 반주로 선택하면 전경의 Web Audio 엔진 하나에 반주와 클릭을 함께 예약한다. 이후 클릭만 재생할 때는 기존 네이티브 큐를 다시 사용한다. 엔진을 교체할 때는 이전 출력 세션의 종료를 기다리고, 새 엔진을 한 번 준비한 뒤 그 시계에 첫 박을 예약한다. 이때 정지하거나 악보를 닫으면 새 재생을 취소한다. 단독 악보의 예비박 길이는 저장된 템포맵을 따른다. 반주를 선택한 상태의 앱 잠금·화면 꺼짐 재생은 실제 기기 검증 대상이다.
 
 - 브라우저는 Web Audio 120ms lookahead를 유지한다. Capacitor에서는 공용 TS 스케줄러가 결정론적 전체 클릭 목록을 native batch로 넘기므로 WebView Worker가 suspend되어도 재생이 지속된다. 템포맵 교체와 stop은 `cancelScheduledFrom`으로 native queue를 원자적으로 자른다.
 

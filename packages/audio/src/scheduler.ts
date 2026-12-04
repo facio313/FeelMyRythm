@@ -30,6 +30,7 @@ export interface TimelineTone {
   readonly durationSec: number;
   readonly midi: number;
   readonly velocity?: number;
+  readonly percussion?: true;
 }
 
 interface PendingTone {
@@ -37,6 +38,7 @@ interface PendingTone {
   readonly durationSec: number;
   readonly midi: number;
   readonly velocity?: number;
+  readonly percussionOffset?: number;
 }
 
 /** Structurally compatible with packages/core PerformanceTimeline. */
@@ -263,7 +265,19 @@ export class LookaheadScheduler {
       if (tone.audioTime > horizon) break;
       const start = Math.max(now, tone.audioTime);
       const duration = tone.durationSec - (start - tone.audioTime);
-      if (duration > 0) this.engine.scheduleTone?.(start, duration, tone.midi, tone.velocity);
+      if (duration > 0) {
+        if (tone.percussionOffset !== undefined) {
+          this.engine.schedulePercussion?.(
+            start,
+            duration,
+            tone.midi,
+            tone.velocity,
+            tone.percussionOffset + (start - tone.audioTime),
+          );
+        } else {
+          this.engine.scheduleTone?.(start, duration, tone.midi, tone.velocity);
+        }
+      }
       this.nextTone += 1;
     }
     let consumed = 0;
@@ -375,9 +389,8 @@ export class LookaheadScheduler {
   private prepareTones(options: SchedulerStartOptions): PendingTone[] {
     const tones = options.timeline.tones;
     if (!tones?.length) return [];
-    if (!this.engine.scheduleTone)
-      throw new Error('이 오디오 엔진은 악보 반주를 지원하지 않습니다.');
     const result: PendingTone[] = [];
+    const drumKeys = new Set<number>();
     for (const tone of tones) {
       if (
         tone.velocity !== undefined &&
@@ -389,14 +402,20 @@ export class LookaheadScheduler {
       const start = Math.max(tone.timeSec, options.anchorTimelineTimeSec);
       const end = Math.min(tone.timeSec + tone.durationSec, options.timeline.totalDurationSec);
       if (end > start) {
+        if (tone.percussion ? !this.engine.schedulePercussion : !this.engine.scheduleTone) {
+          throw new Error('이 오디오 엔진은 선택한 악보 반주를 지원하지 않습니다.');
+        }
+        if (tone.percussion) drumKeys.add(tone.midi);
         result.push({
           audioTime: options.anchorAudioTime + start - options.anchorTimelineTimeSec,
           durationSec: end - start,
           midi: tone.midi,
+          ...(tone.percussion ? { percussionOffset: start - tone.timeSec } : {}),
           ...(tone.velocity === undefined ? {} : { velocity: tone.velocity }),
         });
       }
     }
+    if (drumKeys.size) this.engine.preparePercussion?.(drumKeys);
     return result.sort((left, right) => left.audioTime - right.audioTime);
   }
 

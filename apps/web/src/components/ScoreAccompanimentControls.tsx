@@ -62,7 +62,8 @@ export function ScoreAccompanimentControls({
                 />
                 {part.name}
                 {(names.get(part.name) ?? 0) > 1 ? ` (${part.id})` : ''}
-                {playable ? '' : ' (음표 없음)'}
+                {!playable &&
+                  (part.hasUnmappedPercussion ? ' (지원되는 타악기 음색 없음)' : ' (음표 없음)')}
               </label>
             );
           })}

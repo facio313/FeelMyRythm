@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { CLICK_KINDS, WebAudioEngine } from '../src/index.js';
+import { CLICK_KINDS, isSupportedPercussionKey, WebAudioEngine } from '../src/index.js';
 
 class FakeAudioBuffer {
   readonly duration: number;
@@ -27,15 +27,25 @@ class FakeBufferSource {
   buffer: AudioBuffer | null = null;
   onended: (() => void) | null = null;
   startedAt: number | null = null;
+  offset = 0;
+  duration?: number;
+  stoppedAt?: number;
+  readonly disconnect = vi.fn();
   stopped = false;
 
   connect(): void {}
 
-  start(at: number): void {
+  start(at: number, offset = 0, duration?: number): void {
     this.startedAt = at;
+    this.offset = offset;
+    if (duration !== undefined) this.duration = duration;
   }
 
-  stop(): void {
+  stop(at?: number): void {
+    if (at !== undefined) {
+      this.stoppedAt = at;
+      return;
+    }
     this.stopped = true;
     this.onended?.();
   }
@@ -51,7 +61,11 @@ class FakeAudioContext {
   createdBuffers = 0;
   decodedBuffers = 0;
   readonly sources: FakeBufferSource[] = [];
-  readonly gain = { gain: { value: 1 }, connect: () => undefined };
+  readonly gain = {
+    gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn() },
+    connect: () => undefined,
+    disconnect: vi.fn(),
+  };
   resumeCalls = 0;
   suspendCalls = 0;
   deferSuspend = false;
@@ -103,6 +117,67 @@ class FakeAudioContext {
 }
 
 describe('WebAudioEngine', () => {
+  it('prepares only selected GM hits, reuses their finite decays and releases stopped or cancelled nodes', async () => {
+    const keys = [
+      35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 59,
+    ];
+    expect(Array.from({ length: 128 }, (_, i) => i).filter(isSupportedPercussionKey)).toEqual(keys);
+    expect(isSupportedPercussionKey(36.5)).toBe(false);
+    const context = new FakeAudioContext();
+    const engine = new WebAudioEngine({ context: context as unknown as AudioContext });
+    expect(() => engine.preparePercussion(new Set([36]))).toThrow();
+    await engine.start();
+    const clicks = context.createdBuffers;
+    engine.preparePercussion(new Set(keys));
+    engine.preparePercussion(new Set(keys));
+    expect(context.createdBuffers).toBe(clicks + keys.length);
+    for (const key of keys) engine.schedulePercussion(5, 2, key);
+    const buffers = context.sources.map((s) => s.buffer!);
+    expect(new Set(buffers).size).toBe(keys.length);
+    for (const buffer of buffers) {
+      const pcm = buffer.getChannelData(0);
+      expect(pcm.every(Number.isFinite)).toBe(true);
+      expect(pcm.some((value) => Math.abs(value) > 0.1)).toBe(true);
+      expect(pcm[0]).toBe(0);
+      expect(Math.abs(pcm[pcm.length - 1]!)).toBe(0);
+      expect(buffer.duration).toBeLessThan(1);
+    }
+    const crossings = (key: number) => {
+      const segment = buffers[keys.indexOf(key)]!.getChannelData(0).subarray(240, 1200);
+      return segment.reduce(
+        (count, value, i) => count + Number(i > 0 && value * segment[i - 1]! < 0),
+        0,
+      );
+    };
+    expect(crossings(42)).toBeGreaterThan(crossings(56) * 5); // bright hat vs cowbell
+    expect(crossings(38)).toBeGreaterThan(crossings(37) * 3); // noise snare vs sidestick
+    expect(crossings(56)).toBeGreaterThan(crossings(36) * 3);
+    expect(crossings(50)).toBeGreaterThan(crossings(41) * 1.5); // high tom vs low floor tom
+    engine.schedulePercussion(5, 1, 36, 0);
+    engine.schedulePercussion(3, 2, 36); // The original attack and full decay already passed.
+    expect(context.sources).toHaveLength(keys.length);
+    engine.schedulePercussion(3.98, 0.1, 36, 45, 0.04);
+    const late = context.sources.at(-1)!;
+    expect(late.buffer).toBe(buffers[keys.indexOf(36)]);
+    expect(late.startedAt).toBe(4);
+    expect(late.offset).toBeCloseTo(0.06);
+    expect(late.duration).toBeCloseTo(0.08);
+    expect(context.gain.gain.linearRampToValueAtTime).toHaveBeenCalledWith(0.11, 4.001);
+    const natural = context.sources[0]!;
+    natural.onended?.();
+    expect(natural.disconnect).toHaveBeenCalledTimes(1);
+    engine.cancelScheduledFrom(4.04);
+    engine.cancelScheduledFrom(4.06);
+    expect(late.stoppedAt).toBe(4.04);
+    expect(
+      context.sources.slice(1, -1).every((s) => s.stopped && s.disconnect.mock.calls.length === 1),
+    ).toBe(true);
+    engine.stop();
+    expect(late.disconnect).toHaveBeenCalledTimes(1);
+    expect(context.gain.disconnect).toHaveBeenCalledTimes(keys.length + 1);
+    await engine.dispose();
+  });
+
   it('prepares four buffers and schedules only AudioBufferSource nodes', async () => {
     const context = new FakeAudioContext();
     const engine = new WebAudioEngine({
