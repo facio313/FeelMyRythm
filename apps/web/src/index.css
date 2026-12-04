@@ -2756,7 +2756,7 @@ button.temporary-operations-trigger {
 .tuner-note__name {
   font-size: min(clamp(6rem, 24vw, 12rem), 55cqi);
   font-weight: 200;
-  line-height: 0.9;
+  line-height: normal;
   letter-spacing: -0.06em;
 }
 .tuner-note__octave {

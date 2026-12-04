@@ -169,6 +169,7 @@ test('tuner keeps a sharp and octave together at 200 percent text and describes 
       const octaveBox = octave.getBoundingClientRect();
       const left = Math.min(nameBox.left, octaveBox.left);
       const right = Math.max(nameBox.right, octaveBox.right);
+      const top = Math.min(nameBox.top, octaveBox.top);
       const bottom = Math.max(nameBox.bottom, octaveBox.bottom);
       const card = element.closest('.tuner-card')!.getBoundingClientRect();
       const region = document.querySelector('.app-content')!;
@@ -176,16 +177,30 @@ test('tuner keeps a sharp and octave together at 200 percent text and describes 
       return {
         lines: glyphs.getClientRects().length,
         centerOffset: Math.abs((card.left + card.right - left - right) / 2),
-        avoidsMeter: right <= meter.left || bottom <= meter.top,
-        fitsCard: left >= card.left && right <= card.right,
-        bounds: { left, right, cardLeft: card.left, cardRight: card.right, meterLeft: meter.left },
+        verticalGap: meter.top - bottom,
+        horizontalGap: meter.left - right,
+        fitsCard:
+          left >= card.left && right <= card.right && top >= card.top && bottom <= card.bottom,
+        bounds: {
+          left,
+          right,
+          top,
+          bottom,
+          cardLeft: card.left,
+          cardRight: card.right,
+          cardTop: card.top,
+          cardBottom: card.bottom,
+          meterLeft: meter.left,
+          meterTop: meter.top,
+        },
         horizontalOverflow: region.scrollWidth - region.clientWidth,
       };
     });
     expect(geometry.lines).toBe(1);
     const bounds = JSON.stringify({ width, ...geometry.bounds });
     expect(geometry.fitsCard, bounds).toBe(true);
-    expect(geometry.avoidsMeter, bounds).toBe(true);
+    const meterGap = width === 320 ? geometry.verticalGap : geometry.horizontalGap;
+    expect(meterGap, bounds).toBeGreaterThanOrEqual(1);
     expect(geometry.horizontalOverflow).toBeLessThanOrEqual(1);
     if (width === 320) expect(geometry.centerOffset).toBeLessThan(1);
   }
