@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { argv, stdout } from 'node:process';
 import { TunerEngine } from '../../packages/audio/dist/tuner.js';
+import { measureBackgrounds, measureBackgroundTone } from './tuner-backgrounds.mjs';
 
 function readRecording(path) {
   const wav = readFileSync(path);
@@ -136,7 +137,8 @@ function measureTransition(from, to, secondGain) {
 
 const args = argv.slice(2);
 const transitions = args[0] === '--transitions';
-if (transitions) args.shift();
+const backgrounds = args[0] === '--backgrounds';
+if (transitions || backgrounds) args.shift();
 if (!args.length || args.length % (transitions ? 4 : 2) !== 0)
   throw new Error('Provide MIDI/path pairs, grouped by two for --transitions.');
 const recordings = [];
@@ -154,6 +156,10 @@ if (transitions) {
       for (const gain of [1, 0.5]) rows.push(measureTransition(from, to, gain));
     }
   }
+} else if (backgrounds) {
+  for (const { midi, path } of recordings)
+    rows.push(...measureBackgrounds(readRecording(path), midi, basename(path)));
+  rows.push(measureBackgroundTone());
 } else {
   for (const { midi, path } of recordings) rows.push(measure(midi, path));
 }

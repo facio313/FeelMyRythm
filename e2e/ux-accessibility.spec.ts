@@ -163,21 +163,29 @@ test('tuner keeps a sharp and octave together at 200 percent text and describes 
       const name = element.querySelector('.tuner-note__name')!;
       const glyphs = new Range();
       glyphs.selectNodeContents(name);
-      const box = element.getBoundingClientRect();
+      const nameBox = glyphs.getBoundingClientRect();
+      const octave = new Range();
+      octave.selectNodeContents(element.querySelector('.tuner-note__octave')!);
+      const octaveBox = octave.getBoundingClientRect();
+      const left = Math.min(nameBox.left, octaveBox.left);
+      const right = Math.max(nameBox.right, octaveBox.right);
+      const bottom = Math.max(nameBox.bottom, octaveBox.bottom);
       const card = element.closest('.tuner-card')!.getBoundingClientRect();
       const region = document.querySelector('.app-content')!;
       const meter = document.querySelector('.tuner-meter')!.getBoundingClientRect();
       return {
         lines: glyphs.getClientRects().length,
-        centerOffset: Math.abs((card.left + card.right - box.left - box.right) / 2),
-        avoidsMeter: box.right <= meter.left || box.bottom <= meter.top,
-        fitsCard: box.left >= card.left && box.right <= card.right,
+        centerOffset: Math.abs((card.left + card.right - left - right) / 2),
+        avoidsMeter: right <= meter.left || bottom <= meter.top,
+        fitsCard: left >= card.left && right <= card.right,
+        bounds: { left, right, cardLeft: card.left, cardRight: card.right, meterLeft: meter.left },
         horizontalOverflow: region.scrollWidth - region.clientWidth,
       };
     });
     expect(geometry.lines).toBe(1);
-    expect(geometry.fitsCard).toBe(true);
-    expect(geometry.avoidsMeter).toBe(true);
+    const bounds = JSON.stringify({ width, ...geometry.bounds });
+    expect(geometry.fitsCard, bounds).toBe(true);
+    expect(geometry.avoidsMeter, bounds).toBe(true);
     expect(geometry.horizontalOverflow).toBeLessThanOrEqual(1);
     if (width === 320) expect(geometry.centerOffset).toBeLessThan(1);
   }

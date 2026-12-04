@@ -57,6 +57,6 @@ export default tseslint.config(
   },
   {
     ...tseslint.configs.disableTypeChecked,
-    files: ['apps/mobile/scripts/**/*.mjs', 'scripts/audio_quality/tuner-benchmark.mjs'],
+    files: ['apps/mobile/scripts/**/*.mjs', 'scripts/audio_quality/*.mjs'],
   },
 );

@@ -2725,20 +2725,24 @@ button.temporary-operations-trigger {
   padding: clamp(24px, 6vw, 56px);
 }
 .tuner-note {
+  container-type: inline-size;
+  justify-self: stretch;
+  justify-content: center;
+  min-width: 0;
   white-space: nowrap;
   min-height: 160px;
   display: flex;
   align-items: baseline;
 }
 .tuner-note__name {
-  font-size: clamp(6rem, 24vw, 12rem);
+  font-size: min(clamp(6rem, 24vw, 12rem), 55cqi);
   font-weight: 200;
   line-height: 0.9;
   letter-spacing: -0.06em;
 }
 .tuner-note__octave {
   color: var(--text-secondary);
-  font-size: 2.5rem;
+  font-size: min(2.5rem, 22cqi);
   font-weight: 300;
 }
 .tuner-meter {
@@ -4454,11 +4458,11 @@ input[type='range']::-webkit-slider-thumb {
   }
 
   .tuner-note__name {
-    font-size: clamp(4rem, 20vh, 5rem);
+    font-size: min(clamp(4rem, 20vh, 5rem), 55cqi);
   }
 
   .tuner-note__octave {
-    font-size: 1.75rem;
+    font-size: min(1.75rem, 22cqi);
   }
 
   .tuner-meter {
