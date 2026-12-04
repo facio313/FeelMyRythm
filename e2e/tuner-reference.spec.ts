@@ -141,10 +141,10 @@ test('reads written wind notes at concert pitch and preserves the fixed-string a
   await page.getByRole('radio', { name: '442' }).click();
   const frequency = (midi: number) => 442 * 2 ** ((midi - 69) / 12);
   for (const [mode, midi, actual, writtenA] of [
-    ['bb', 70, 'A♯4', 'B4'],
+    ['bb', 70, 'A 샵 4', 'B4'],
     ['f-horn', 65, 'F4', 'E5'],
-    ['eb-alto', 63, 'D♯4', 'F♯5'],
-    ['bb-tenor', 58, 'A♯3', 'B5'],
+    ['eb-alto', 63, 'D 샵 4', 'F 샵 5'],
+    ['bb-tenor', 58, 'A 샵 3', 'B5'],
   ] as const) {
     await notation.selectOption(mode);
     const played = frequency(midi) * 2 ** (10 / 1200);
@@ -170,6 +170,7 @@ test('reads written wind notes at concert pitch and preserves the fixed-string a
     controls: [
       '.tuner-mic-button',
       '#tuner-notation',
+      '#tuner-accidental',
       '.tuner-note__name',
       '.tuner-note__octave',
     ].map((s) => {
@@ -312,4 +313,56 @@ test('keeps the reference usable after a microphone denial and retries only on r
   await page.getByRole('button', { name: '다시 시도' }).click();
   await expect(page.getByRole('meter')).toBeVisible();
   expect(await page.evaluate(() => window.tunerReferenceProbe.attempts)).toBe(2);
+});
+
+test('switches the same concert and written notes between sharps and flats and remembers the choice', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 650 });
+  const details = page.locator('.tuner-signal summary'),
+    spelling = page.getByLabel('임시표 표기', { exact: true }),
+    notation = page.getByLabel('음이름 표시', { exact: true });
+  const note = page.locator('.tuner-note__name'),
+    spoken = page.locator('.tuner-note .sr-only'),
+    meter = page.getByRole('meter'),
+    live = page.getByRole('status', { name: '조율 안내' }),
+    reference = page.getByRole('button', { name: '기준음 듣기' });
+  await page.getByRole('button', { name: '튜닝 시작' }).click();
+  await details.click();
+  await expect(spelling).toHaveValue('sharp');
+  const play = (midi: number) =>
+    page.evaluate((n) => {
+      window.tunerReferenceProbe.inputs.at(-1)!.frequency.value =
+        440 * 2 ** ((n - 69) / 12 + 8 / 1200);
+    }, midi);
+  await play(70);
+  await expect(note).toHaveText('A♯');
+  const frequency = page.locator('.tuner-signal p');
+  await spelling.selectOption('flat');
+  await expect(note).toHaveText('B♭');
+  await expect(spoken).toContainText('측정한 음 B 플랫, 4옥타브');
+  await expect(meter).toHaveAttribute('aria-valuetext', /B 플랫 4 기준/);
+  await expect(live).toHaveText('B 플랫 4 기준. 조금 낮추세요');
+  await expect
+    .poll(async () => Number(await meter.getAttribute('aria-valuenow')))
+    .toBeCloseTo(8, 0);
+  await expect
+    .poll(async () => parseFloat(await frequency.innerText()))
+    .toBeCloseTo(440 * 2 ** (1 / 12 + 8 / 1200), 0);
+  await notation.selectOption('bb');
+  await play(71);
+  await expect(note).toHaveText('D♭');
+  await expect(spoken).toContainText('기보음 D 플랫, 5옥타브, 실음 B4');
+  await expect(meter).toHaveAttribute('aria-valuetext', /기보 D 플랫 5 · 실음 B4 기준/);
+  await expect(live).toHaveText('기보 D 플랫 5 기준. 조금 낮추세요');
+  await notation.selectOption('eb-alto');
+  await expect(reference).toHaveAccessibleDescription('실음 A4 · 기보 G 플랫 5 · 440 Hz · 4초');
+  await page.reload();
+  await details.click();
+  await expect(spelling).toHaveValue('flat');
+  await spelling.selectOption('sharp');
+  await expect(reference).toHaveAccessibleDescription('실음 A4 · 기보 F 샵 5 · 440 Hz · 4초');
+  await page.reload();
+  await details.click();
+  await expect(spelling).toHaveValue('sharp');
 });

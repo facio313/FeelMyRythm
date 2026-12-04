@@ -38,6 +38,23 @@ function notationFor(id: string | null) {
   return notationOptions.find((option) => option.id === id) ?? concertNotation;
 }
 
+const flats: Readonly<Record<string, string>> = {
+  'C♯': 'D♭',
+  'D♯': 'E♭',
+  'F♯': 'G♭',
+  'G♯': 'A♭',
+  'A♯': 'B♭',
+};
+
+function tunerNote(midi: number, preferFlats: boolean) {
+  const note = midiNoteName(midi);
+  return { name: (preferFlats && flats[note.name]) || note.name, octave: note.octave };
+}
+
+function spokenPitch(label: string) {
+  return label.replaceAll('♯', ' 샵 ').replaceAll('♭', ' 플랫 ').trim();
+}
+
 function microphoneErrorMessage(error: unknown) {
   if (
     error instanceof Error &&
@@ -91,6 +108,9 @@ export function TunerPage() {
   const [targetId, setTargetId] = useState('auto');
   const [notation, setNotation] = useState(() =>
     notationFor(localStorage.getItem('fmr.tuner.notation')),
+  );
+  const [preferFlats, setPreferFlats] = useState(
+    () => localStorage.getItem('fmr.tuner.accidental') === 'flat',
   );
   const [reading, setReading] = useState<TunerReading | null>(null);
   const [startError, setStartError] = useState<string>();
@@ -255,13 +275,17 @@ export function TunerPage() {
   }
 
   const written = !target && notation.semitones > 0;
+  const soundingNote = reading && tunerNote(reading.midi, !target && preferFlats);
   const displayNote =
-    reading && (written ? midiNoteName(reading.midi + notation.semitones) : reading);
-  const soundingName = reading ? `${reading.name}${reading.octave}` : '';
+    reading && written ? tunerNote(reading.midi + notation.semitones, preferFlats) : soundingNote;
+  const soundingName = soundingNote ? `${soundingNote.name}${soundingNote.octave}` : '';
   const displayedName = displayNote ? `${displayNote.name}${displayNote.octave}` : '';
   const reference = target?.note ?? displayedName;
   const meterReference = written ? `기보 ${reference} · 실음 ${soundingName}` : reference;
-  const writtenA = written ? midiNoteName(69 + notation.semitones) : null;
+  const writtenA = written ? tunerNote(69 + notation.semitones, preferFlats) : null;
+  const referenceLabel = writtenA
+    ? `실음 A4 · 기보 ${writtenA.name}${writtenA.octave}`
+    : (target?.note ?? 'A4');
   const cents = reading ? reading.cents + (target ? 100 * (reading.midi - target.midi) : 0) : 0;
   const meterCents = Math.max(-50, Math.min(50, cents));
   const inTune = Math.abs(cents) <= 3;
@@ -313,7 +337,7 @@ export function TunerPage() {
         <div className="tuner-note">
           <span className="sr-only">
             {displayNote
-              ? `${written ? '기보음' : '측정한 음'} ${displayNote.name.replace('♯', ' 샵')}, ${displayNote.octave}옥타브${written ? `, 실음 ${soundingName.replace('♯', ' 샵 ')}` : ''}`
+              ? `${written ? '기보음' : '측정한 음'} ${spokenPitch(displayNote.name)}, ${displayNote.octave}옥타브${written ? `, 실음 ${spokenPitch(soundingName)}` : ''}`
               : '측정한 음 없음'}
           </span>
           <span className="tuner-note__name" aria-hidden>
@@ -331,7 +355,7 @@ export function TunerPage() {
           aria-valuemin={reading ? -50 : undefined}
           aria-valuemax={reading ? 50 : undefined}
           aria-valuenow={reading ? meterCents : undefined}
-          aria-valuetext={reading ? `${meterReference} 기준 ${deviation}` : undefined}
+          aria-valuetext={reading ? `${spokenPitch(meterReference)} 기준 ${deviation}` : undefined}
         >
           <div className="tuner-meter__ticks" aria-hidden>
             {[-50, -25, 0, 25, 50].map((value) => (
@@ -354,7 +378,7 @@ export function TunerPage() {
               <StableTuningMessage
                 message={
                   reading
-                    ? `${written ? '기보 ' : ''}${reference.replace('♯', ' 샵 ')} 기준. ${guidance}`
+                    ? `${written ? '기보 ' : ''}${spokenPitch(reference)} 기준. ${guidance}`
                     : guidance
                 }
               />
@@ -413,10 +437,9 @@ export function TunerPage() {
             {tonePhase === 'off' ? '기준음 듣기' : '기준음 끄기'}
           </Button>
           <small id="tuner-reference-pitch">
-            {writtenA
-              ? `실음 A4 · 기보 ${writtenA.name}${writtenA.octave}`
-              : (target?.note ?? 'A4')}{' '}
-            · {Number(referenceHz.toFixed(2))} Hz · {REFERENCE_TONE_SECONDS}초
+            <span aria-hidden>{referenceLabel}</span>
+            <span className="sr-only">{spokenPitch(referenceLabel)}</span> ·{' '}
+            {Number(referenceHz.toFixed(2))} Hz · {REFERENCE_TONE_SECONDS}초
           </small>
         </div>
         {toneError && (
@@ -472,6 +495,20 @@ export function TunerPage() {
                   {option.label}
                 </option>
               ))}
+            </select>
+            <label htmlFor="tuner-accidental">임시표 표기</label>
+            <select
+              id="tuner-accidental"
+              className="fmr-input"
+              value={preferFlats ? 'flat' : 'sharp'}
+              onChange={(event) => {
+                const flat = event.target.value === 'flat';
+                setPreferFlats(flat);
+                localStorage.setItem('fmr.tuner.accidental', flat ? 'flat' : 'sharp');
+              }}
+            >
+              <option value="sharp">♯ 올림표</option>
+              <option value="flat">♭ 내림표</option>
             </select>
           </div>
         )}

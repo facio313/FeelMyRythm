@@ -151,7 +151,7 @@ describe('TunerPage accessibility', () => {
     fireEvent.change(screen.getByRole('combobox', { name: '목표음 (실제 울리는 음)' }), {
       target: { value: 'auto' },
     });
-    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A♯4 기준 -48.0센트');
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A 샵 4 기준 -48.0센트');
     expect(container.querySelector('.tuner-reading strong')).toHaveTextContent('조금 높이세요');
     fireEvent.click(screen.getByRole('radio', { name: '442' }));
     expect(screen.queryByRole('meter')).not.toBeInTheDocument();
@@ -178,6 +178,54 @@ describe('TunerPage accessibility', () => {
     expect(screen.queryByLabelText('음이름 표시')).toBeNull();
     expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A4 기준 -8.0센트');
     expect(localStorage.getItem('fmr.tuner.notation')).toBe('bb-tenor');
+  });
+
+  it('spells automatic concert and written notes with the preferred accidental while fixed targets keep concert labels', async () => {
+    localStorage.setItem('fmr.tuner.accidental', 'obsolete');
+    const { container } = render(<TunerPage />);
+    fireEvent.click(screen.getByText('측정 상세 · 기보음 설정'));
+    const spelling = screen.getByLabelText('임시표 표기');
+    expect(spelling).toHaveValue('sharp');
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    fireEvent.change(spelling, { target: { value: 'flat' } });
+    for (const [midi, name, flat] of [
+      [61, 'C♯', 'D♭'],
+      [63, 'D♯', 'E♭'],
+      [66, 'F♯', 'G♭'],
+      [68, 'G♯', 'A♭'],
+      [70, 'A♯', 'B♭'],
+    ] as const) {
+      act(() =>
+        tunerEngine.onReading?.({
+          ...concertA,
+          midi,
+          name,
+          cents: 5,
+          frequency: 440 * 2 ** ((midi - 69) / 12 + 5 / 1200),
+        }),
+      );
+      expect(container.querySelector('.tuner-note__name')).toHaveTextContent(flat);
+      expect(screen.getByRole('meter')).toHaveAttribute('aria-valuenow', '5');
+    }
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'B 플랫 4 기준 +5.0센트');
+    expect(screen.getByText('B♭4 기준 +5.0센트')).toBeVisible();
+    fireEvent.change(screen.getByLabelText('음이름 표시'), { target: { value: 'bb' } });
+    act(() => tunerEngine.onReading?.({ ...concertA, midi: 71, name: 'B', frequency: 493.88 }));
+    expect(container.querySelector('.tuner-note__name')).toHaveTextContent('D♭');
+    expect(screen.getByRole('meter')).toHaveAttribute(
+      'aria-valuetext',
+      '기보 D 플랫 5 · 실음 B4 기준 0.0센트',
+    );
+    fireEvent.change(screen.getByLabelText('목표음 (실제 울리는 음)'), {
+      target: { value: '첼로-A3' },
+    });
+    act(() =>
+      tunerEngine.onReading?.({ ...concertA, midi: 58, name: 'A♯', octave: 3, frequency: 233.08 }),
+    );
+    expect(screen.queryByLabelText('임시표 표기')).toBeNull();
+    expect(container.querySelector('.tuner-note__name')).toHaveTextContent('A♯');
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A3 기준 +100.0센트');
+    expect(localStorage.getItem('fmr.tuner.accidental')).toBe('flat');
   });
 
   it('uses roving focus and arrow/Home/End keys for the A4 radio group', () => {
