@@ -227,42 +227,101 @@ describe('AppShell', () => {
     expect(await screen.findByRole('heading', { name: '내 프로젝트' })).toBeInTheDocument();
   });
 
-  it('keeps the shell visible while a lazy route loads and focuses its heading when ready', async () => {
-    let resolveRoute: (() => void) | undefined;
-    const LazyRoute = lazy(
-      () =>
-        new Promise<{ default: ComponentType }>((resolve) => {
-          resolveRoute = () =>
-            resolve({
-              default: () => <PageHeader title="지연 화면" description="준비 완료" />,
-            });
-        }),
-    );
+  it.each([
+    { focusDuringLoad: false, result: 'focuses its heading when ready' },
+    { focusDuringLoad: true, result: 'retains a navigation control focused while loading' },
+  ])(
+    'keeps the shell visible while a lazy route loads and $result',
+    async ({ focusDuringLoad }) => {
+      let resolveRoute: (() => void) | undefined;
+      const LazyRoute = lazy(
+        () =>
+          new Promise<{ default: ComponentType }>((resolve) => {
+            resolveRoute = () =>
+              resolve({
+                default: () => <PageHeader title="지연 화면" description="준비 완료" />,
+              });
+          }),
+      );
 
-    render(
-      <MemoryRouter initialEntries={['/lazy']}>
+      render(
+        <MemoryRouter initialEntries={['/lazy']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="lazy" element={<LazyRoute />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      expect(screen.getByRole('link', { name: '← Bonifacio' })).toHaveAttribute(
+        'href',
+        'https://bonifacio.work/',
+      );
+      expect(screen.getByRole('status')).toHaveTextContent('화면을 준비하는 중');
+      const more = screen.getByRole('button', { name: '더보기' });
+      if (focusDuringLoad) more.focus();
+
+      await act(async () => {
+        resolveRoute?.();
+      });
+
+      await waitFor(() => {
+        const heading = screen.getByRole('heading', { name: '지연 화면' });
+        expect(focusDuringLoad ? more : heading).toHaveFocus();
+      });
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    },
+  );
+
+  it('moves default focus from main to a heading that arrives after the first route frame', async () => {
+    const route = (ready: boolean) => (
+      <MemoryRouter>
         <Routes>
           <Route element={<AppShell />}>
-            <Route path="lazy" element={<LazyRoute />} />
+            <Route index element={ready ? <PageHeader title="곡 정보" /> : <p>불러오는 중</p>} />
           </Route>
         </Routes>
-      </MemoryRouter>,
+      </MemoryRouter>
     );
+    const { rerender } = render(route(false));
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(screen.getByRole('main')).toHaveFocus();
+    rerender(route(true));
+    expect(screen.getByRole('heading', { name: '곡 정보' })).toHaveFocus();
+  });
 
-    expect(screen.getByRole('link', { name: '← Bonifacio' })).toHaveAttribute(
-      'href',
-      'https://bonifacio.work/',
-    );
-    expect(screen.getByRole('status')).toHaveTextContent('화면을 준비하는 중');
-
-    await act(async () => {
-      resolveRoute?.();
-    });
-
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: '지연 화면' })).toHaveFocus();
-    });
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  it('keeps a ready route action focused when the initial animation frame arrives late', () => {
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback) => frames.push(callback));
+    try {
+      render(
+        <MemoryRouter>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route
+                index
+                element={
+                  <>
+                    <h1>메트로놈</h1>
+                    <button>재생</button>
+                  </>
+                }
+              />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      const start = screen.getByRole('button', { name: '재생' });
+      start.focus();
+      expect(start).toHaveFocus();
+      act(() => frames.forEach((frame) => frame(16)));
+      expect(start).toHaveFocus();
+    } finally {
+      raf.mockRestore();
+    }
   });
 
   it('marks the score destination current on repertoire-scoped score routes', () => {

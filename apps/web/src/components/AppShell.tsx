@@ -30,6 +30,7 @@ import { useAuth } from '../lib/auth';
 import { managedLocalSsoModeEnabled, portfolioSsoEnabled } from '../lib/runtimeMode';
 import { applyTheme, readStoredTheme, type AppTheme } from '../lib/theme';
 import { TemporaryOperationsNotice } from './TemporaryOperationsNotice';
+import { RouteHeadingReadyContext } from './PageHeader';
 
 const navigation = [
   { to: '/', label: '메트로놈', icon: Tally4, end: true },
@@ -109,7 +110,7 @@ export function AppShell() {
     : legalNavigation;
   const scrollPositionsRef = useRef(new Map<string, { left: number; top: number }>());
   const activeLocationKeyRef = useRef<string | null>(null);
-  const focusHeadingWhenReadyRef = useRef(true);
+  const pendingFocusOriginRef = useRef<Element | null>(null);
   const moreActive =
     pathname.startsWith('/login') ||
     mobileMore.some(({ to }) => isNavigationPathActive(pathname, to)) ||
@@ -135,14 +136,20 @@ export function AppShell() {
   }, []);
 
   const focusReadyRoute = useCallback(() => {
-    if (!focusHeadingWhenReadyRef.current) return;
+    const expected = pendingFocusOriginRef.current;
+    if (!expected) return;
+    pendingFocusOriginRef.current = null;
+    if (document.activeElement !== expected) return;
     const mainContent = document.getElementById('main-content');
-    const heading = mainContent?.querySelector<HTMLElement>('h1');
+    if (!mainContent) return;
+    const heading = mainContent.querySelector<HTMLElement>('h1');
     if (heading) {
       if (!heading.hasAttribute('tabindex')) heading.tabIndex = -1;
       heading.focus({ preventScroll: true });
     } else {
-      mainContent?.focus({ preventScroll: true });
+      // The lazy route can replace this fallback later, unless the user moves focus first.
+      mainContent.focus({ preventScroll: true });
+      pendingFocusOriginRef.current = mainContent;
     }
   }, []);
 
@@ -156,25 +163,32 @@ export function AppShell() {
       navigationType === NavigationType.Pop && isEntryChange
         ? scrollPositions.get(location.key)
         : undefined;
-    focusHeadingWhenReadyRef.current = !restored;
+    const active = document.activeElement;
+    const hasFocusedRouteControl =
+      active !== mainContent &&
+      active !== mainContent?.querySelector('h1') &&
+      mainContent?.contains(active);
+    pendingFocusOriginRef.current = restored || hasFocusedRouteControl ? null : active;
+    let lastPosition = restored;
+    const rememberScroll = () => {
+      if (mainContent) lastPosition = { left: mainContent.scrollLeft, top: mainContent.scrollTop };
+    };
     if (mainContent) {
       mainContent.scrollTop = restored?.top ?? 0;
       mainContent.scrollLeft = restored?.left ?? 0;
+      // A shorter destination can clamp the scroller before layout cleanup reads it.
+      mainContent.addEventListener('scroll', rememberScroll, { passive: true });
     }
-    const frame = window.requestAnimationFrame(() => {
-      if (restored) {
-        mainContent?.focus({ preventScroll: true });
-        return;
-      }
-      focusReadyRoute();
-    });
+    if (restored && !hasFocusedRouteControl) mainContent?.focus({ preventScroll: true });
+    const frame = restored ? undefined : window.requestAnimationFrame(focusReadyRoute);
     return () => {
-      window.cancelAnimationFrame(frame);
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
       if (mainContent) {
-        scrollPositions.set(location.key, {
-          left: mainContent.scrollLeft,
-          top: mainContent.scrollTop,
-        });
+        mainContent.removeEventListener('scroll', rememberScroll);
+        scrollPositions.set(
+          location.key,
+          lastPosition ?? { left: mainContent.scrollLeft, top: mainContent.scrollTop },
+        );
       }
     };
   }, [focusReadyRoute, location.key, navigationType]);
@@ -265,9 +279,11 @@ export function AppShell() {
       </aside>
 
       <main id="main-content" className="app-content" tabIndex={-1}>
-        <Suspense fallback={<RouteLoadingFallback />}>
-          <RouteOutlet onReady={focusReadyRoute} />
-        </Suspense>
+        <RouteHeadingReadyContext value={focusReadyRoute}>
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <RouteOutlet onReady={focusReadyRoute} />
+          </Suspense>
+        </RouteHeadingReadyContext>
       </main>
 
       <nav className="bottom-nav" aria-label="모바일 주요 메뉴">

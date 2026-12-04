@@ -204,7 +204,7 @@
 ### 7.6 앱 셀·설치 표면
 
 - 본문 scroller는 history entry별 좌표를 기억해 뒤로/앞으로 탐색에서 복원하고, 새 페이지는 맨 위와 `h1` focus에서 시작한다. browser POP은 모바일 더보기 overlay를 닫아 뒤 화면을 가리지 않는다.
-- 폭 839px 이하 AppShell은 topbar를 제거하고 Bonifacio 복귀·테마·설정·계정/로그인·managed SSO 운영 안내를 하단 `더보기`에 둔다. 본문에는 상단 safe area를 보존한다. 폭 840px 이상은 topbar를 유지한다. 브라우저의 `← Bonifacio` 링크는 이 topbar와 모바일 `더보기`에서 최소 44px, coarse pointer에서는 48px을 확보하며 같은 탭에서 포트폴리오 홈으로 돌아간다. lazy route loading fallback은 AppShell 내부 본문에만 표시해 링크와 내비게이션을 유지하고, 준비된 새 화면의 `h1`으로 focus를 옮긴다. Capacitor 네이티브 shell에는 링크를 표시하지 않는다.
+- 폭 839px 이하 AppShell은 topbar를 제거하고 Bonifacio 복귀·테마·설정·계정/로그인·managed SSO 운영 안내를 하단 `더보기`에 둔다. 본문에는 상단 safe area를 보존한다. 폭 840px 이상은 topbar를 유지한다. 브라우저의 `← Bonifacio` 링크는 이 topbar와 모바일 `더보기`에서 최소 44px, coarse pointer에서는 48px을 확보하며 같은 탭에서 포트폴리오 홈으로 돌아간다. lazy route loading fallback은 AppShell 내부 본문에만 표시해 링크와 내비게이션을 유지하고, 준비된 새 화면의 `h1`으로 기본 초점을 한 번 옮긴다. 그사이 사용자가 선택한 조작의 초점은 유지한다. Capacitor 네이티브 shell에는 링크를 표시하지 않는다.
 - PWA는 별도의 `any` 192/512px·`maskable` 512px PNG와 180px Apple touch icon, 고정 app `id`·scope·start URL, 한국어·category metadata를 제공한다.
 - 테마는 모바일 `더보기`, 폭 840px 이상 topbar의 44px 이상 해/달 버튼과 설정 radiogroup에서 바꿀 수 있다. 모든 경로는 `data-theme`뿐 아니라 고정 하단 UI, browser/PWA `theme-color`와 Capacitor SystemBars 스타일까지 같이 바꾼다. storage·native API 실패는 새 테마의 웹 표시를 되돌리지 않는다.
 

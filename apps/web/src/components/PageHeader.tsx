@@ -1,4 +1,6 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react';
+
+export const RouteHeadingReadyContext = createContext<(() => void) | null>(null);
 
 export function PageHeader({
   eyebrow,
@@ -12,11 +14,13 @@ export function PageHeader({
   actions?: ReactNode;
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const onRouteHeadingReady = useContext(RouteHeadingReadyContext);
 
   useEffect(() => {
-    headingRef.current?.focus({ preventScroll: true });
+    if (onRouteHeadingReady) onRouteHeadingReady();
+    else headingRef.current?.focus({ preventScroll: true });
     document.title = `${title} · FeelMyRythm`;
-  }, [title]);
+  }, [onRouteHeadingReady, title]);
 
   return (
     <header className="page-header">

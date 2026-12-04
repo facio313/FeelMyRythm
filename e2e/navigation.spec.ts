@@ -17,3 +17,26 @@ test('React Router keeps navigation and deep reloads under /feelmyrythm', async 
   await expect(page).toHaveURL(/\/feelmyrythm\/editor$/);
   await expect(page.getByRole('heading', { name: '템포맵 편집기' })).toBeVisible();
 });
+
+test('returning from a shorter route restores the previous reading position and main focus', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 620 });
+  await page.goto('/feelmyrythm/settings');
+  await expect(page.getByRole('heading', { name: '설정', level: 1 })).toBeFocused();
+  const main = page.getByRole('main');
+  await main.evaluate((element) => {
+    element.scrollTop = 300;
+  });
+  await expect.poll(() => main.evaluate((element) => element.scrollTop)).toBe(300);
+  await page
+    .getByRole('navigation', { name: '모바일 주요 메뉴' })
+    .getByRole('link', { name: '메트로놈' })
+    .click();
+  await expect(page.getByRole('heading', { name: '메트로놈', level: 1 })).toBeFocused();
+  await expect.poll(() => main.evaluate((element) => element.scrollTop)).toBe(0);
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: '설정', level: 1 })).toBeVisible();
+  await expect(main).toBeFocused();
+  await expect.poll(() => main.evaluate((element) => element.scrollTop)).toBe(300);
+});

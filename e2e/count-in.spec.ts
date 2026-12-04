@@ -20,7 +20,9 @@ for (const viewport of [
       await page.addStyleTag({ content: 'html { font-size: 200%; }' });
     }
     const start = page.getByRole('button', { name: '메트로놈 재생', exact: true });
+    await expect(start).toBeEnabled();
     await start.focus();
+    await expect(start).toBeFocused();
     await start.press('Space');
     const popup = page.locator('.fmr-count-in');
     await expect(popup).toHaveCount(1);
