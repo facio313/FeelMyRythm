@@ -80,6 +80,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="limit for every click pair; unmatched or ambiguous clicks also fail (exit 2)",
     )
     parser.add_argument(
+        "--inspect-reference-click",
+        type=int,
+        action="append",
+        default=[],
+        metavar="INDEX",
+        help="show the WAV frames and signed offset for a zero-based reference click (repeatable)",
+    )
+    parser.add_argument(
         "--block-frames",
         type=_positive_int,
         default=65_536,
@@ -110,6 +118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bin_width_ms=args.bin_width_ms,
             peak_window_ms=args.peak_window_ms,
             max_offset_ms=args.max_offset_ms,
+            inspect_reference_clicks=args.inspect_reference_click,
             block_frames=args.block_frames,
         )
     except (AudioQualityError, WavFormatError, OSError, ValueError) as exc:

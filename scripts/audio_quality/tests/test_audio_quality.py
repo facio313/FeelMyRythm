@@ -191,6 +191,12 @@ class AudioQualityTests(unittest.TestCase):
                         str(lag),
                         "--max-offset-ms",
                         str(limit),
+                        "--inspect-reference-click",
+                        "4",
+                        "--inspect-reference-click",
+                        "5",
+                        "--inspect-reference-click",
+                        "9",
                     ],
                     capture_output=True,
                     text=True,
@@ -202,7 +208,16 @@ class AudioQualityTests(unittest.TestCase):
                 self.assertEqual(result["crossCorrelation"]["offsetMs"], 2)
                 self.assertEqual(result["crossCorrelation"]["matchedClickCount"], 15)
                 track = result["beatAlignment"]
+                missing, following, competing = track["inspectedClicks"]
+                self.assertEqual(missing["status"], "unmatched")
+                self.assertEqual(missing["referenceFrame"], 2_200)
+                self.assertNotIn("offsetMs", missing)
+                self.assertEqual(following["referenceClickIndex"], 5)
+                self.assertEqual(following["targetClickIndex"], 4)
+                self.assertEqual(following["targetFrame"], 2_702)
                 if lag == 250:
+                    self.assertEqual(competing["status"], "ambiguous")
+                    self.assertNotIn("targetFrame", competing)
                     self.assertEqual(track["pairedClickCount"], 22)
                     self.assertEqual(track["maximumAbsoluteOffsetMs"], 180)
                     self.assertEqual(track["p95AbsoluteOffsetMs"], 180)
@@ -264,6 +279,30 @@ class AudioQualityTests(unittest.TestCase):
         self.assertEqual(result["beatAlignment"]["outsideLimitCount"], 0)
         self.assertEqual(result["beatAlignment"]["maximumAbsoluteOffsetMs"], 10)
         self.assertTrue(result["qualityGate"]["passed"])
+
+    def test_reference_inspection_reports_signed_lag_in_each_input_sample_grid(
+        self,
+    ) -> None:
+        reference = self.directory / "reference-clock.wav"
+        target = self.directory / "target-clock.wav"
+        _write_pcm(reference, 8_000, 2, [_click_track(8_000, 2, [0.1, 0.6, 1.1, 1.6])])
+        _write_pcm(target, 12_000, 2, [_click_track(12_000, 2, [0.1, 0.63, 1.07, 1.6])])
+        result = analyze_device_offset(
+            reference, target, max_lag_ms=100, inspect_reference_clicks=(2, 1, 2)
+        )
+        first, second = result["beatAlignment"]["inspectedClicks"]
+        self.assertEqual(
+            [first["referenceFrame"], first["targetFrame"], first["offsetMs"]],
+            [4_800, 7_560, 30],
+        )
+        self.assertEqual(
+            [second["referenceFrame"], second["targetFrame"], second["offsetMs"]],
+            [8_800, 12_840, -30],
+        )
+        with self.assertRaisesRegex(
+            AudioQualityError, "detected reference index in 0..3"
+        ):
+            analyze_device_offset(reference, target, inspect_reference_clicks=(4,))
 
     def test_midpoint_click_cannot_prove_either_neighboring_beat(self) -> None:
         path = self.directory / "midpoint.wav"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -224,6 +224,7 @@ def analyze_device_offset(
     bin_width_ms: float = 0.25,
     peak_window_ms: float = 5.0,
     max_offset_ms: float | None = None,
+    inspect_reference_clicks: Sequence[int] = (),
     block_frames: int = 65_536,
 ) -> dict[str, Any]:
     """Cross-correlate sparse onset impulse trains from two WAV channels."""
@@ -276,7 +277,9 @@ def analyze_device_offset(
         },
         "crossCorrelation": correlation,
     }
-    alignment = _align_clicks(reference, target, max_lag_ms, max_offset_ms)
+    alignment = _align_clicks(
+        reference, target, max_lag_ms, max_offset_ms, inspect_reference_clicks
+    )
     result["beatAlignment"] = alignment
     if max_offset_ms is not None:
         result["qualityGate"] = {
@@ -296,6 +299,7 @@ def _align_clicks(
     target: DetectionResult,
     max_lag_ms: float,
     max_offset_ms: float | None,
+    inspect_reference_clicks: Sequence[int],
 ) -> dict[str, Any]:
     """Pair clicks on their common recording clock, independent of the correlation peak."""
 
@@ -310,13 +314,19 @@ def _align_clicks(
         round(ms * reference_rate / 1_000) * reference_step
         for ms in reference.onsets_ms
     ]
+    inspect = set(inspect_reference_clicks)
+    if any(not 0 <= index < len(reference_ticks) for index in inspect):
+        raise AudioQualityError(
+            f"inspect-reference-click must be a detected reference index in 0..{len(reference_ticks) - 1}"
+        )
+    inspected_targets: dict[int, int] = {}
     candidates = [0] * len(reference_ticks)
     candidate_lags = [0.0] * len(reference_ticks)
     ambiguous: set[int] = set()
     equidistant_count = 0
     outside_search_count = 0
     first_outside_search = None
-    for onset in target.onsets_ms:
+    for target_index, onset in enumerate(target.onsets_ms):
         tick = round(onset * target_rate / 1_000) * target_step
         right = bisect_left(reference_ticks, tick)
         if right == 0:
@@ -343,6 +353,8 @@ def _align_clicks(
             continue
         candidates[nearest] += 1
         candidate_lags[nearest] = lag
+        if nearest in inspect:
+            inspected_targets[nearest] = target_index
         if candidates[nearest] > 1:
             ambiguous.add(nearest)
 
@@ -365,7 +377,7 @@ def _align_clicks(
             worst_lag = lag
             worst_reference = ref
 
-    return {
+    result: dict[str, Any] = {
         "pairedClickCount": len(lags),
         "unpairedReferenceCount": len(reference.onsets_ms) - len(lags),
         "unpairedTargetCount": len(target.onsets_ms) - len(lags),
@@ -388,6 +400,31 @@ def _align_clicks(
         if max_offset_ms is not None
         else None,
     }
+    if inspect:
+        inspected = []
+        for i in sorted(inspect):
+            row: dict[str, Any] = {
+                "referenceClickIndex": i,
+                "referenceFrame": reference_ticks[i] // reference_step,
+                "referenceOnsetMs": _rounded(reference.onsets_ms[i]),
+            }
+            if i in ambiguous:
+                row["status"] = "ambiguous"
+            elif i not in inspected_targets:
+                row["status"] = "unmatched"
+            else:
+                target_index = inspected_targets[i]
+                target_ms = target.onsets_ms[target_index]
+                row.update(
+                    status="paired",
+                    targetClickIndex=target_index,
+                    targetFrame=round(target_ms * target_rate / 1_000),
+                    targetOnsetMs=_rounded(target_ms),
+                    offsetMs=_rounded(candidate_lags[i]),
+                )
+            inspected.append(row)
+        result["inspectedClicks"] = inspected
+    return result
 
 
 def cross_correlate_onsets(
