@@ -85,11 +85,13 @@ export default defineConfig(({ mode }) => {
           clientsClaim: true,
           navigateFallback: '/feelmyrythm/index.html',
           navigateFallbackDenylist: [/^\/feelmyrythm\/api(?:\/|$)/],
-          globIgnores: ['**/pdf.worker.min-*.mjs', '**/pdf-*.js', '**/opensheetmusicdisplay*.js'],
+          // Local scores must render on their first offline open, even after an app update.
+          globPatterns: ['**/*.{js,wasm,css,html}', 'assets/pdf.worker.min-*.mjs'],
           runtimeCaching: [
             {
               urlPattern: ({ url }) =>
-                /\/(?:pdf(?:\.worker\.min)?|opensheetmusicdisplay)[^/]*\.(?:js|mjs)$/.test(
+                url.origin === self.location.origin &&
+                /^\/feelmyrythm\/assets\/(?:pdf(?:\.worker\.min)?|opensheetmusicdisplay)[^/]*\.(?:js|mjs)$/.test(
                   url.pathname,
                 ),
               handler: 'CacheFirst',

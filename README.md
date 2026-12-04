@@ -73,6 +73,8 @@ corepack pnpm test:e2e:webkit
 
 GitHub `Validate`의 JavaScript job은 프로젝트의 Playwright 버전과 일치하는 digest 고정 공식 브라우저 이미지에서 실행하므로 매 실행마다 Chromium과 시스템 의존성을 내려받지 않습니다. 모바일 job은 clean checkout에서 웹 번들이 의존하는 `core`·`audio` workspace package를 먼저 빌드한 뒤 Android/iOS 프로젝트를 동기화하고 native shell을 compile합니다. Android job은 Gradle 및 Capacitor의 Java 21 source level과 같은 Temurin JDK 21을 명시적으로 설치합니다. 서버와 protocol job은 서버 이미지와 같은 Python patch를 명시적으로 설치하며, 해당 patch를 지원하는 동일한 uv 버전을 사용합니다. 저장소 루트의 `.env.example`·운영 Compose 계약은 이 전체 checkout 검증에서 강제하고, 격리된 서버 이미지 테스트 단계는 서버 빌드 컨텍스트 안의 테스트만 다시 실행합니다. 개발과 로컬 실행은 `dev`, 운영은 `main`만 사용합니다. 두 branch를 CI에서 검증하고, 배포가 승인되면 검증한 dev 변경을 main에 통합하여 해당 SHA의 이미지 게시·RPi 배포를 확인합니다. 이미지 게시와 운영 배포는 main만 허용합니다. 어느 job이라도 실패하면 image publish와 RPi 배포는 실행되지 않습니다.
 
+웹 PWA의 설치가 끝나면 인터넷이 없는 곳에서도 PDF·MusicXML·MXL을 처음 열고 개인 버전을 저장하거나 재생할 수 있습니다.
+
 웹 PWA는 App을 보이기 전에 구형 인증 API 캐시를 fail-closed로 정리합니다. 삭제나 versioned Service Worker 제어권 전환을 확인할 수 없으면 보안 안내와 재시도만 표시하며, `/feelmyrythm/api/*`는 Service Worker와 nginx 모두에서 캐시하지 않습니다.
 
 30분 클릭 간격·drift와 두 기기 녹음의 ±10ms 차이는 [audio quality 도구](scripts/audio_quality/README.md)로 같은 절차에서 분석할 수 있습니다.

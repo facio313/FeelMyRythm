@@ -1279,7 +1279,7 @@ b881b6589baa  initial schema
 
 기존 미커밋 기능을 포함한 조사 시점 작업 트리의 production 빌드에서 `ScoresPage` chunk는 78.38 → 83.38 kB(gzip 24.52 → 26.36 kB)였다. 비동기 압축 해제와 수명 관리 코드가 추가된 비용이며 초기 entry 202.98 kB와 App 189.31 kB는 같은 크기다. 실제 Chromium의 2페이지 PDF에서 1→2페이지 이동과 폭 390px 변경 후 Blob 읽기·PDF worker 생성은 각각 1회였고 서로 다른 페이지 그림과 canvas 폭 변경을 확인했다. 큰 MXL의 실제 worker 해제와 OSMD SVG 표시/폭 재계산도 확인했다. 전체 표시 시간·실기기 메모리의 백분율 개선으로 해석하지 않는다.
 
-PDF.js와 OSMD는 기존 dynamic import와 PWA renderer cache 경계를 유지한다. 큰 번들의 최초 다운로드/파싱 비용이 없어지는 것은 아니다. 회귀는 [PDF 수명 테스트](../apps/web/src/components/PdfPage.test.tsx), [OSMD 수명 테스트](../apps/web/src/lib/musicxml-renderer.test.ts), [MXL 선택 해제 테스트](../apps/web/src/test/musicxml.test.ts)로 확인한다. 호출 횟수 검증과 실기기에서의 전체 표시 시간·메모리 측정은 구분한다.
+웹 PWA는 Workbox 설치 시 PDF.js·PDF worker·OSMD 정적 파일을 미리 받는다. 자바스크립트 파싱과 실행은 해당 형식을 처음 열 때 dynamic import로 시작한다. 기존 탭이 요청하는 예전 렌더러의 런타임 캐시는 같은 원점의 공개 `/feelmyrythm/assets/` 안으로 제한한다. 회귀는 [PDF 수명 테스트](../apps/web/src/components/PdfPage.test.tsx), [OSMD 수명 테스트](../apps/web/src/lib/musicxml-renderer.test.ts), [MXL 선택 해제 테스트](../apps/web/src/test/musicxml.test.ts)로 확인한다. 호출 횟수 검증과 실기기에서의 전체 표시 시간·메모리 측정은 구분한다.
 
 ### 악보 반주와 연습 사본
 

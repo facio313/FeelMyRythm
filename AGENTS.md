@@ -136,7 +136,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - **악보 설정 원자성** — `Score` metadata와 `MeasureMap`은 `/scores/{id}/settings`에서 revision 검증 후 한 transaction으로 저장한다. 최초 map 생성도 `Score` parent row를 잠그며 경합은 409다.
 - **서버 권위와 캐시 경계** — 원격 악보 캐시는 network failure에만 fallback한다. 인증·권한·404·409·검증 오류·서버 오류를 오래된 IndexedDB 데이터로 숨기지 않는다.
 - **인증·오프라인 데이터 격리** — Service Worker는 인증 API 응답을 Cache Storage에 저장하지 않는다. 원격 IndexedDB snapshot은 schema v3의 `userId` 복합 키로 격리하며, 소유자를 알 수 없는 구형 원격 cache는 마이그레이션에서 폐기한다.
-- **PWA 인증 캐시 이행** — App을 mount하기 전 구형 `fmr-api` 캐시를 fail-closed로 삭제하고, 보안 generation이 표시된 `sw.js?fmr-safety=v1`의 제어권과 구형 worker 종료를 확인한 뒤 다시 purge한다. 캐시 확인·삭제·worker 전환을 증명하지 못하면 앱을 시작하지 않는다. Service Worker와 nginx는 `/api/*`를 캐시하지 않는다.
+- **PWA 인증 캐시 이행** — App을 mount하기 전 구형 `fmr-api` 캐시를 fail-closed로 삭제하고, 보안 generation이 표시된 `sw.js?fmr-safety=v1`의 제어권과 구형 worker 종료를 확인한 뒤 다시 purge한다. 캐시 확인·삭제·worker 전환을 증명하지 못하면 앱을 시작하지 않는다. Service Worker와 nginx는 `/api/*`를 캐시하지 않는다. 웹 PWA 설치에는 공개 PDF.js·PDF worker·OSMD 스크립트를 포함한다. 로컬 악보를 처음 여는 동안에도 네트워크가 필요하지 않으며 사용자 원본은 IndexedDB에만 저장한다.
 - **`.env` 커밋 금지**. `FMR_*` / DB 자격증명 / `DEPLOY_*` 하드코딩 금지.
 - **배포 시크릿** — GitHub Repository Secret `DEPLOY_KEY`만 사용한다. 호스트·포트·사용자·서버 공개 host key는 워크플로에 고정되어 있다.
 - **공용 DB 보호** — 앱 배포에서 `cksDB` 컨테이너·네트워크·데이터를 생성, 재시작, 삭제하지 않는다.
