@@ -2391,6 +2391,12 @@ export interface components {
         SharedPracticeVersionCreate: {
             /** Approvedjobid */
             approvedJobId?: string | null;
+            /**
+             * Concertahz
+             * @default 440
+             * @enum {integer}
+             */
+            concertAHz: 415 | 430 | 440 | 442 | 443;
             /** Expectedmeasuremapid */
             expectedMeasureMapId: string | null;
             /** Expectedmeasuremaprevision */
@@ -2428,6 +2434,12 @@ export interface components {
             accompaniment: components["schemas"]["AccompanimentOut"] | null;
             /** Approvedjobid */
             approvedJobId: string | null;
+            /**
+             * Concertahz
+             * @default 440
+             * @enum {integer}
+             */
+            concertAHz: 415 | 430 | 440 | 442 | 443;
             /**
              * Createdat
              * Format: date-time
@@ -2471,6 +2483,12 @@ export interface components {
         };
         /** SharedPracticeVersionSummary */
         SharedPracticeVersionSummary: {
+            /**
+             * Concertahz
+             * @default 440
+             * @enum {integer}
+             */
+            concertAHz: 415 | 430 | 440 | 442 | 443;
             /**
              * Createdat
              * Format: date-time

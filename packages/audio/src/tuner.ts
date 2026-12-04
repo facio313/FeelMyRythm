@@ -6,7 +6,7 @@ const SEMITONE_RATIO = 2 ** (1 / 12);
 
 export const TUNER_MIN_WINDOW_SIZE = 2048;
 export const TUNER_MAX_WINDOW_SIZE = 4096;
-export const TUNER_A4_PRESETS = [415, 430, 440, 442, 443] as const;
+export { TUNER_A4_PRESETS } from './concertPitch.js';
 
 export interface PitchDetectionOptions {
   readonly minFrequency?: number;

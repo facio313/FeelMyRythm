@@ -65,6 +65,7 @@ test('renders the selected GM kit with silent beats, score speed and a bounded c
     .setInputFiles(fileURLToPath(new URL('./fixtures/drum-duet.musicxml', import.meta.url)));
   await page.getByText('반주 파트 · 클릭만').click();
   await page.getByRole('checkbox', { name: 'Practice kit', exact: true }).check();
+  await expect(page.getByText(/^반주 기준음 · A4/)).toHaveCount(0);
   await page.getByRole('checkbox', { name: '반주 중 메트로놈 클릭' }).uncheck();
   await page.getByText('연습 속도 · 100%', { exact: true }).click();
   await page.getByRole('slider', { name: '연습 속도 (%)' }).fill('75');
@@ -102,6 +103,8 @@ test('renders the selected GM kit with silent beats, score speed and a bounded c
   await stop.click();
   await expect.poll(() => page.evaluate(() => window.kitAudio.context?.state)).toBe('suspended');
   await page.getByRole('checkbox', { name: 'Low strings', exact: true }).check();
+  await page.getByText('반주 기준음 · A4 440 Hz', { exact: true }).click();
+  await page.getByLabel('반주 A4 기준음').selectOption('415');
   await page
     .getByRole('navigation', { name: '1페이지 마디 선택' })
     .getByRole('button', { name: '1마디', exact: true })
@@ -113,7 +116,8 @@ test('renders the selected GM kit with silent beats, score speed and a bounded c
     drum: window.kitAudio.hits[5]!,
   }));
   expect(together.tone.at).toBeCloseTo(together.drum.at, 4);
-  expect(together.tone.hz).toBeCloseTo(65.406, 2); // Pitched C2 and drum key 36 are different voices.
+  expect(together.drum.length).toBe(rendered.hits[0]!.length);
+  expect(together.tone.hz).toBeCloseTo(415 * 2 ** ((36 - 69) / 12), 2); // Pitched C2 and drum key 36 are different voices.
   await page.waitForFunction(
     (onset) =>
       window.kitAudio.output.some(

@@ -1,3 +1,4 @@
+import { requireConcertAHz } from '@feelmyrythm/audio';
 import type { LocalScore, PracticeVersion } from './localDb';
 
 type StoredFile = Blob | { fileBytes: ArrayBuffer; type: string };
@@ -65,6 +66,7 @@ export function restoreVersion(version: StoredPracticeVersion): PracticeVersion 
   const { accompaniment, ...metadata } = version;
   return {
     ...metadata,
+    concertAHz: requireConcertAHz(version.concertAHz),
     ...(accompaniment ? { accompaniment: restoreCompanion(accompaniment) } : {}),
   };
 }

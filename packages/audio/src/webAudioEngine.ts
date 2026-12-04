@@ -1,3 +1,4 @@
+import { requireConcertAHz } from './concertPitch.js';
 import {
   CLICK_KINDS,
   type AudioEngine,
@@ -116,7 +117,13 @@ export class WebAudioEngine implements AudioEngine {
     source.start(actualStartTime);
   }
 
-  scheduleTone(atAudioTime: number, durationSec: number, midi: number, velocity = 90): void {
+  scheduleTone(
+    atAudioTime: number,
+    durationSec: number,
+    midi: number,
+    velocity = 90,
+    concertAHz = 440,
+  ): void {
     const context = this.context;
     if (!this.started || !context || !this.gain) {
       throw new AudioEnvironmentError(
@@ -134,9 +141,10 @@ export class WebAudioEngine implements AudioEngine {
     const start = Math.max(context.currentTime, atAudioTime);
     const end = atAudioTime + durationSec;
     if (start >= end || velocity === 0) return;
+    const reference = requireConcertAHz(concertAHz);
     const oscillator = context.createOscillator();
     oscillator.type = 'triangle';
-    oscillator.frequency.value = 440 * 2 ** ((midi - 69) / 12);
+    oscillator.frequency.value = reference * 2 ** ((midi - 69) / 12);
     const envelope = context.createGain();
     const length = end - start;
     envelope.gain.setValueAtTime(0, start);

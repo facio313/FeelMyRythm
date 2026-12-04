@@ -1301,6 +1301,9 @@ PartIdentifier = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 PartLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 
 
+ConcertAHz = Literal[415, 430, 440, 442, 443]
+
+
 class SharedPracticeVersionCreate(ApiModel):
     tags: VersionTags = Field(default_factory=list)
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -1309,6 +1312,7 @@ class SharedPracticeVersionCreate(ApiModel):
     expected_measure_map_revision: int = Field(ge=0)
     start_measure: int = Field(ge=1)
     with_count_in: bool
+    concert_a_hz: ConcertAHz = 440
     practice_speed_percent: int = Field(default=100, ge=25, le=100, strict=True)
     practice_loop: PracticeLoop | None = None
     with_beat_clicks: bool = Field(default=True, strict=True)
@@ -1339,6 +1343,7 @@ class SharedPracticeVersionSummary(ApiModel):
     tempo_map_revision: int
     start_measure: int
     with_count_in: bool
+    concert_a_hz: ConcertAHz = 440
     practice_speed_percent: int = Field(ge=25, le=100)
     practice_loop: PracticeLoop | None = None
     created_at: datetime

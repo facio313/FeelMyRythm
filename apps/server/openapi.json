@@ -3411,6 +3411,18 @@
             ],
             "title": "Approvedjobid"
           },
+          "concertAHz": {
+            "default": 440,
+            "enum": [
+              415,
+              430,
+              440,
+              442,
+              443
+            ],
+            "title": "Concertahz",
+            "type": "integer"
+          },
           "expectedMeasureMapId": {
             "anyOf": [
               {
@@ -3541,6 +3553,18 @@
               }
             ],
             "title": "Approvedjobid"
+          },
+          "concertAHz": {
+            "default": 440,
+            "enum": [
+              415,
+              430,
+              440,
+              442,
+              443
+            ],
+            "title": "Concertahz",
+            "type": "integer"
           },
           "createdAt": {
             "format": "date-time",
@@ -3676,6 +3700,18 @@
       "SharedPracticeVersionSummary": {
         "additionalProperties": false,
         "properties": {
+          "concertAHz": {
+            "default": 440,
+            "enum": [
+              415,
+              430,
+              440,
+              442,
+              443
+            ],
+            "title": "Concertahz",
+            "type": "integer"
+          },
           "createdAt": {
             "format": "date-time",
             "title": "Createdat",

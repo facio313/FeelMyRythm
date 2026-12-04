@@ -18,7 +18,13 @@ export interface AudioEngine {
   /** Reserve a click at an absolute audio-clock time. */
   scheduleClick(atAudioTime: number, kind: ClickKind): void;
   /** Pitched foreground score playback, on the same clock as clicks when supported. */
-  scheduleTone?(atAudioTime: number, durationSec: number, midi: number, velocity?: number): void;
+  scheduleTone?(
+    atAudioTime: number,
+    durationSec: number,
+    midi: number,
+    velocity?: number,
+    concertAHz?: number,
+  ): void;
   /** Prepare selected drum timbres before the first lookahead tick. */
   preparePercussion?(keys: ReadonlySet<number>): void;
   /** A GM kit hit, possibly entering an already decaying hit after a seek or late wakeup. */

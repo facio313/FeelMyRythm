@@ -154,6 +154,7 @@ describe('LookaheadScheduler', () => {
       timeline: {
         ...timeline(),
         totalDurationSec: 3,
+        concertAHz: 415,
         tones: [
           { timeSec: 0.75, durationSec: 1, midi: 36, percussion: true, velocity: 70 },
           { timeSec: 1, durationSec: 0.5, midi: 36 },
@@ -169,7 +170,7 @@ describe('LookaheadScheduler', () => {
     engine.time = 0.95;
     timer.fire();
     expect(engine.schedulePercussion).toHaveBeenCalledWith(1, 0.75, 36, 70, 0.25);
-    expect(engine.scheduleTone).toHaveBeenCalledWith(1, 0.5, 36, undefined);
+    expect(engine.scheduleTone).toHaveBeenCalledWith(1, 0.5, 36, undefined, 415);
     engine.time = 1.5625;
     timer.fire();
     expect(engine.schedulePercussion).toHaveBeenLastCalledWith(

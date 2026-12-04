@@ -1,3 +1,4 @@
+import { requireConcertAHz } from '@feelmyrythm/audio';
 import type { PracticeLoop, TempoMap } from '@feelmyrythm/core';
 import {
   restoreScore,
@@ -73,6 +74,7 @@ export interface PracticeVersion extends PracticeVersionSummary {
   withCountIn: boolean;
   withBeatClicks?: boolean;
   practiceSpeedPercent?: number;
+  concertAHz?: number;
   practiceLoop?: PracticeLoop;
 }
 
@@ -541,6 +543,7 @@ export const localDb = {
       const { accompaniment, ...metadata } = version;
       const record: StoredPracticeVersion = {
         ...metadata,
+        concertAHz: requireConcertAHz(metadata.concertAHz),
         ...(accompaniment ? { accompaniment: await storeCompanion(accompaniment, bytes) } : {}),
       };
       const tx = db.transaction(

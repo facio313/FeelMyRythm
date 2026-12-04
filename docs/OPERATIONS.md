@@ -216,6 +216,8 @@ corepack pnpm test:e2e:webkit
 
 Vite 기본 주소는 `http://127.0.0.1:5173/feelmyrythm/`이다. 웹 router basename도 마지막 `/`를 보존하므로 메뉴에서 홈으로 돌아온 뒤 새로고침해도 정상 앱이 열린다. 모바일 검토는 iframe으로 감싸지 않고 앱 주소를 직접 연 뒤 브라우저 viewport를 적용한다. 전체 문서 탐색 후 viewport override가 풀리면 다시 적용한다.
 
+연습 반주 기준음 마이그레이션 `fa51c619d826`은 `e63a7fb2d941` 다음에 실행한다. `shared_practice_versions.concert_a_hz`를 정수로 추가한다. 기존 행과 값을 생략하는 이전 앱의 요청에는 이행 전과 같은 440 Hz가 적용된다. 악보 파일과 반주 XML은 그대로 사용할 수 있다.
+
 그룹 악보 분류 마이그레이션 `e63a7fb2d941`은 `d7c2e91a8b54` 뒤에 nullable `kind`·`instrument` 두 열을 추가한다. 기존 버전은 NULL로 보존해 저장 당시 정보의 유실 여부를 구분한다. 새 버전은 생성 시 두 값을 기록하며 악기 미지정은 빈 문자열이다. 기존 악보·버전의 데이터 수정이나 파일 재처리는 필요하지 않다.
 
 구간 연습 마이그레이션 `c1389aec54d7`는 공유 버전 테이블에 nullable JSON을 추가한다. 기존 버전의 NULL은 범위가 지정되지 않은 전체 악보를 뜻한다. 로컬 개인 버전은 기존 IndexedDB 객체에 선택 필드만 저장한다.

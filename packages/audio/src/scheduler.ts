@@ -1,3 +1,4 @@
+import { requireConcertAHz } from './concertPitch.js';
 import {
   canCancelScheduledAudio,
   canScheduleAudioBatch,
@@ -39,6 +40,7 @@ interface PendingTone {
   readonly midi: number;
   readonly velocity?: number;
   readonly percussionOffset?: number;
+  readonly concertAHz?: number;
 }
 
 /** Structurally compatible with packages/core PerformanceTimeline. */
@@ -47,6 +49,8 @@ export interface PerformanceTimelineLike {
   readonly entries: readonly TimelineMeasureLike[];
   readonly totalDurationSec: number;
   readonly tones?: readonly TimelineTone[];
+  /** Tuning of pitched score voices only. Clicks and drum timbres keep their original pitch. */
+  readonly concertAHz?: number;
   /** When false only count-in cues sound; written beats still drive position. */
   readonly withBeatClicks?: boolean;
 }
@@ -275,7 +279,7 @@ export class LookaheadScheduler {
             tone.percussionOffset + (start - tone.audioTime),
           );
         } else {
-          this.engine.scheduleTone?.(start, duration, tone.midi, tone.velocity);
+          this.engine.scheduleTone?.(start, duration, tone.midi, tone.velocity, tone.concertAHz);
         }
       }
       this.nextTone += 1;
@@ -389,6 +393,7 @@ export class LookaheadScheduler {
   private prepareTones(options: SchedulerStartOptions): PendingTone[] {
     const tones = options.timeline.tones;
     if (!tones?.length) return [];
+    const concertAHz = requireConcertAHz(options.timeline.concertAHz);
     const result: PendingTone[] = [];
     const drumKeys = new Set<number>();
     for (const tone of tones) {
@@ -410,7 +415,7 @@ export class LookaheadScheduler {
           audioTime: options.anchorAudioTime + start - options.anchorTimelineTimeSec,
           durationSec: end - start,
           midi: tone.midi,
-          ...(tone.percussion ? { percussionOffset: start - tone.timeSec } : {}),
+          ...(tone.percussion ? { percussionOffset: start - tone.timeSec } : { concertAHz }),
           ...(tone.velocity === undefined ? {} : { velocity: tone.velocity }),
         });
       }

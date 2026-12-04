@@ -11,6 +11,7 @@ import { Button, Card, StatusBadge } from '@feelmyrythm/ui';
 import { AlertTriangle, Mic, MicOff, Radio, Volume2, VolumeX, Waves } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from 'react';
 import { PageHeader } from '../components/PageHeader';
+import { readTunerA4, tunerA4StorageKey } from '../lib/tunerPreference';
 
 const targetGroups = [
   { label: '기준음', notes: { A4: 69 } },
@@ -101,10 +102,7 @@ function StableTuningMessage({ message }: { message: string }) {
 export function TunerPage() {
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [a4, setA4] = useState(() => {
-    const stored = Number(localStorage.getItem('fmr.tuner.a4') ?? 440);
-    return TUNER_A4_PRESETS.some((preset) => preset === stored) ? stored : 440;
-  });
+  const [a4, setA4] = useState<number>(readTunerA4);
   const [targetId, setTargetId] = useState('auto');
   const [notation, setNotation] = useState(() =>
     notationFor(localStorage.getItem('fmr.tuner.notation')),
@@ -211,7 +209,7 @@ export function TunerPage() {
   const setConcertA = (value: number) => {
     setA4(value);
     setReading(null);
-    localStorage.setItem('fmr.tuner.a4', String(value));
+    localStorage.setItem(tunerA4StorageKey, String(value));
     engineRef.current?.setA4(value);
   };
 

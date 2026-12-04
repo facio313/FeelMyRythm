@@ -37,7 +37,7 @@ const remoteScores = vi.hoisted(() => ({
 }));
 const authState = vi.hoisted(() => ({
   user: null as { id: string } | null,
-  client: { get: vi.fn(), put: vi.fn() },
+  client: { get: vi.fn(), put: vi.fn(), post: vi.fn() },
 }));
 const notify = vi.hoisted(() => vi.fn());
 const useMetronome = vi.hoisted(() => vi.fn());
@@ -63,6 +63,9 @@ vi.mock('@feelmyrythm/ui', async (importOriginal) => {
 });
 
 import { ScoresPage, type ScoresPageProps } from './ScoresPage';
+
+const violaA4 =
+  '<score-partwise><part-list><score-part id="P1"><part-name>Viola</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions></attributes><note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration></note></measure></part></score-partwise>';
 
 const map: TempoMap = {
   id: 'local-map',
@@ -122,6 +125,10 @@ function scoreView(props: ScoresPageProps = {}, path = '/scores/score-1') {
       <Location />
       <Routes>
         <Route path="/scores/:scoreId" element={<ScoresPage {...props} />} />
+        <Route
+          path="/repertoire/:repertoireItemId/scores/:scoreId"
+          element={<ScoresPage {...props} />}
+        />
         <Route path="/session/:roomId" element={<ScoresPage {...props} />} />
         <Route path="/editor/:tempoMapId" element={<h1>템포맵 편집</h1>} />
       </Routes>
@@ -222,11 +229,19 @@ describe('score playback ownership and tempo map connections', () => {
 
   it.each([
     { metadata: {}, kind: '버전에 기록되지 않음', instrument: '버전에 기록되지 않음' },
-    { metadata: { kind: 'full', instrument: 'Violin' }, kind: '총보', instrument: 'Violin' },
+    {
+      metadata: { kind: 'full', instrument: 'Violin', concertAHz: 443 },
+      kind: '총보',
+      instrument: 'Violin',
+    },
     { metadata: { kind: 'part', instrument: '' }, kind: '파트보', instrument: '' },
   ])(
     'restores the shared mapping and its recorded score metadata ($kind)',
     async ({ metadata, kind, instrument }) => {
+      vi.stubGlobal('Blob', NodeBlob);
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => (key === 'fmr.tuner.a4' ? '442' : null),
+      });
       authState.user = { id: 'player' };
       const record = {
         id: 'score-1',
@@ -266,7 +281,14 @@ describe('score playback ownership and tempo map connections', () => {
             tempoMapRevision: 3,
             startMeasure: 1,
             withCountIn: true,
-            selectedPartIds: [],
+            approvedJobId: 'approved',
+            selectedPartIds: ['P1'],
+            accompaniment: {
+              jobId: 'approved',
+              sourceKind: 'file',
+              fileName: 'part.xml',
+              musicXml: violaA4,
+            },
             measureMap: saved,
           };
         if (url.includes('/tempomap/')) return { data: map, revision: 3, repertoireId: 'song' };
@@ -277,8 +299,119 @@ describe('score playback ownership and tempo map connections', () => {
       expect(screen.getByLabelText('악기', { exact: true })).toHaveValue(instrument);
       expect(screen.getByLabelText('악보 종류')).toHaveDisplayValue(kind);
       expect(screen.getByLabelText('악보 종류')).toBeDisabled();
+      expect(
+        screen.getByText(`반주 기준음 · A4 ${metadata.concertAHz ?? 440} Hz`),
+      ).toBeInTheDocument();
+      expect(screen.queryByLabelText('반주 A4 기준음')).toBeNull();
     },
   );
+
+  it('posts the selected A4 into a shared version and reopens that frozen reference independently of the tuner', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === 'fmr.tuner.a4' ? '442' : null),
+    });
+    authState.user = { id: 'player' };
+    const record = {
+      id: 'score-1',
+      repertoireId: 'song',
+      kind: 'part',
+      instrument: 'Viola',
+      filename: 'part.png',
+      contentType: 'image/png',
+      sizeBytes: 5,
+      uploadStatus: 'ready',
+      createdAt: 'now',
+      updatedAt: 'now',
+    };
+    const notes = {
+      jobId: 'approved',
+      sourceKind: 'file',
+      fileName: 'viola.musicxml',
+      musicXml: violaA4,
+    };
+    remoteScores.getScore.mockResolvedValue(record);
+    remoteScores.listScores.mockResolvedValue([record]);
+    const version = {
+      id: 'take',
+      name: '비올라 판본',
+      scoreId: record.id,
+      kind: 'part',
+      instrument: 'Viola',
+      startMeasure: 1,
+      withCountIn: true,
+      selectedPartIds: ['P1'],
+      tempoMapRevision: 3,
+      approvedJobId: 'approved',
+      practiceSpeedPercent: 100,
+    };
+    let savedA4: number | undefined;
+    authState.client.post.mockImplementation(async (_url: string, data: { concertAHz: number }) => {
+      savedA4 = data.concertAHz;
+      return { ...version, concertAHz: savedA4 };
+    });
+    authState.client.get.mockImplementation(async (url: string) => {
+      if (url.endsWith('/access')) return { role: 'leader' };
+      if (url.includes('/tempomap')) return { data: map, revision: 3, repertoireId: 'song' };
+      if (url.endsWith('/accompaniment/status'))
+        return { draftJobId: null, approvedJobId: 'approved' };
+      if (url.endsWith('/accompaniment')) return notes;
+      if (url.endsWith('/practice-versions/take'))
+        return { ...version, concertAHz: savedA4, accompaniment: notes };
+      if (url.endsWith('/practice-versions'))
+        return savedA4 ? [{ ...version, concertAHz: savedA4 }] : [];
+      return null;
+    });
+    render(scoreView({ repertoireItemId: 'song' }));
+    fireEvent.click(await screen.findByText('그룹 반주', { exact: true }));
+    await screen.findByText('공유 반주 파일 · viola.musicxml');
+    fireEvent.click(screen.getByText('반주 파트 · 클릭만'));
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Viola' }));
+    fireEvent.click(await screen.findByText('반주 기준음 · A4 442 Hz'));
+    const select = screen.getByLabelText('반주 A4 기준음');
+    fireEvent.change(select, { target: { value: '430' } });
+    let finish: (() => void) | undefined;
+    vi.mocked(controller.start).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '이 마디부터 재생' }));
+    await waitFor(() => expect(select).toBeDisabled());
+    expect(controller.start).toHaveBeenCalledWith(
+      1,
+      1,
+      true,
+      expect.objectContaining({ concertAHz: 430 }),
+      100,
+      undefined,
+    );
+    await act(async () => finish!());
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(screen.getByText('그룹 연습 버전', { exact: true }));
+    fireEvent.change(screen.getByLabelText('그룹 연습 버전 이름'), {
+      target: { value: version.name },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '그룹에 버전 저장' }));
+    await waitFor(() =>
+      expect(authState.client.post).toHaveBeenCalledWith(
+        '/scores/score-1/practice-versions',
+        expect.objectContaining({
+          concertAHz: 430,
+          approvedJobId: 'approved',
+          selectedPartIds: ['P1'],
+        }),
+      ),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: version.name }));
+    await screen.findByText('그룹 연습 버전 · ' + version.name);
+    expect(await screen.findByText('반주 기준음 · A4 430 Hz')).toBeInTheDocument();
+    expect(screen.queryByLabelText('반주 A4 기준음')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '이 마디부터 재생' }));
+    await waitFor(() => expect(controller.start).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(controller.start).mock.lastCall?.[3]?.concertAHz).toBe(430);
+  });
 
   it('keeps the session route, pinned revision, and audio owner while changing scores and following transport', async () => {
     authState.user = { id: 'player' };

@@ -92,6 +92,9 @@ test('opens a compressed duet, seeks a written measure and schedules only the ch
 test('restores a named PDF practice version with its part, tempo map, pickup setting and companion after unlinking', async ({
   page,
 }) => {
+  await observeScheduledAudio(page);
+  await page.goto('/feelmyrythm/tuner');
+  await page.getByRole('radio', { name: '442', exact: true }).click();
   await page.goto('/feelmyrythm/scores');
   await page
     .getByLabel('가져올 악보 파일')
@@ -105,6 +108,9 @@ test('restores a named PDF practice version with its part, tempo map, pickup set
   await expect(page.getByText('반주와 박자표를 함께 연결했습니다.')).toBeVisible();
   await page.getByText('반주 파트 · 클릭만').click();
   await page.getByRole('checkbox', { name: 'Piano', exact: true }).check();
+  await page.getByText('반주 기준음 · A4 442 Hz', { exact: true }).click();
+  await page.getByLabel('반주 A4 기준음').selectOption('415');
+  expect(await page.evaluate(() => localStorage.getItem('fmr.tuner.a4'))).toBe('442');
   const currentMeasure = page.getByLabel('현재 마디', { exact: true });
   const tools = page.getByRole('button', { name: '악보 도구', exact: true });
   const compactTools = await tools.isVisible();
@@ -154,6 +160,9 @@ test('restores a named PDF practice version with its part, tempo map, pickup set
   await tagTabs.getByRole('tab', { name: '#리허설' }).click();
   await page.getByRole('button', { name: '목요일 듀엣 버전 열기' }).click();
   await expect(page.getByText('연습 버전 · 목요일 듀엣')).toBeVisible();
+  await page.getByText('반주 기준음 · A4 415 Hz', { exact: true }).click();
+  await expect(page.getByText('이 연습 버전에 저장한 기준음입니다.')).toBeVisible();
+  await expect(page.getByLabel('반주 A4 기준음')).toHaveCount(0);
   await expect(page.getByText('연습 속도 · 65%', { exact: true })).toBeVisible();
   await expect(page.getByText('원곡 150 BPM · 65% · 재생 97.5 BPM · 2/4')).toBeVisible();
   await expect(page.getByLabel('현재 마디', { exact: true })).toHaveValue('3');
@@ -163,6 +172,22 @@ test('restores a named PDF practice version with its part, tempo map, pickup set
   await expect(canvas).toBeVisible();
   await page.getByRole('button', { name: '이 마디부터 재생' }).click();
   await expect(page.getByRole('button', { name: '악보 재생 정지' })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.scoreTestTones[0]?.frequency)).toBe(415);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const tap = window.scoreTestOutput;
+        if (!tap) return false;
+        const bins = new Float32Array(tap.frequencyBinCount);
+        tap.getFloatFrequencyData(bins);
+        const peak = Math.max(...bins);
+        return (
+          peak > -70 &&
+          Math.abs((bins.indexOf(peak) * tap.context.sampleRate) / tap.fftSize - 415) < 5
+        );
+      }),
+    )
+    .toBe(true);
   await page.getByRole('button', { name: '악보 재생 정지' }).click();
   await page.getByRole('button', { name: '원래 악보 설정으로' }).click();
   await expect(page.getByText('반주 파일 연결', { exact: true })).toBeVisible();

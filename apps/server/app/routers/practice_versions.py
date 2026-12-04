@@ -133,6 +133,7 @@ def create_version(
             tempo_map_revision=tempo.revision,
             start_measure=body.start_measure,
             with_count_in=body.with_count_in,
+            concert_a_hz=body.concert_a_hz,
             practice_speed_percent=body.practice_speed_percent,
             practice_loop=body.practice_loop.model_dump(by_alias=True) if body.practice_loop else None,
             with_beat_clicks=body.with_beat_clicks,

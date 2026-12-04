@@ -581,6 +581,9 @@ export function useMetronome(
             ? {
                 ...timeline,
                 ...(accompaniment.withBeatClicks === false ? { withBeatClicks: false } : {}),
+                ...(accompaniment.concertAHz === undefined
+                  ? {}
+                  : { concertAHz: accompaniment.concertAHz }),
                 tones: scaleScoreTones(
                   buildAccompanimentTones(map, sourceTimeline, accompaniment),
                   practiceSpeed.current,
@@ -758,6 +761,9 @@ export function useMetronome(
           ? {
               ...timeline,
               ...(accompaniment.withBeatClicks === false ? { withBeatClicks: false } : {}),
+              ...(accompaniment.concertAHz === undefined
+                ? {}
+                : { concertAHz: accompaniment.concertAHz }),
               tones: scaleScoreTones(
                 buildAccompanimentTones(map, practiceTimeline, accompaniment, sourceAnchor),
                 percent,

@@ -2,6 +2,9 @@ import { AnnotatedPdfExport } from '../components/AnnotatedPdfExport';
 import { OmrMovementDownload } from '../components/OmrMovementDownload';
 import { penPoints, projectMeasureAnnotations } from '../lib/scoreAnnotations';
 import { ScorePracticeSpeed } from '../components/ScorePracticeSpeed';
+import { ScoreConcertPitch } from '../components/ScoreConcertPitch';
+import { requireConcertAHz, type ConcertAPreset } from '@feelmyrythm/audio';
+import { readTunerA4 } from '../lib/tunerPreference';
 import { ScorePracticeLoop } from '../components/ScorePracticeLoop';
 import { ORIGINAL_SPEED, practiceSpeedRatio } from '../lib/scorePracticeSpeed';
 import { PracticeLibrary } from '../components/PracticeLibrary';
@@ -187,6 +190,7 @@ function localPracticeMarkers(repertoireItemId: string, scoreId: string): Practi
   }
 }
 
+const noAccompanimentParts: MusicXmlPart[] = [];
 const MUSIC_XML_MIME = 'application/vnd.recordare.musicxml+xml';
 
 async function scoreContentType(file: File): Promise<string> {
@@ -505,6 +509,7 @@ function ScoresPageContent({
       throw new Error('이 악보의 연습 버전을 찾지 못했습니다.');
     assertValidTempoMap(version.tempoMap);
     practiceSpeedRatio(version.practiceSpeedPercent ?? ORIGINAL_SPEED);
+    const concertAHz = requireConcertAHz(version.concertAHz);
     if (version.practiceLoop)
       expandTimeline(version.tempoMap, { practiceLoop: version.practiceLoop });
     const blob = versionSource.mimeType.includes('musicxml')
@@ -522,7 +527,7 @@ function ScoresPageContent({
     if (repertoireItemId && !withdrawn && parts.length !== version.selectedPartIds.length) {
       throw new Error('저장한 반주 파트를 원본에서 찾지 못했습니다.');
     }
-    return { version, parts, withdrawn };
+    return { version, parts, withdrawn, concertAHz };
   }, [requestedVersionId, versionSource, client, repertoireItemId, remoteMode, user?.id]);
   const practiceVersion = practice.data?.version;
   const versionKind =
@@ -542,6 +547,33 @@ function ScoresPageContent({
       ? practiceVersion.recognizedReview
       : undefined;
   const locationKey = useLocation().key;
+  const deviceA4 = useMemo(
+    () => (!embedded && versionSource && !requestedVersionId ? readTunerA4() : 440),
+    [embedded, versionSource, requestedVersionId],
+  );
+  const [startingScoreAudio, setStartingScoreAudio] = useState<{
+    locationKey: string;
+    score: Blob;
+  }>();
+  const accompanimentBusy =
+    metronome.playing ||
+    Boolean(
+      startingScoreAudio &&
+      startingScoreAudio.locationKey === locationKey &&
+      startingScoreAudio.score === versionSource?.blob,
+    );
+  const [tuningChoice, setTuningChoice] = useState<{
+    locationKey: string;
+    score: Blob;
+    hz: ConcertAPreset;
+  }>();
+  const concertAHz = requestedVersionId
+    ? (practice.data?.concertAHz ?? 440)
+    : tuningChoice &&
+        tuningChoice.locationKey === locationKey &&
+        tuningChoice.score === versionSource?.blob
+      ? tuningChoice.hz
+      : deviceA4;
   const [speedChoice, setSpeedChoice] = useState<{
     locationKey: string;
     scoreId: string;
@@ -600,7 +632,16 @@ function ScoresPageContent({
     (accompanimentSelection.versionId ?? null) === requestedVersionId &&
     (remoteMode || accompanimentSelection.blob === accompanimentBlob)
       ? accompanimentSelection.parts
-      : (practice.data?.parts ?? []);
+      : (practice.data?.parts ?? noAccompanimentParts);
+  const hasPitchedNotes = useMemo(
+    () =>
+      accompanimentParts.some((part) =>
+        part.measures.some((measure) =>
+          measure.notes.some((note) => !note.percussion && note.velocity !== 0),
+        ),
+      ),
+    [accompanimentParts],
+  );
   const [beatClickChoice, setBeatClickChoice] = useState<{
     locationKey: string;
     scoreId: string;
@@ -2406,22 +2447,30 @@ function ScoresPageContent({
     }
   };
 
-  const startScorePlayback = (measure: number, countIn: boolean) => {
+  const startScorePlayback = async (measure: number, countIn: boolean) => {
+    if (!localController || !selected) return;
     const accompaniment = accompanimentParts.length
       ? {
           parts: accompanimentParts,
+          ...(hasPitchedNotes && concertAHz !== 440 ? { concertAHz } : {}),
           measureNumberOffset: measureMap?.measureNumberOffset ?? 0,
           ...(withBeatClicks ? {} : { withBeatClicks: false }),
         }
       : undefined;
-    return localController?.start(
-      measure,
-      1,
-      countIn,
-      accompaniment,
-      practiceSpeedPercent,
-      practiceLoop,
-    );
+    const request = { locationKey, score: selected.blob };
+    setStartingScoreAudio(request);
+    try {
+      await localController.start(
+        measure,
+        1,
+        countIn,
+        accompaniment,
+        practiceSpeedPercent,
+        practiceLoop,
+      );
+    } finally {
+      setStartingScoreAudio((current) => (current === request ? undefined : current));
+    }
   };
 
   function resumeFollowing(measure: number) {
@@ -3071,6 +3120,7 @@ function ScoresPageContent({
             withCountIn,
             withBeatClicks,
             practiceSpeedPercent,
+            concertAHz,
             selectedPartIds: accompanimentParts.map((part) => part.id),
             selectedPartNames: Object.fromEntries(
               accompanimentParts
@@ -3121,6 +3171,7 @@ function ScoresPageContent({
               withCountIn,
               withBeatClicks,
               practiceSpeedPercent,
+              concertAHz,
               selectedPartIds: accompanimentParts.map((part) => part.id),
               partNames: [...new Set(accompanimentParts.map((part) => part.name))],
               ...(measureMap ? { measureMap } : {}),
@@ -3150,11 +3201,19 @@ function ScoresPageContent({
       ) : null}
       {!embedded && selected && accompanimentParts.length > 0 ? (
         <div className="score-accompaniment">
+          {hasPitchedNotes && (
+            <ScoreConcertPitch
+              hz={concertAHz}
+              playing={accompanimentBusy}
+              fixed={Boolean(requestedVersionId)}
+              onChange={(hz) => setTuningChoice({ locationKey, score: selected.blob, hz })}
+            />
+          )}
           <label>
             <input
               type="checkbox"
               checked={withBeatClicks}
-              disabled={metronome.playing}
+              disabled={accompanimentBusy}
               onChange={(event) =>
                 setBeatClickChoice({
                   locationKey,
@@ -3175,7 +3234,7 @@ function ScoresPageContent({
           blob={accompanimentBlob}
           useOmrReleases={Boolean(recognizedReview?.trimmed)}
           selectedParts={accompanimentParts}
-          playing={metronome.playing}
+          playing={accompanimentBusy}
           onChange={(parts) =>
             setAccompanimentSelection({
               sourceScore: selected.blob,
@@ -3203,7 +3262,7 @@ function ScoresPageContent({
           tempoMapUnconfirmed={playbackNotice ? playbackNotice.tone !== 'empty' : !playbackReady}
           {...(practiceLoop ? { practiceLoop } : {})}
           canManage={canManageScores}
-          playing={metronome.playing}
+          playing={accompanimentBusy}
           reviewLocation={{
             ...(playbackReady ? { map: playbackMap } : {}),
             offset: measureMap?.measureNumberOffset ?? 0,

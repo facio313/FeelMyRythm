@@ -1,10 +1,14 @@
+import { requireConcertAHz } from '@feelmyrythm/audio';
 import { assertValidTempoMap } from '@feelmyrythm/core';
 import type { components } from '@feelmyrythm/protocol';
 import type { ApiClient } from './api';
 import { measureMapFromRecord } from './scoreApi';
 
 export type SharedPracticeSummary = components['schemas']['SharedPracticeVersionSummary'];
-export type SharedPracticeCreate = components['schemas']['SharedPracticeVersionCreate'];
+type GeneratedPracticeCreate = components['schemas']['SharedPracticeVersionCreate'];
+export type SharedPracticeCreate = Omit<GeneratedPracticeCreate, 'concertAHz'> & {
+  concertAHz?: GeneratedPracticeCreate['concertAHz'];
+};
 
 export function sharedPracticePath(scoreId: string, versionId?: string) {
   const base = '/scores/' + encodeURIComponent(scoreId) + '/practice-versions';
@@ -46,6 +50,7 @@ export async function loadSharedPractice(
     withCountIn: detail.withCountIn,
     withBeatClicks: detail.withBeatClicks ?? true,
     practiceSpeedPercent: detail.practiceSpeedPercent,
+    concertAHz: requireConcertAHz(detail.concertAHz),
     ...(detail.practiceLoop ? { practiceLoop: detail.practiceLoop } : {}),
     tempoMap: { ...map, repertoireItemId: repertoireId, revision: revision.revision },
     accompanimentWithdrawn: Boolean(detail.approvedJobId && !notes),

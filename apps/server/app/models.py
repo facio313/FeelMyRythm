@@ -328,6 +328,7 @@ class SharedPracticeVersion(Base):
     tempo_map_revision: Mapped[int] = mapped_column(Integer)
     start_measure: Mapped[int] = mapped_column(Integer)
     with_count_in: Mapped[bool] = mapped_column(Boolean)
+    concert_a_hz: Mapped[int] = mapped_column(Integer, default=440, server_default="440")
     practice_speed_percent: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
     practice_loop: Mapped[dict[str, int] | None] = mapped_column(JSON(none_as_null=True))
     with_beat_clicks: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())

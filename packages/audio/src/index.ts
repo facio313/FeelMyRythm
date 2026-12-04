@@ -1,3 +1,4 @@
+export { requireConcertAHz, type ConcertAPreset } from './concertPitch.js';
 export * from './clockMapping.js';
 export * from './engine.js';
 export * from './ensembleClock.js';

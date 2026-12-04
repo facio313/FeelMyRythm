@@ -138,6 +138,31 @@ describe('WebAudioEngine', () => {
     },
   );
 
+  it('tunes pitched voices to the chosen concert A and keeps the legacy default', async () => {
+    const context = new FakeAudioContext();
+    const played: number[] = [];
+    Object.assign(context, {
+      createOscillator() {
+        const oscillator = Object.assign(new FakeBufferSource(), {
+          frequency: { value: 0 },
+          type: '',
+        });
+        oscillator.start = () => {
+          played.push(oscillator.frequency.value);
+        };
+        return oscillator;
+      },
+    });
+    const engine = new WebAudioEngine({ context: context as unknown as AudioContext });
+    await engine.start();
+    engine.scheduleTone(5, 0.5, 69);
+    engine.scheduleTone(5, 0.5, 69, 90, 415);
+    engine.scheduleTone(5, 0.5, 81, 90, 443);
+    expect(() => engine.scheduleTone(5, 0.5, 69, 90, 441)).toThrow(RangeError);
+    expect(played).toEqual([440, 415, 886]);
+    await engine.dispose();
+  });
+
   it('prepares only selected GM hits, reuses their finite decays and releases stopped or cancelled nodes', async () => {
     const keys = [
       35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 59,

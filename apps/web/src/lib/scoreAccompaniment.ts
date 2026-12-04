@@ -10,6 +10,7 @@ export interface ScoreAccompaniment {
   parts: MusicXmlAccompaniment['parts'];
   measureNumberOffset: number;
   withBeatClicks?: boolean;
+  concertAHz?: number;
 }
 
 interface SoundingNote {

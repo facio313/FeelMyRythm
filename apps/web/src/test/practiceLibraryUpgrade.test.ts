@@ -102,9 +102,23 @@ it.each([3, 4])(
       withCountIn: false,
     };
     await localDb.createPracticeVersion(snapshot);
+    const raw = await openDB('feelmyrythm');
+    try {
+      // Existing versions on disk predate the tuning field.
+      await raw.put('practiceVersions', snapshot);
+    } finally {
+      raw.close();
+    }
+    await expect(
+      localDb.createPracticeVersion({ ...snapshot, id: 'invalid-tuning', concertAHz: 441 }),
+    ).rejects.toThrow('반주 기준음');
     const labels = { name: 'First rehearsal', group: 'Quartet', tags: ['slow'] };
     await localDb.organizePracticeVersion(snapshot.id, labels);
-    expect(await localDb.getPracticeVersion(snapshot.id)).toEqual({ ...snapshot, ...labels });
+    expect(await localDb.getPracticeVersion(snapshot.id)).toEqual({
+      ...snapshot,
+      ...labels,
+      concertAHz: 440,
+    });
     expect(await localDb.listPracticeVersions()).toMatchObject([{ id: snapshot.id, ...labels }]);
     await localDb.deleteScore(score.id);
     expect(await localDb.listPracticeVersions()).toEqual([]);
