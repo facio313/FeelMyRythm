@@ -4,7 +4,7 @@ import type { TempoMap } from '@feelmyrythm/core';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RoomSnapshot } from '../lib/roomClient';
-import type { MetronomeController } from '../lib/useMetronome';
+import type { MetronomeController, useMetronome } from '../lib/useMetronome';
 import type { ScoresPageProps } from './ScoresPage';
 
 const authState = vi.hoisted(() => ({
@@ -41,7 +41,9 @@ const metronome = vi.hoisted(() => ({
   stop: vi.fn(),
   setVolume: vi.fn(),
 }));
-const metronomeHook = vi.hoisted(() => vi.fn());
+const metronomeHook = vi.hoisted(() =>
+  vi.fn<(...args: Parameters<typeof useMetronome>) => typeof metronome>(),
+);
 const scoreBoundary = vi.hoisted(() => vi.fn());
 const notify = vi.hoisted(() => vi.fn());
 const roomState = vi.hoisted(() => ({
@@ -530,7 +532,7 @@ describe('session device status', () => {
         }),
       );
     });
-    expect(metronomeHook).toHaveBeenLastCalledWith(fixedTempoMap);
+    expect(metronomeHook.mock.lastCall?.[0]).toEqual(fixedTempoMap);
     expect(screen.getByLabelText('세션 악보')).toHaveTextContent('고정 악보 r2');
     expect(authState.client.get.mock.calls.map(([path]) => path)).toEqual([
       '/rooms/room-1',
@@ -624,6 +626,41 @@ describe('session device status', () => {
       ),
     );
   });
+
+  it.each(['member', 'leader'] as const)(
+    'rejoins the existing transport after a local %s audio interruption',
+    async (role) => {
+      const snapshot = joinedSnapshot(role);
+      snapshot.transport = {
+        ...snapshot.transport!,
+        status: 'playing',
+        anchor: { measure: 2, pass: 1 },
+        serverStartTime: 500_000,
+      };
+      await renderJoinedSession(snapshot);
+      fireEvent.click(screen.getByRole('button', { name: '소리 켜고 합류' }));
+      await waitFor(() => expect(metronome.startSynchronized).toHaveBeenCalledOnce());
+      metronome.playing = true;
+      act(() => roomState.listener?.({ ...snapshot }));
+      const interrupt = metronomeHook.mock.lastCall?.[2];
+      if (!interrupt) throw new Error('The session did not subscribe to audio interruptions.');
+      act(() => {
+        metronome.playing = false;
+        interrupt();
+      });
+      const rejoin = await screen.findByRole('button', { name: '소리 켜고 합류' });
+      expect(roomClient.stop).not.toHaveBeenCalled();
+      expect(metronome.startSynchronized).toHaveBeenCalledTimes(1);
+      fireEvent.click(rejoin);
+      await waitFor(() => expect(metronome.startSynchronized).toHaveBeenCalledTimes(2));
+      expect(metronome.startSynchronized.mock.lastCall?.[0]).toMatchObject({
+        measure: 2,
+        pass: 1,
+        serverStartTimeMs: 500_000,
+      });
+      expect(roomClient.start).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([0, 12])(
     'waits for the late participant audio gesture before scheduling transport at %dms offset',

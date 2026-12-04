@@ -33,7 +33,14 @@ const MAX_OUTPUT_WAIT_MS = 144;
 
 /** Web Audio clicks and selected foreground score voices share one output clock and master gain. */
 export class WebAudioEngine implements AudioEngine {
+  onInterrupted: (() => void) | null = null;
   private context: AudioContext | null;
+  private readonly handleStateChange = () => {
+    const state = this.context?.state;
+    if (this.started && this.onInterrupted && (state === 'interrupted' || state === 'suspended')) {
+      this.onInterrupted();
+    }
+  };
   private readonly ownsContext: boolean;
   private readonly contextFactory: () => AudioContext;
   private readonly configuredSamples: Partial<Record<ClickKind, ClickSampleSource>>;
@@ -71,7 +78,7 @@ export class WebAudioEngine implements AudioEngine {
       throw new AudioEnvironmentError('audio-context-closed', 'The Web Audio context is closed.');
     }
 
-    if (context.state === 'suspended') {
+    if (context.state === 'suspended' || (this.onInterrupted && context.state === 'interrupted')) {
       this.resumedAtMs = performance.now();
       await context.resume();
     }
@@ -82,6 +89,8 @@ export class WebAudioEngine implements AudioEngine {
       throw error;
     });
     await this.preparePromise;
+    if (this.onInterrupted && context.state !== 'running')
+      throw new Error('The audio output is still interrupted.');
     this.started = true;
   }
 
@@ -325,6 +334,7 @@ export class WebAudioEngine implements AudioEngine {
     this.stop();
     await this.lifecyclePromise;
     const context = this.context;
+    context?.removeEventListener('statechange', this.handleStateChange);
     this.context = null;
     this.gain?.disconnect();
     this.gain = null;
@@ -337,6 +347,7 @@ export class WebAudioEngine implements AudioEngine {
 
   private ensureContext(): AudioContext {
     this.context ??= this.contextFactory();
+    if (this.onInterrupted) this.context.addEventListener('statechange', this.handleStateChange);
     return this.context;
   }
 

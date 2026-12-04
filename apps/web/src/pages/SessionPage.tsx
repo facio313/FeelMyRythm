@@ -248,10 +248,14 @@ export function SessionPage() {
     [workspace.data],
   );
   const repertoireId = selectedRepertoireId || availableRepertoire[0]?.id || '';
-  const metronome = useMetronome(tempoMap);
+  const scheduledStartRef = useRef<number | undefined>(undefined);
+  const handleAudioInterruption = useCallback(() => {
+    scheduledStartRef.current = undefined;
+    setAudioPrepared(false);
+  }, []);
+  const metronome = useMetronome(tempoMap, 'settings', handleAudioInterruption);
   const { playing, prepareAudio, startSynchronized, stop: stopMetronome } = metronome;
   const timeline = useMemo(() => expandTimeline(tempoMap), [tempoMap]);
-  const scheduledStartRef = useRef<number | undefined>(undefined);
   const previousLocalPlayingRef = useRef(playing);
   const hasAuthSession = Boolean(user && tokens);
   const roomAuthRefreshRef = useRef<{ roomId: string | undefined; attempted: boolean }>({
@@ -515,6 +519,7 @@ export function SessionPage() {
     const wasPlaying = previousLocalPlayingRef.current;
     previousLocalPlayingRef.current = playing;
     if (
+      audioPrepared &&
       shouldStopRoomAfterLocalEnd({
         wasPlaying,
         playing,
@@ -525,7 +530,7 @@ export function SessionPage() {
     ) {
       sendStop();
     }
-  }, [canControl, playing, sendStop, snapshot.connectionState, transport?.status]);
+  }, [audioPrepared, canControl, playing, sendStop, snapshot.connectionState, transport?.status]);
 
   useEffect(() => {
     if (

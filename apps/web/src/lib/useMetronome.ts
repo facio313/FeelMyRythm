@@ -343,6 +343,7 @@ function roomOutputFrameDeadline(
 export function useMetronome(
   map: TempoMap,
   countInSource: 'settings' | 'score' = 'settings',
+  onAudioInterrupted?: () => void,
 ): MetronomeController {
   const sourceTimeline = useMemo(() => expandTimeline(map), [map]);
   const timelineRef = useRef(sourceTimeline);
@@ -456,8 +457,7 @@ export function useMetronome(
 
   const bindExternalStop = useCallback(
     (engine: ManagedAudioEngine) => {
-      if (!('onStopped' in engine)) return;
-      engine.onStopped = () => {
+      const handleStop = () => {
         if (engineRef.current !== engine) return;
         startRequestRef.current += 1;
         audioRequestedRef.current = false;
@@ -466,12 +466,22 @@ export function useMetronome(
         setPlaying(false);
         releasePlaybackPower();
       };
+      if ('onStopped' in engine) engine.onStopped = handleStop;
+      if (onAudioInterrupted && 'onInterrupted' in engine) {
+        engine.onInterrupted = () => {
+          if (engineRef.current !== engine || !audioRequestedRef.current) return;
+          onAudioInterrupted();
+          if (!transportRef.current) engine.stop();
+          handleStop();
+        };
+      }
     },
-    [clearDisplayPhase, releasePlaybackPower],
+    [clearDisplayPhase, onAudioInterrupted, releasePlaybackPower],
   );
 
   const retireAudioEngine = useCallback((engine: ManagedAudioEngine) => {
     if ('onStopped' in engine) engine.onStopped = null;
+    if ('onInterrupted' in engine) engine.onInterrupted = null;
     const pending = engineStartRef.current;
     const previous = pending?.engine === engine ? pending.promise : engineRetirementRef.current;
     const dispose = () => engine.dispose();

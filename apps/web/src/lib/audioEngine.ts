@@ -3,6 +3,7 @@ import { nativeBridge } from '@feelmyrythm/mobile';
 
 export interface ManagedAudioEngine extends CancellableAudioEngine {
   onStopped?: (() => void) | null;
+  onInterrupted?: (() => void) | null;
   setVolume(volume: number): void;
   dispose(): Promise<void>;
   scheduleClick(atAudioTime: number, kind: ClickKind): void;

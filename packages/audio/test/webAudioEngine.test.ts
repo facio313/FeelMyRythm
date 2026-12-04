@@ -51,7 +51,7 @@ class FakeBufferSource {
   }
 }
 
-class FakeAudioContext {
+class FakeAudioContext extends EventTarget {
   state: AudioContextState = 'suspended';
   currentTime = 4;
   sampleRate = 48_000;
@@ -117,6 +117,27 @@ class FakeAudioContext {
 }
 
 describe('WebAudioEngine', () => {
+  it.each(['suspended', 'interrupted'] as const)(
+    'notifies the room when active output becomes %s, but ignores intentional stopping',
+    async (state) => {
+      const context = new FakeAudioContext();
+      const engine = new WebAudioEngine({ context: context as unknown as AudioContext });
+      engine.onInterrupted = vi.fn(() => engine.stop());
+      await engine.start();
+      engine.scheduleClick(6, 'downbeat');
+      context.state = state;
+      context.dispatchEvent(new Event('statechange'));
+      expect(engine.onInterrupted).toHaveBeenCalledOnce();
+      expect(context.sources[0]?.stopped).toBe(true);
+      await engine.start();
+      expect(context.state).toBe('running');
+      engine.stop();
+      await engine.dispose();
+      context.dispatchEvent(new Event('statechange'));
+      expect(engine.onInterrupted).toHaveBeenCalledOnce();
+    },
+  );
+
   it('prepares only selected GM hits, reuses their finite decays and releases stopped or cancelled nodes', async () => {
     const keys = [
       35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 59,
