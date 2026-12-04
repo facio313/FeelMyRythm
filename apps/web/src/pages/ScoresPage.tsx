@@ -522,6 +522,18 @@ function ScoresPageContent({
     return { version, parts, withdrawn };
   }, [requestedVersionId, versionSource, client, repertoireItemId, remoteMode, user?.id]);
   const practiceVersion = practice.data?.version;
+  const versionKind =
+    practiceVersion && 'kind' in practiceVersion ? practiceVersion.kind : undefined;
+  const versionInstrument =
+    practiceVersion && 'instrument' in practiceVersion ? practiceVersion.instrument : undefined;
+  const versionOffset = practiceVersion
+    ? (practiceVersion.measureMap?.measureNumberOffset ?? 0)
+    : '';
+  const missingMetadata = practiceVersion
+    ? '버전에 기록되지 않음'
+    : practice.error
+      ? '버전 정보 확인 불가'
+      : '버전 불러오는 중…';
   const recognizedReview =
     practiceVersion && 'recognizedReview' in practiceVersion
       ? practiceVersion.recognizedReview
@@ -3689,9 +3701,12 @@ function ScoresPageContent({
                     <select
                       className="fmr-input"
                       disabled={!canManageScores || usingOfflineCache}
-                      value={scoreKind}
+                      value={requestedVersionId ? (versionKind ?? '') : scoreKind}
                       onChange={(event) => setScoreKind(event.target.value as 'full' | 'part')}
                     >
+                      {requestedVersionId && !versionKind ? (
+                        <option value="">{missingMetadata}</option>
+                      ) : null}
                       <option value="full">총보</option>
                       <option value="part">파트보</option>
                     </select>
@@ -3699,8 +3714,14 @@ function ScoresPageContent({
                   <Field
                     label="악기"
                     disabled={!canManageScores || usingOfflineCache}
-                    value={instrument}
-                    placeholder={scoreKind === 'full' ? '총보' : '예: Violin 1'}
+                    value={requestedVersionId ? (versionInstrument ?? missingMetadata) : instrument}
+                    placeholder={
+                      requestedVersionId
+                        ? '악기 미지정'
+                        : scoreKind === 'full'
+                          ? '총보'
+                          : '예: Violin 1'
+                    }
                     onChange={(event) => setInstrument(event.target.value)}
                   />
                   <Field
@@ -3708,7 +3729,7 @@ function ScoresPageContent({
                     hint="악보의 1마디가 곡의 11마디라면 10을 입력합니다."
                     type="number"
                     disabled={!canManageScores || usingOfflineCache}
-                    value={measureNumberOffset}
+                    value={requestedVersionId ? versionOffset : measureNumberOffset}
                     onChange={(event) => setMeasureNumberOffset(Number(event.target.value))}
                   />
                   <Button

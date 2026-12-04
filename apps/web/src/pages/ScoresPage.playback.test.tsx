@@ -23,6 +23,7 @@ const database = vi.hoisted(() => ({
   replaceAnnotations: vi.fn(),
   listTempoMaps: vi.fn(),
   getTempoMap: vi.fn(),
+  getPracticeVersion: vi.fn(),
   getTempoMapForRepertoire: vi.fn(),
   putTempoMap: vi.fn(),
 }));
@@ -176,6 +177,99 @@ describe('score playback ownership and tempo map connections', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    {
+      metadata: { instrument: 'Violin I', kind: 'full' },
+      kind: 'full',
+      instrument: 'Violin I',
+      offset: 2,
+    },
+    { metadata: { instrument: '', kind: 'part' }, kind: 'part', instrument: '', offset: 0 },
+    { metadata: {}, kind: '', instrument: '버전에 기록되지 않음', offset: 0 },
+  ])(
+    'shows the stored local score fields and restores editable source fields after leaving ($instrument)',
+    async ({ metadata, kind, instrument, offset }) => {
+      const sourceMap = { scoreId: 'score-1', measureNumberOffset: 8, regions: [] };
+      database.getMeasureMap.mockResolvedValue(sourceMap);
+      database.getPracticeVersion.mockResolvedValue({
+        id: 'take',
+        scoreId: 'score-1',
+        name: '저장본',
+        tempoMap: map,
+        startMeasure: 1,
+        selectedPartIds: [],
+        ...metadata,
+        ...(offset ? { measureMap: { ...sourceMap, measureNumberOffset: offset } } : {}),
+      });
+      render(scoreView({}, '/scores/score-1?practiceVersion=take'));
+      await screen.findByText('연습 버전 · 저장본');
+      const kindField = screen.getByLabelText('악보 종류');
+      const instrumentField = screen.getByLabelText('악기', { exact: true });
+      const offsetField = screen.getByLabelText(/공통 마디 번호 오프셋/);
+      expect(kindField).toHaveValue(kind);
+      expect(instrumentField).toHaveValue(instrument);
+      expect(offsetField).toHaveValue(offset);
+      expect(instrumentField).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '원래 악보 설정으로' }));
+      await waitFor(() => expect(instrumentField).toBeEnabled());
+      expect(instrumentField).toHaveValue('score-1');
+      expect(kindField).toHaveValue('part');
+      expect(offsetField).toHaveValue(8);
+    },
+  );
+
+  it('shows only the saved shared mapping when the shared version stores no kind or instrument', async () => {
+    authState.user = { id: 'player' };
+    const record = {
+      id: 'score-1',
+      repertoireId: 'song',
+      kind: 'part',
+      instrument: 'Cello',
+      filename: 'photo.png',
+      contentType: 'image/png',
+      sizeBytes: 5,
+      uploadStatus: 'ready',
+      createdAt: 'now',
+      updatedAt: 'now',
+    };
+    remoteScores.getScore.mockResolvedValue(record);
+    remoteScores.listScores.mockResolvedValue([record]);
+    const saved = {
+      id: 'mapping',
+      scoreId: record.id,
+      revision: 1,
+      measureNumberOffset: -2,
+      regions: [],
+      updatedAt: 'now',
+    };
+    remoteScores.getMeasureMap.mockResolvedValue({
+      id: 'new-map',
+      revision: 4,
+      map: { ...saved, measureNumberOffset: 9 },
+    });
+    authState.client.get.mockImplementation(async (url: string) => {
+      if (url.endsWith('/access')) return { role: 'member' };
+      if (url.endsWith('/practice-versions/take'))
+        return {
+          id: 'take',
+          scoreId: record.id,
+          name: '합주',
+          tempoMapRevision: 3,
+          startMeasure: 1,
+          withCountIn: true,
+          selectedPartIds: [],
+          measureMap: saved,
+        };
+      if (url.includes('/tempomap/')) return { data: map, revision: 3, repertoireId: 'song' };
+      return null;
+    });
+    render(scoreView({ repertoireItemId: 'song' }, '/scores/score-1?sharedPractice=take'));
+    await waitFor(() => expect(screen.getByLabelText(/공통 마디 번호 오프셋/)).toHaveValue(-2));
+    expect(screen.getByLabelText('악기', { exact: true })).toHaveValue('버전에 기록되지 않음');
+    expect(screen.getByLabelText('악보 종류')).toHaveDisplayValue('버전에 기록되지 않음');
+    expect(screen.getByLabelText('악보 종류')).toBeDisabled();
   });
 
   it('keeps the session route, pinned revision, and audio owner while changing scores and following transport', async () => {
