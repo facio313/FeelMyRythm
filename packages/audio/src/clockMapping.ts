@@ -1,4 +1,4 @@
-import type { AudioEngine } from './engine.js';
+import type { AudioEngine, AudioOutputTimestamp } from './engine.js';
 import { AudioEnvironmentError, assertFiniteNumber } from './errors.js';
 
 export interface ServerPerformanceMapping {
@@ -84,6 +84,7 @@ export class ServerAudioMapper {
     private readonly serverPerformance: ServerPerformanceMapping,
     private readonly audioPerformance: AudioPerformanceMapper,
     private readonly outputLatencyProvider: () => number = () => 0,
+    private readonly outputTimestamp?: AudioOutputTimestamp,
   ) {}
 
   serverToAudio(serverTimeMs: number): number {
@@ -101,6 +102,13 @@ export class ServerAudioMapper {
   /** Positive calibration means additional audible delay and therefore earlier scheduling. */
   serverToScheduledAudio(serverTimeMs: number, calibrationOffsetSec = 0): number {
     assertFiniteNumber(calibrationOffsetSec, 'calibrationOffsetSec');
+    if (this.outputTimestamp) {
+      // This audio frame already reached the output device at the paired performance time.
+      const elapsedMs =
+        this.serverPerformance.serverToPerformance(serverTimeMs) -
+        this.outputTimestamp.performanceTimeMs;
+      return this.outputTimestamp.audioTimeSec + elapsedMs / 1_000 - calibrationOffsetSec;
+    }
     const outputLatency = this.outputLatencyProvider();
     assertFiniteNumber(outputLatency, 'outputLatency');
     if (outputLatency < 0) throw new RangeError('outputLatency must not be negative');

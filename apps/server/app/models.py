@@ -220,6 +220,18 @@ class OmrDraftJob(TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(String(500))
 
 
+class ScoreAccompaniment(Base):
+    """One review candidate and one approved result per immutable score source."""
+
+    __tablename__ = "score_accompaniments"
+
+    score_id: Mapped[str] = mapped_column(ForeignKey("scores.id", ondelete="CASCADE"), primary_key=True)
+    draft_job_id: Mapped[str] = mapped_column(String(36))
+    draft_xml: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    approved_job_id: Mapped[str | None] = mapped_column(String(36))
+    approved_xml: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+
+
 class Annotation(TimestampMixin, Base):
     __tablename__ = "annotations"
 
@@ -288,3 +300,33 @@ class DeviceCalibration(TimestampMixin, Base):
     device_fingerprint: Mapped[str] = mapped_column(String(255))
     output_label: Mapped[str] = mapped_column(String(255))
     offset_ms: Mapped[float] = mapped_column(Float)
+
+
+class PracticeAccompanimentSource(Base):
+    __tablename__ = "practice_accompaniment_sources"
+    __table_args__ = (UniqueConstraint("score_id", "job_id", name="uq_practice_source_score_job"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    score_id: Mapped[str] = mapped_column(ForeignKey("scores.id", ondelete="CASCADE"))
+    job_id: Mapped[str] = mapped_column(String(36))
+    music_xml: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+
+
+class SharedPracticeVersion(Base):
+    __tablename__ = "shared_practice_versions"
+    __table_args__ = (Index("ix_shared_practice_versions_score_created", "score_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    score_id: Mapped[str] = mapped_column(ForeignKey("scores.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(120))
+    tempo_map_revision: Mapped[int] = mapped_column(Integer)
+    start_measure: Mapped[int] = mapped_column(Integer)
+    with_count_in: Mapped[bool] = mapped_column(Boolean)
+    practice_speed_percent: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
+    selected_part_ids: Mapped[list[str]] = mapped_column(JSON)
+    measure_map: Mapped[dict[str, Any] | None] = mapped_column(JSON, deferred=True)
+    approved_job_id: Mapped[str | None] = mapped_column(String(36))
+    source_id: Mapped[str | None] = mapped_column(
+        ForeignKey("practice_accompaniment_sources.id", ondelete="SET NULL"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

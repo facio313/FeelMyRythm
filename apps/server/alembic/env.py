@@ -12,7 +12,8 @@ from app.db import Base
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
-config.set_main_option("sqlalchemy.url", load_settings().database_url)
+# Alembic's ConfigParser treats percent signs in URL-encoded DSNs as interpolation.
+config.set_main_option("sqlalchemy.url", load_settings().database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
 

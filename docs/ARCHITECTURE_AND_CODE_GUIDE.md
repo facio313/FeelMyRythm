@@ -199,7 +199,7 @@ route의 단일 선언 위치는 [`App.tsx`](../apps/web/src/App.tsx), 실제 �
 | 악보 `/scores/:scoreId?` | [`ScoresPage`](../apps/web/src/pages/ScoresPage.tsx) | sidebar | 하단 기본 | 로컬 사용 가능 |
 | 레퍼토리 악보 `/repertoire/:repertoireItemId/scores/:scoreId?` | `ScoresPage` | 악보 active | 하단 기본 | 해당 레퍼토리 멤버십 |
 | 연습 `/practice/:repertoireItemId?` | [`PracticeRoute`](../apps/web/src/App.tsx) → [`PracticePage`](../apps/web/src/pages/PracticePage.tsx) | sidebar | 하단 기본 | 로컬 사용 가능. 로그인 상태에서 id 없는 `/practice`는 프로젝트 선택을 위해 `/dashboard`로 이동 |
-| 튜너 `/tuner` | [`TunerPage`](../apps/web/src/pages/TunerPage.tsx) | sidebar | 더보기 | 로그인 불필요, 마이크 권한 필요 |
+| 튜너 `/tuner` | [`TunerPage`](../apps/web/src/pages/TunerPage.tsx) | sidebar | 더보기 | 로그인 불필요, 음높이 측정에만 마이크 권한 필요 |
 | 출력 보정 `/calibration` | [`CalibrationPage`](../apps/web/src/pages/CalibrationPage.tsx) | top-level 메뉴 없음 | 더보기 | 로컬 저장 가능, 서버 동기화는 로그인 |
 | 프로젝트 `/dashboard` | [`DashboardPage`](../apps/web/src/pages/DashboardPage.tsx) | sidebar | 더보기 | 공유 workspace는 로그인 필요 |
 | 설정 `/settings` | [`SettingsPage`](../apps/web/src/pages/SettingsPage.tsx) | topbar | 더보기 | 기기 설정은 로컬, 계정 작업은 로그인 |
@@ -235,9 +235,9 @@ flowchart LR
 | 앙상블 | `SessionPage`가 workspace, 방 REST, [`RoomClient`](../apps/web/src/lib/roomClient.ts), `useMetronome.prepareAudio/startSynchronized`와 세션 내 `ScoresPage`를 연결한다. | `JOIN_ROOM` 후 PING 표본으로 offset을 추정하고 `TRANSPORT(serverStartTimeNs, revision, anchor)`를 server→performance→audio time으로 변환한다. | `POST /api/rooms`가 revision·anchor 집합을 고정한다. [`ws.py`](../apps/server/app/ws.py)는 first-frame bearer와 membership을 검증하고 [`RoomManager`](../apps/server/app/rooms.py)가 READY/START/STOP/SEEK와 roster를 관리한다. |
 | 악보 목록·업로드 | `ScoresPage` → [`scoreApi`](../apps/web/src/lib/scoreApi.ts). PDF.js, image element, OSMD renderer를 형식별로 lazy 사용한다. | presign → 인증 header 없는 staging upload → complete 순서다. 목록·본문·MeasureMap·annotation snapshot은 user ID로 분리한다. | [`scores.py`](../apps/server/app/routers/scores.py)가 pending `Score`를 만들고 complete에서 staging을 final key로 promote한 뒤 ready와 staging deletion outbox를 commit한다. |
 | 마디 매핑·필기 | `ScoresPage`의 pointer/keyboard mapping과 annotation 도구가 정규화 page 좌표·canonical measure를 만든다. | `scoreApi.putMeasureMap`, create/update/delete annotation. metadata+MeasureMap은 하나의 settings 요청으로 보낸다. | `MeasureMap`·`Annotation`은 expected revision을 검사한다. repertoire 전체 annotation 조회는 마디 필기를 다른 파트 map에 재투영하는 데 쓰인다. |
-| MusicXML | 업로드 뒤 `ScoresPage`가 초안의 구간·jump·경고를 보여 주고 명시적 저장을 기다린다. | 로컬 경로는 [`musicxml.ts`](../apps/web/src/lib/musicxml.ts), 원격은 multipart draft API를 쓴다. | `POST /api/repertoire/{id}/musicxml/draft` → [`musicxml.py`](../apps/server/app/musicxml.py)의 defused parser·MXL 제한 → 저장 전 `TempoMapData` 검증. |
+| MusicXML | 업로드 뒤 `ScoresPage`가 초안의 구간·jump·경고를 보여 주고 명시적 저장을 기다린다. | 로컬 경로는 [`musicxml.ts`](../apps/web/src/lib/musicxml.ts), 원격은 multipart draft API를 쓴다. | `POST /api/repertoire/{id}/musicxml/draft` → [`musicxml.py`](../apps/server/app/musicxml.py)의 defused parser·MXL container의 첫 rootfile 선택·압축 제한 → 저장 전 `TempoMapData` 검증. |
 | 연습일지·할일 | `PracticePage`가 Markdown, 마디 anchor, todo 담당자·기한을 조합한다. | [`practiceApi`](../apps/web/src/lib/practiceApi.ts)와 `ApiClient`; 비로그인은 로컬 저장, 원격은 성공 응답을 IndexedDB snapshot으로 교체한다. | [`repertoire.py`](../apps/server/app/routers/repertoire.py)의 log/todo CRUD가 anchor score 소속, assignee membership과 작성자·role 권한을 검사한다. |
-| 튜너 | `TunerPage`가 [`TunerEngine`](../packages/audio/src/tuner.ts)의 start/stop·reading 구독을 관리한다. | `getUserMedia` → AudioWorklet frame → YIN → median stabilizer → note/cents. A4 preset만 기기에 저장한다. | 서버 API가 없는 local-only 기능이다. |
+| 튜너 | `TunerPage`가 [`TunerEngine`](../packages/audio/src/tuner.ts)의 start/stop·reading 구독을 관리한다. | `getUserMedia` → AudioWorklet(48kHz 초과 입력은 필터 후 축소) → YIN → 중앙값 → 실제 음·목표 편차. A4 프리셋을 저장하고 페이지를 열 때 목표음은 자동으로 시작한다. 기준음 재생은 별도 Web Audio 출력 세션을 소유하고 마이크 트랙·분석을 잠시 멈춘다. | 서버 API가 없는 local-only 기능이다. |
 | 출력 보정 | `CalibrationPage`가 출력 장치·Bluetooth 상태를 읽고 9개 click/tap 표본을 모은다. | 첫 표본 제외 median offset → [`localDb`](../apps/web/src/lib/localDb.ts)에 기기별 저장 → 로그인 시 API upsert. | `/api/calibrations` → [`calibrations.py`](../apps/server/app/routers/calibrations.py) → `DeviceCalibration`. Session JOIN에 calibration ID·Bluetooth 상태를 포함한다. |
 | 프로젝트 | `DashboardPage` → [`loadWorkspace`](../apps/web/src/lib/workspace.ts). root groups만 권위 요청이고 하위 members/projects/repertoire는 최대 6개 병렬 `allSettled`로 부분 성공을 보존한다. | `ApiClient`로 group/project/repertoire/member CRUD. 불완전한 branch의 관리 조작은 잠그고 retry한다. | [`groups.py`](../apps/server/app/routers/groups.py), `repertoire.py`와 [`access.py`](../apps/server/app/access.py)가 owner/leader/member 계층을 검사한다. |
 | 설정·계정 | `SettingsPage`가 theme, count-in, volume, visual offset, storage estimate와 삭제 modal을 소유한다. | [`theme.ts`](../apps/web/src/lib/theme.ts), `localDb.storageEstimate`, `AuthProvider.logout/deleteAccount`, memory-only deletion challenge. | `/api/users/me`, `/api/users/me/delete-challenge`, `DELETE /api/users/me` → [`auth.py`](../apps/server/app/routers/auth.py). 계정 tombstone과 storage deletion outbox를 같은 transaction에 기록한다. |
@@ -1157,10 +1157,10 @@ sequenceDiagram
   participant A as 각 기기의 오디오 엔진
 
   L->>S: 방 생성(repertoire, pinned revision)
-  L->>S: WS JOIN_ROOM + PING
-  M->>S: WS JOIN_ROOM + PING
-  S-->>L: PONG(serverReceiveTimeNs), roster
-  S-->>M: PONG(serverReceiveTimeNs), roster
+  L->>S: WS clock=4, JOIN_ROOM, PING
+  M->>S: WS clock=4, JOIN_ROOM, PING
+  S-->>L: PONG(t0, serverReceiveTimeNs, serverSendTimeNs)
+  S-->>M: PONG(t0, serverReceiveTimeNs, serverSendTimeNs)
   M->>A: 준비 클릭 → prepareAudio
   M->>S: READY
   L->>A: 시작 클릭 → prepareAudio
@@ -1171,6 +1171,8 @@ sequenceDiagram
   L->>A: server→performance→audio 시간 변환 후 로컬 예약
   M->>A: server→performance→audio 시간 변환 후 로컬 예약
 ```
+
+새 소켓이 열리면 이전 시계 추정과 방 상태를 비우고 입장 응답 뒤 80ms 간격으로 유효한 시계 표본 10개를 모은다. 서버 처리 시간을 뺀 왕복 시간이 가장 짧은 표본으로 시작하고 이후 10초에 한 번씩 갱신한다. 옵션 없는 연결의 PONG은 수신 시각만 담으며, 새 클라이언트도 이 형식을 읽는다. 수동 보정이 없는 웹 기기에서는 최근 출력 프레임과 단조 시계가 가리킨 같은 순간을 이용해 클릭 시각을 예약한다. 첫 프레임이 늦으면 보이는 탭에서만 시작 전 예약 여유 안에서 잠깐 재확인한다. 수동 보정값이 있거나 기한 안에 출력 프레임 쌍을 얻지 못하면 엔진의 출력 지연을 사용한다. 취소된 요청은 대기에서 돌아와도 재생을 예약하지 않는다. [시계 측정식](./DESIGN.md#62-시계-동기-ntp-유사-ws-위에서)
 
 `prepareAudio(): Promise<void>`는 사용자 제스처에서 엔진 생성·시작을 공유하고 클릭 예약·rAF·Keep Awake·playing 상태를 시작하지 않는다. 중복 준비는 같은 startup을 기다리며 stop·unmount로 취소된 준비는 `AbortError`로 끝나고 새 재생 수명을 건드리지 않는다. 진행 중인 방의 미준비 참가자는 `소리 켜고 합류` 클릭 뒤 다음 마디 경계에 합류한다. `악보 보기`는 세션 route와 오디오 수명을 유지하며 방의 고정 revision을 소비하고, 편집본은 새 방에 적용한다.
 
@@ -1278,6 +1280,14 @@ b881b6589baa  initial schema
 기존 미커밋 기능을 포함한 조사 시점 작업 트리의 production 빌드에서 `ScoresPage` chunk는 78.38 → 83.38 kB(gzip 24.52 → 26.36 kB)였다. 비동기 압축 해제와 수명 관리 코드가 추가된 비용이며 초기 entry 202.98 kB와 App 189.31 kB는 같은 크기다. 실제 Chromium의 2페이지 PDF에서 1→2페이지 이동과 폭 390px 변경 후 Blob 읽기·PDF worker 생성은 각각 1회였고 서로 다른 페이지 그림과 canvas 폭 변경을 확인했다. 큰 MXL의 실제 worker 해제와 OSMD SVG 표시/폭 재계산도 확인했다. 전체 표시 시간·실기기 메모리의 백분율 개선으로 해석하지 않는다.
 
 PDF.js와 OSMD는 기존 dynamic import와 PWA renderer cache 경계를 유지한다. 큰 번들의 최초 다운로드/파싱 비용이 없어지는 것은 아니다. 회귀는 [PDF 수명 테스트](../apps/web/src/components/PdfPage.test.tsx), [OSMD 수명 테스트](../apps/web/src/lib/musicxml-renderer.test.ts), [MXL 선택 해제 테스트](../apps/web/src/test/musicxml.test.ts)로 확인한다. 호출 횟수 검증과 실기기에서의 전체 표시 시간·메모리 측정은 구분한다.
+
+### 악보 반주와 연습 사본
+
+`musicxml-accompaniment.ts`는 음높이·시작·길이를 읽는다. `scoreAccompaniment.ts`가 공통 코어의 마디 시계를 이용해 반복과 표현을 반영하고 오디오 스케줄러가 클릭과 같은 시계에 합성음을 예약한다. `musicxml-layout.ts`의 화면 좌표는 저장된 수동 매핑이 없는 마디를 보완한다. PDF 인식 작업은 `omr_geometry.py`에서 이미지 폭·높이와 마디 경계, 음표 열을 읽는다. 작업 파일의 경로는 공유용 XML에서 제거한다.
+
+`ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 브라우저 IndexedDB v4의 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
+
+리더가 후보 원본을 조회하면 `reviewMessages`에 파트·마디·성부·보표·음높이와 4분음표 단위의 시작·원래 길이·재생 길이가 들어간다. GET의 `draftJobId`와 `trimMeasureOverruns=true`는 교정한 비공개 미리듣기를 만든다. 같은 선택을 PUT으로 승인해야 멤버와 공유 버전의 응답도 `trimMeasureOverruns: true`와 같은 XML·교정 목록을 받는다. 마디 시작 위치나 종료 시간을 확정할 수 없으면 교정 요청은 422다. 동일 작업에 다른 방식을 덮는 승인은 409다. 명시적 공유 해제는 이전 버전의 반주 접근도 함께 해제한다. 원본은 이전 형식의 gzip XML을 유지한다. 교정 공개본은 기존 칼럼에 버전 표시, MusicXML, 교정 목록을 함께 압축해 고정한다. [서버 검토 및 저장 형식](../apps/server/app/omr_review.py)
 
 ## 12. 악보 객체의 생명주기
 
@@ -1571,3 +1581,7 @@ flowchart LR
 ### 반응형 작업 공간의 코드 경계
 
 `MetronomePage.tsx`의 `isMobileMetronomeViewport()`는 폭 599px 이하 또는 600–839px·높이 599px 이하를 폰 표시로 선택한다. 나머지는 `.metronome-page--workspace`이며 `index.css`에서 1000px부터 설정을 옆 열로 배치한다. 기존 오디오 hook과 canvas를 공유하고 resize로 재생 엔진을 다시 만들지 않는다. `practice-page`, `settings-page`는 1000px부터 두 열을 쓴다. AppShell의 내비게이션 기준은 840px로 유지하며 좁은 rail의 법적 안내는 이름과 tooltip을 가진 아이콘으로 표시한다. 웹 `ROUTER_BASENAME`은 `/feelmyrythm/`의 마지막 slash를 보존해 홈 이동 후 새로고침도 Vite의 정상 기본 경로를 연다.
+
+프로젝트 악보의 공유 연습 버전은 `/scores/{id}/practice-versions`의 목록·생성과 개별 조회·삭제를 사용한다. 목록은 이름·시작 마디·연습 속도·템포 버전 등 요약만 전송한다. 생성 요청의 선택 필드 `practiceSpeedPercent`는 생략하면 100이고 25~100 범위 정수만 허용한다. 개별 조회와 목록은 저장된 값을 반환한다. 개별 조회에 저장한 마디 맵과 현재 공개 가능한 당시의 반주를 포함한다. 웹은 기록된 번호로 서버의 불변 템포 버전을 조회한 후 재생을 연다. 악보가 삭제되면 버전과 승인 음표 사본을 함께 삭제한다. [서버 구현](../apps/server/app/routers/practice_versions.py) · [공유 버전 UI](../apps/web/src/components/SharedPracticeLibrary.tsx)
+
+[PDF 내보내기](../apps/web/src/lib/annotatedPdf.ts)는 필요할 때만 `pdf-lib`를 로드해 원본 페이지에 벡터 펜과 투명한 한글·기호 이미지를 추가한다. 화면에서는 확대 시에도 PDF의 CSS 크기를 정규화 필기 표면과 일치시키고 비트맵 해상도만 제한한다. 표시한 CropBox와 회전에 맞춰 좌표를 PDF 공간으로 변환하고, 마디 앵커는 악보 화면과 공통 함수를 사용한다. 프로젝트의 읽기 범위는 다운로드 버튼을 누를 때 기존 REST 악보·곡 주석 API에서 다시 확인한다.

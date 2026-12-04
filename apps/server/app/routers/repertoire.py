@@ -29,6 +29,7 @@ from ..schemas import (
     RepertoireUpdate,
     Role,
     TempoMapOut,
+    TempoMapRevisionSummary,
     TempoMapWrite,
     TodoCreate,
     TodoOut,
@@ -144,6 +145,17 @@ def get_latest_tempo_map(repertoire_id: str, db: DbSession, user: CurrentUser) -
     if row is None:
         raise HTTPException(status_code=404, detail="tempo map not found")
     return tempo_map_out(row)
+
+
+@router.get("/repertoire/{repertoire_id}/tempomap/history", response_model=list[TempoMapRevisionSummary])
+def tempo_map_history(repertoire_id: str, db: DbSession, user: CurrentUser) -> list[TempoMapRevisionSummary]:
+    require_repertoire(db, user, repertoire_id)
+    rows = db.execute(
+        select(TempoMapRevision.revision, TempoMapRevision.created_at)
+        .where(TempoMapRevision.repertoire_id == repertoire_id)
+        .order_by(desc(TempoMapRevision.revision))
+    )
+    return [TempoMapRevisionSummary(revision=version, created_at=created_at) for version, created_at in rows]
 
 
 @router.get("/repertoire/{repertoire_id}/tempomap/revisions", response_model=list[TempoMapOut])

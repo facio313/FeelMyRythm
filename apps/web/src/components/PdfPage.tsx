@@ -98,8 +98,9 @@ export function PdfPage({
           const ratio = window.devicePixelRatio || 1;
           canvas.width = Math.round(viewport.width * ratio);
           canvas.height = Math.round(viewport.height * ratio);
-          canvas.style.width = `${viewport.width}px`;
-          canvas.style.height = `${viewport.height}px`;
+          // Cap raster work independently of the page surface that owns annotation coordinates.
+          canvas.style.width = `${width}px`;
+          canvas.style.height = `${(width * base.height) / base.width}px`;
           const context = canvas.getContext('2d');
           if (!context) throw new Error('PDF canvas를 준비하지 못했습니다.');
           task = page.render({

@@ -4,6 +4,7 @@ import type { TempoMap } from '@feelmyrythm/core';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RoomSnapshot } from '../lib/roomClient';
+import type { MetronomeController } from '../lib/useMetronome';
 import type { ScoresPageProps } from './ScoresPage';
 
 const authState = vi.hoisted(() => ({
@@ -36,7 +37,7 @@ const metronome = vi.hoisted(() => ({
   frameSource: vi.fn(() => ({ beatIndex: 0, beatCount: 4, progress: 0, accent: 2 })),
   prepareAudio: vi.fn<() => Promise<void>>(),
   start: vi.fn(),
-  startSynchronized: vi.fn(),
+  startSynchronized: vi.fn<MetronomeController['startSynchronized']>(),
   stop: vi.fn(),
   setVolume: vi.fn(),
 }));
@@ -51,6 +52,9 @@ const roomClient = vi.hoisted(() => ({
   subscribe: vi.fn(),
   connect: vi.fn(),
   disconnect: vi.fn(),
+  get clockOffsetMs() {
+    return roomState.snapshot?.offsetMs;
+  },
   start: vi.fn(),
   stop: vi.fn(),
   setReady: vi.fn(),
@@ -489,6 +493,7 @@ describe('session device status', () => {
     expect(screen.getByLabelText('세션 악보')).toHaveTextContent('고정 악보 r2');
     expect(scoreBoundary).toHaveBeenLastCalledWith({
       repertoireItemId: 'repertoire-1',
+      sessionActions: document.querySelector('.session-score-actions'),
       synchronizedPlayback: {
         tempoMap: fixedTempoMap,
         playing: false,
@@ -602,9 +607,14 @@ describe('session device status', () => {
           pass: 1,
           serverStartTimeMs: 500_000,
           serverOffsetMs: offsetMs,
+          latestServerOffsetMs: expect.any(Function),
           withCountIn: false,
         }),
       );
+      const [{ latestServerOffsetMs }] = metronome.startSynchronized.mock.calls[0]!;
+      expect(latestServerOffsetMs?.()).toBe(offsetMs);
+      roomState.snapshot = { ...snapshot, offsetMs: offsetMs + 3 };
+      expect(latestServerOffsetMs?.()).toBe(offsetMs + 3);
       expect(metronome.prepareAudio).toHaveBeenCalledOnce();
       expect(roomClient.start).not.toHaveBeenCalled();
     },

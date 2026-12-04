@@ -1,6 +1,106 @@
 {
   "components": {
     "schemas": {
+      "AccompanimentApproval": {
+        "additionalProperties": false,
+        "properties": {
+          "draftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draftjobid"
+          },
+          "expectedApprovedJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expectedapprovedjobid"
+          },
+          "trimMeasureOverruns": {
+            "title": "Trimmeasureoverruns",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "draftJobId",
+          "expectedApprovedJobId"
+        ],
+        "title": "AccompanimentApproval",
+        "type": "object"
+      },
+      "AccompanimentOut": {
+        "additionalProperties": false,
+        "properties": {
+          "jobId": {
+            "title": "Jobid",
+            "type": "string"
+          },
+          "musicXml": {
+            "title": "Musicxml",
+            "type": "string"
+          },
+          "reviewMessages": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reviewmessages",
+            "type": "array"
+          },
+          "trimMeasureOverruns": {
+            "title": "Trimmeasureoverruns",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "jobId",
+          "musicXml"
+        ],
+        "title": "AccompanimentOut",
+        "type": "object"
+      },
+      "AccompanimentStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "approvedJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approvedjobid"
+          },
+          "draftJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draftjobid"
+          }
+        },
+        "required": [
+          "draftJobId",
+          "approvedJobId"
+        ],
+        "title": "AccompanimentStatus",
+        "type": "object"
+      },
       "Anchor": {
         "additionalProperties": false,
         "properties": {
@@ -846,6 +946,30 @@
         "title": "ErrorServerMessage",
         "type": "object"
       },
+      "FourTimestampPongPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "serverReceiveTimeNs": {
+            "title": "Serverreceivetimens",
+            "type": "integer"
+          },
+          "serverSendTimeNs": {
+            "title": "Serversendtimens",
+            "type": "integer"
+          },
+          "t0": {
+            "title": "T0",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "t0",
+          "serverReceiveTimeNs",
+          "serverSendTimeNs"
+        ],
+        "title": "FourTimestampPongPayload",
+        "type": "object"
+      },
       "GoogleLoginIn": {
         "additionalProperties": false,
         "properties": {
@@ -1465,6 +1589,14 @@
             "title": "Measurenumber",
             "type": "integer"
           },
+          "noteColumns": {
+            "items": {
+              "$ref": "#/components/schemas/ScoreNoteColumn"
+            },
+            "maxItems": 1024,
+            "title": "Notecolumns",
+            "type": "array"
+          },
           "page": {
             "minimum": 1.0,
             "title": "Page",
@@ -1826,7 +1958,15 @@
         "additionalProperties": false,
         "properties": {
           "payload": {
-            "$ref": "#/components/schemas/PongPayload"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PongPayload"
+              },
+              {
+                "$ref": "#/components/schemas/FourTimestampPongPayload"
+              }
+            ],
+            "title": "Payload"
           },
           "requestId": {
             "anyOf": [
@@ -2527,6 +2667,18 @@
           "repertoireId": {
             "title": "Repertoireid",
             "type": "string"
+          },
+          "tempoMapRevision": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tempomaprevision"
           }
         },
         "required": [
@@ -2687,6 +2839,28 @@
           "sizeBytes"
         ],
         "title": "ScoreCompleteIn",
+        "type": "object"
+      },
+      "ScoreNoteColumn": {
+        "additionalProperties": false,
+        "properties": {
+          "quarters": {
+            "minimum": 0.0,
+            "title": "Quarters",
+            "type": "number"
+          },
+          "x": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "X",
+            "type": "number"
+          }
+        },
+        "required": [
+          "quarters",
+          "x"
+        ],
+        "title": "ScoreNoteColumn",
         "type": "object"
       },
       "ScoreOut": {
@@ -2992,6 +3166,234 @@
           "payload"
         ],
         "title": "ServerEnvelope",
+        "type": "object"
+      },
+      "SharedPracticeVersionCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "approvedJobId": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approvedjobid"
+          },
+          "expectedMeasureMapId": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expectedmeasuremapid"
+          },
+          "expectedMeasureMapRevision": {
+            "minimum": 0.0,
+            "title": "Expectedmeasuremaprevision",
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "practiceSpeedPercent": {
+            "default": 100,
+            "maximum": 100.0,
+            "minimum": 25.0,
+            "title": "Practicespeedpercent",
+            "type": "integer"
+          },
+          "selectedPartIds": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Selectedpartids",
+            "type": "array"
+          },
+          "startMeasure": {
+            "minimum": 1.0,
+            "title": "Startmeasure",
+            "type": "integer"
+          },
+          "tempoMapRevision": {
+            "minimum": 1.0,
+            "title": "Tempomaprevision",
+            "type": "integer"
+          },
+          "withCountIn": {
+            "title": "Withcountin",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "tempoMapRevision",
+          "expectedMeasureMapId",
+          "expectedMeasureMapRevision",
+          "startMeasure",
+          "withCountIn",
+          "selectedPartIds"
+        ],
+        "title": "SharedPracticeVersionCreate",
+        "type": "object"
+      },
+      "SharedPracticeVersionOut": {
+        "additionalProperties": false,
+        "properties": {
+          "accompaniment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccompanimentOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approvedJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approvedjobid"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "title": "Createdat",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "measureMap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeasureMapOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "practiceSpeedPercent": {
+            "maximum": 100.0,
+            "minimum": 25.0,
+            "title": "Practicespeedpercent",
+            "type": "integer"
+          },
+          "scoreId": {
+            "title": "Scoreid",
+            "type": "string"
+          },
+          "selectedPartIds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Selectedpartids",
+            "type": "array"
+          },
+          "startMeasure": {
+            "title": "Startmeasure",
+            "type": "integer"
+          },
+          "tempoMapRevision": {
+            "title": "Tempomaprevision",
+            "type": "integer"
+          },
+          "withCountIn": {
+            "title": "Withcountin",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "scoreId",
+          "tempoMapRevision",
+          "startMeasure",
+          "withCountIn",
+          "practiceSpeedPercent",
+          "createdAt",
+          "selectedPartIds",
+          "measureMap",
+          "approvedJobId",
+          "accompaniment"
+        ],
+        "title": "SharedPracticeVersionOut",
+        "type": "object"
+      },
+      "SharedPracticeVersionSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "title": "Createdat",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "practiceSpeedPercent": {
+            "maximum": 100.0,
+            "minimum": 25.0,
+            "title": "Practicespeedpercent",
+            "type": "integer"
+          },
+          "scoreId": {
+            "title": "Scoreid",
+            "type": "string"
+          },
+          "startMeasure": {
+            "title": "Startmeasure",
+            "type": "integer"
+          },
+          "tempoMapRevision": {
+            "title": "Tempomaprevision",
+            "type": "integer"
+          },
+          "withCountIn": {
+            "title": "Withcountin",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "scoreId",
+          "tempoMapRevision",
+          "startMeasure",
+          "withCountIn",
+          "practiceSpeedPercent",
+          "createdAt"
+        ],
+        "title": "SharedPracticeVersionSummary",
         "type": "object"
       },
       "StampAnnotationData": {
@@ -3593,6 +3995,26 @@
           "times"
         ],
         "title": "TempoMapRepeat",
+        "type": "object"
+      },
+      "TempoMapRevisionSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "title": "Createdat",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "createdAt"
+        ],
+        "title": "TempoMapRevisionSummary",
         "type": "object"
       },
       "TempoMapSection": {
@@ -6944,6 +7366,57 @@
         ]
       }
     },
+    "/api/repertoire/{repertoire_id}/tempomap/history": {
+      "get": {
+        "operationId": "tempo_map_history_api_repertoire__repertoire_id__tempomap_history_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repertoire_id",
+            "required": true,
+            "schema": {
+              "title": "Repertoire Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TempoMapRevisionSummary"
+                  },
+                  "title": "Response Tempo Map History Api Repertoire  Repertoire Id  Tempomap History Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Tempo Map History",
+        "tags": [
+          "repertoire"
+        ]
+      }
+    },
     "/api/repertoire/{repertoire_id}/tempomap/revisions": {
       "get": {
         "operationId": "list_tempo_map_revisions_api_repertoire__repertoire_id__tempomap_revisions_get",
@@ -7390,6 +7863,182 @@
         ]
       }
     },
+    "/api/scores/{score_id}/accompaniment": {
+      "get": {
+        "operationId": "get_score_accompaniment_api_scores__score_id__accompaniment_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "draftJobId",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Draftjobid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "trimMeasureOverruns",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Trimmeasureoverruns",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/AccompanimentOut"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Get Score Accompaniment Api Scores  Score Id  Accompaniment Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Score Accompaniment",
+        "tags": [
+          "scores"
+        ]
+      },
+      "put": {
+        "operationId": "approve_score_accompaniment_api_scores__score_id__accompaniment_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccompanimentApproval"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Approve Score Accompaniment",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
+    "/api/scores/{score_id}/accompaniment/status": {
+      "get": {
+        "operationId": "accompaniment_status_api_scores__score_id__accompaniment_status_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccompanimentStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Accompaniment Status",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
     "/api/scores/{score_id}/annotations": {
       "get": {
         "operationId": "list_annotations_api_scores__score_id__annotations_get",
@@ -7792,6 +8441,215 @@
           }
         ],
         "summary": "Create Omr Draft",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
+    "/api/scores/{score_id}/practice-versions": {
+      "get": {
+        "operationId": "list_versions_api_scores__score_id__practice_versions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SharedPracticeVersionSummary"
+                  },
+                  "title": "Response List Versions Api Scores  Score Id  Practice Versions Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Versions",
+        "tags": [
+          "scores"
+        ]
+      },
+      "post": {
+        "operationId": "create_version_api_scores__score_id__practice_versions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharedPracticeVersionCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedPracticeVersionSummary"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Version",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
+    "/api/scores/{score_id}/practice-versions/{version_id}": {
+      "delete": {
+        "operationId": "delete_version_api_scores__score_id__practice_versions__version_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version_id",
+            "required": true,
+            "schema": {
+              "title": "Version Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Version",
+        "tags": [
+          "scores"
+        ]
+      },
+      "get": {
+        "operationId": "read_version_api_scores__score_id__practice_versions__version_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version_id",
+            "required": true,
+            "schema": {
+              "title": "Version Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedPracticeVersionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Read Version",
         "tags": [
           "scores"
         ]

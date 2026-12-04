@@ -355,5 +355,5 @@ def verify_upload_token(settings: Settings, token: str, storage_key: str) -> Non
         payload = decode_token(settings, token, "upload")
     except TokenError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
-    if not secrets.compare_digest(str(payload["sub"]), storage_key):
+    if not secrets.compare_digest(str(payload["sub"]).encode("utf-8"), storage_key.encode("utf-8")):
         raise HTTPException(status_code=401, detail="upload token does not match target")

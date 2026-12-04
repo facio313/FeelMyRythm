@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { Blob as NodeBlob } from 'node:buffer';
+import tempoPickup from '../../../server/tests/fixtures/musicxml/tempo-pickup.musicxml?raw';
 import { expandTimeline } from '@feelmyrythm/core';
 import { strToU8, zipSync } from 'fflate';
 import { musicXmlToTempoMap, readMusicXml } from '../lib/musicxml';
@@ -21,11 +23,26 @@ const fixture = `<?xml version="1.0" encoding="UTF-8"?>
 </score-partwise>`;
 
 describe('MusicXML import', () => {
-  const archiveFile = (bytes: Uint8Array) => {
-    const file = new File([new Uint8Array(bytes)], 'score.mxl');
-    Object.defineProperty(file, 'arrayBuffer', { value: async () => new Uint8Array(bytes).buffer });
+  const archiveFile = (bytes: Uint8Array, name = 'score.mxl') => {
+    const data = new Uint8Array(bytes);
+    const file = new File([data], name);
+    // jsdom's Blob lacks the browser's arrayBuffer() and text() methods.
+    const blob = new NodeBlob([data]);
+    Object.defineProperties(file, {
+      arrayBuffer: { value: () => blob.arrayBuffer() },
+      text: { value: () => blob.text() },
+      slice: { value: (start: number, end: number) => blob.slice(start, end) },
+    });
     return file;
   };
+
+  it.each([false, true])(
+    'reads a .musicmxl alias by its contents (compressed %s)',
+    async (compressed) => {
+      const bytes = compressed ? zipSync({ 'score.xml': strToU8(fixture) }) : strToU8(fixture);
+      expect(await readMusicXml(archiveFile(bytes, 'study.MUSICMXL'))).toBe(fixture);
+    },
+  );
 
   it('selects the declared score without inflating unrelated archive entries', async () => {
     const bytes = zipSync({
@@ -101,5 +118,47 @@ describe('MusicXML import', () => {
     expect(map.sections[1]?.bpm).toBe(130);
     expect(map.jumps).toEqual([{ type: 'repeat', startMeasure: 1, endMeasure: 4, times: 2 }]);
     expect(expandTimeline(map).entries).toHaveLength(8);
+  });
+
+  it('matches the server fixture in dotted-beat tempo, meter changes and count-in', () => {
+    const map = musicXmlToTempoMap(tempoPickup);
+    expect(map.anacrusis).toEqual({ beats: 1 });
+    expect(map.sections.map((s) => [s.startMeasure, s.endMeasure, s.bpm, s.beatUnit])).toEqual([
+      [1, 2, 120, 'quarter'],
+      [3, 4, 72, 'dottedQuarter'],
+    ]);
+    expect(expandTimeline(map).entries.map((m) => m.beats.length)).toEqual([1, 4, 2, 2]);
+  });
+
+  it('uses written polyphonic duration for a two-beat pickup and skips an unrepresentable pickup', () => {
+    const first =
+      '<part><measure implicit="yes"><attributes><divisions>2</divisions></attributes>' +
+      '<note><rest/><duration>4</duration></note><backup><duration>4</duration></backup>' +
+      '<forward><duration>1</duration></forward><note><rest/><duration>2</duration></note></measure></part>';
+    const map = musicXmlToTempoMap(
+      '<score-partwise>' + first + '<part><measure/></part></score-partwise>',
+    );
+    expect(map.anacrusis).toEqual({ beats: 2 });
+    const fractional = first.replaceAll('<duration>4</duration>', '<duration>3</duration>');
+    expect(
+      musicXmlToTempoMap('<score-partwise>' + fractional + '</score-partwise>').anacrusis,
+    ).toBeUndefined();
+  });
+
+  it('retains quarter-note speed across meter changes and applies compatible metronome units', () => {
+    const xml =
+      '<score-timewise><measure><part id="P1"><sound tempo="120"/>' +
+      '<attributes><time><beats>6</beats><beat-type>8</beat-type></time></attributes></part></measure>' +
+      '<measure><part id="P1"><attributes><time><beats>3</beats><beat-type>8</beat-type></time></attributes></part></measure>' +
+      '<measure><part id="P1"><attributes><time><beats>2</beats><beat-type>2</beat-type></time></attributes>' +
+      '<direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>90</per-minute>' +
+      '</metronome></direction-type></direction></part></measure></score-timewise>';
+    const map = musicXmlToTempoMap(xml);
+    expect(map.sections.map((s) => [s.bpm, s.beatUnit, s.accentPattern?.length])).toEqual([
+      [80, 'dottedQuarter', 2],
+      [240, 'eighth', 3],
+      [90, 'quarter', 4],
+    ]);
+    expect(expandTimeline(map).entries.map((m) => m.beats.length)).toEqual([2, 3, 4]);
   });
 });

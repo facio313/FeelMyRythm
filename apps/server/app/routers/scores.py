@@ -6,15 +6,28 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..access import can_edit_annotation, require_repertoire, require_score
 from ..config import Settings
 from ..dependencies import CurrentUser, DbSession
-from ..models import Annotation, MeasureMap, OmrDraftJob, Score, new_id, utcnow
+from ..models import (
+    Annotation,
+    MeasureMap,
+    OmrDraftJob,
+    PracticeAccompanimentSource,
+    Score,
+    ScoreAccompaniment,
+    new_id,
+    utcnow,
+)
 from ..omr import OmrProcessingError
+from ..omr_review import pack_review, published_source, review_candidate
 from ..schemas import (
+    AccompanimentApproval,
+    AccompanimentOut,
+    AccompanimentStatus,
     AnnotationCreate,
     AnnotationOut,
     AnnotationUpdate,
@@ -112,7 +125,7 @@ def _allowed_score_content_type(content_type: str, filename: str) -> bool:
             "application/vnd.recordare.musicxml+xml",
             "application/vnd.recordare.musicxml",
         }
-        or extension in {".musicxml", ".xml", ".mxl"}
+        or extension in {".musicxml", ".xml", ".mxl", ".musicmxl"}
     )
 
 
@@ -414,6 +427,112 @@ def get_omr_draft(job_id: str, db: DbSession, user: CurrentUser) -> OmrDraftOut:
     return omr_draft_out(job)
 
 
+@router.get("/scores/{score_id}/accompaniment/status", response_model=AccompanimentStatus)
+def accompaniment_status(score_id: str, db: DbSession, user: CurrentUser) -> AccompanimentStatus:
+    score, membership = require_score(db, user, score_id)
+    if score.upload_status != "ready":
+        raise HTTPException(status_code=404, detail="score not found")
+    asset = db.get(ScoreAccompaniment, score_id)
+    return AccompanimentStatus(
+        draft_job_id=asset.draft_job_id if asset and membership.role in {"owner", "leader"} else None,
+        approved_job_id=asset.approved_job_id if asset else None,
+    )
+
+
+@router.get("/scores/{score_id}/accompaniment", response_model=AccompanimentOut | None)
+def get_score_accompaniment(
+    score_id: str,
+    db: DbSession,
+    user: CurrentUser,
+    draft_job_id: str | None = Query(default=None, alias="draftJobId"),
+    trim_measure_overruns: bool = Query(default=False, alias="trimMeasureOverruns"),
+) -> AccompanimentOut | None:
+    score, _ = require_score(
+        db, user, score_id, "leader" if draft_job_id is not None or trim_measure_overruns else "member"
+    )
+    if score.upload_status != "ready":
+        raise HTTPException(status_code=404, detail="score not found")
+    asset = db.get(ScoreAccompaniment, score_id)
+    if draft_job_id is None:
+        if trim_measure_overruns:
+            raise HTTPException(422, "교정할 인식 초안을 선택해 주세요.")
+        if asset is None or asset.approved_job_id is None or asset.approved_xml is None:
+            return None
+        return published_source(asset.approved_job_id, asset.approved_xml)
+    if asset is None or asset.draft_job_id != draft_job_id:
+        raise HTTPException(status_code=404, detail="no accompaniment for this draft")
+    try:
+        return review_candidate(draft_job_id, asset.draft_xml, trim=trim_measure_overruns)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.put("/scores/{score_id}/accompaniment", status_code=204)
+def approve_score_accompaniment(
+    score_id: str, body: AccompanimentApproval, db: DbSession, user: CurrentUser
+) -> Response:
+    score = _lock_score_for_measure_map(db, user, score_id)
+    if score.upload_status != "ready":
+        raise HTTPException(status_code=404, detail="score not found")
+    if body.draft_job_id is None and body.trim_measure_overruns:
+        raise HTTPException(422, "교정할 인식 초안을 선택해 주세요.")
+    asset = db.get(ScoreAccompaniment, score_id)
+    current = asset.approved_job_id if asset else None
+    if current == body.draft_job_id:
+        if current and asset and asset.approved_xml:
+            if (
+                published_source(current, asset.approved_xml).trim_measure_overruns
+                != body.trim_measure_overruns
+            ):
+                raise HTTPException(
+                    409, "같은 초안의 승인 방식을 바꾸려면 먼저 기존 반주 공유를 해제해 주세요."
+                )
+        return Response(status_code=204)
+    if current != body.expected_approved_job_id:
+        raise HTTPException(409, "accompaniment changed since review")
+    change = update(ScoreAccompaniment).where(
+        ScoreAccompaniment.score_id == score_id,
+        ScoreAccompaniment.approved_job_id == body.expected_approved_job_id,
+    )
+    if body.draft_job_id is None:
+        change = change.values(approved_job_id=None, approved_xml=None)
+    else:
+        if asset is None or asset.draft_job_id != body.draft_job_id:
+            raise HTTPException(409, "accompaniment changed since review")
+        source = asset.draft_xml
+        if body.trim_measure_overruns:
+            try:
+                source = pack_review(review_candidate(body.draft_job_id, source, trim=True))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        previous = db.scalar(
+            select(PracticeAccompanimentSource).where(
+                PracticeAccompanimentSource.score_id == score_id,
+                PracticeAccompanimentSource.job_id == body.draft_job_id,
+            )
+        )
+        if (
+            previous
+            and published_source(previous.job_id, previous.music_xml).trim_measure_overruns
+            != body.trim_measure_overruns
+        ):
+            raise HTTPException(
+                409, "저장된 연습 버전에 연결된 반주가 다릅니다. 먼저 기존 반주 공유를 해제해 주세요."
+            )
+        change = change.where(ScoreAccompaniment.draft_job_id == body.draft_job_id).values(
+            approved_job_id=body.draft_job_id, approved_xml=source
+        )
+    result = db.execute(change)
+    if getattr(result, "rowcount", 0) != 1:
+        raise HTTPException(status_code=409, detail="accompaniment changed since review")
+    if body.draft_job_id is None:
+        db.execute(
+            delete(PracticeAccompanimentSource).where(PracticeAccompanimentSource.score_id == score_id)
+        )
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.delete("/scores/{score_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_score(score_id: str, request: Request, db: DbSession, user: CurrentUser) -> Response:
     require_score(db, user, score_id, "leader")
@@ -477,7 +596,7 @@ def put_measure_map(score_id: str, body: MeasureMapWrite, db: DbSession, user: C
 
 @router.delete("/scores/{score_id}/measure-map", status_code=status.HTTP_204_NO_CONTENT)
 def delete_measure_map(score_id: str, db: DbSession, user: CurrentUser) -> Response:
-    require_score(db, user, score_id, "leader")
+    _lock_score_for_measure_map(db, user, score_id)
     row = db.scalar(select(MeasureMap).where(MeasureMap.score_id == score_id))
     if row is None:
         raise HTTPException(status_code=404, detail="measure map not found")

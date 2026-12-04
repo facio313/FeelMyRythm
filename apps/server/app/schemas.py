@@ -562,6 +562,11 @@ class TempoMapWrite(ApiModel):
     data: TempoMapData
 
 
+class TempoMapRevisionSummary(ApiModel):
+    revision: int
+    created_at: datetime
+
+
 class TempoMapOut(ApiModel):
     id: str
     repertoire_id: str
@@ -638,10 +643,29 @@ class MeasureRect(ApiModel):
         return self
 
 
+class ScoreNoteColumn(ApiModel):
+    quarters: float = Field(ge=0, allow_inf_nan=False)
+    x: float = Field(ge=0, le=1)
+
+
 class MeasureRegion(ApiModel):
     page: int = Field(ge=1)
     measure_number: int = Field(ge=1)
     rect: MeasureRect
+    note_columns: list[ScoreNoteColumn] = Field(
+        default_factory=list, max_length=1024, exclude_if=lambda v: not v
+    )
+
+    @model_validator(mode="after")
+    def ordered_columns(self) -> MeasureRegion:
+        for i, column in enumerate(self.note_columns):
+            if not self.rect.x - 1e-9 <= column.x <= self.rect.x + self.rect.w + 1e-9:
+                raise ValueError("note column must be inside its measure")
+            if i and (
+                column.quarters <= self.note_columns[i - 1].quarters or column.x < self.note_columns[i - 1].x
+            ):
+                raise ValueError("note columns must follow written time and position")
+        return self
 
 
 class MeasureMapWrite(ApiModel):
@@ -673,6 +697,24 @@ class ScoreSettingsOut(ApiModel):
 
 
 OmrDraftStatus = Literal["pending", "running", "succeeded", "failed"]
+
+
+class AccompanimentStatus(ApiModel):
+    draft_job_id: str | None
+    approved_job_id: str | None
+
+
+class AccompanimentOut(ApiModel):
+    job_id: str
+    music_xml: str
+    trim_measure_overruns: bool = Field(default_factory=bool, exclude_if=lambda trimmed: not trimmed)
+    review_messages: list[str] = Field(default_factory=list, exclude_if=lambda messages: not messages)
+
+
+class AccompanimentApproval(ApiModel):
+    draft_job_id: str | None
+    expected_approved_job_id: str | None
+    trim_measure_overruns: bool = Field(default_factory=bool)
 
 
 class OmrDraftCreate(ApiModel):
@@ -941,6 +983,7 @@ class DeviceCalibrationOut(ApiModel):
 
 class RoomCreate(ApiModel):
     repertoire_id: str
+    tempo_map_revision: Annotated[int, Field(strict=True, gt=0)] | None = None
 
 
 class RoomOut(ApiModel):
@@ -1102,6 +1145,10 @@ class PongPayload(ApiModel):
     server_receive_time_ns: int
 
 
+class FourTimestampPongPayload(PongPayload):
+    server_send_time_ns: int
+
+
 class JoinedPayload(ApiModel):
     user_id: str
     role: Role
@@ -1130,7 +1177,7 @@ class JoinedServerMessage(ApiModel):
 class PongServerMessage(ApiModel):
     type: Literal["PONG"]
     request_id: str | None = None
-    payload: PongPayload
+    payload: PongPayload | FourTimestampPongPayload
 
 
 class TransportServerMessage(ApiModel):
@@ -1182,3 +1229,41 @@ class ServerEnvelope(ApiModel):
     type: ServerMessageType
     request_id: str | None = None
     payload: dict[str, Any]
+
+
+class SharedPracticeVersionCreate(ApiModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    tempo_map_revision: int = Field(ge=1)
+    expected_measure_map_id: str | None = Field(max_length=36)
+    expected_measure_map_revision: int = Field(ge=0)
+    start_measure: int = Field(ge=1)
+    with_count_in: bool
+    practice_speed_percent: int = Field(default=100, ge=25, le=100, strict=True)
+    selected_part_ids: list[Annotated[str, StringConstraints(min_length=1, max_length=256)]] = Field(
+        max_length=256
+    )
+    approved_job_id: str | None = Field(default=None, max_length=36)
+
+    @model_validator(mode="after")
+    def unique_parts(self) -> SharedPracticeVersionCreate:
+        if len(set(self.selected_part_ids)) != len(self.selected_part_ids):
+            raise ValueError("selected parts must be unique")
+        return self
+
+
+class SharedPracticeVersionSummary(ApiModel):
+    id: str
+    name: str
+    score_id: str
+    tempo_map_revision: int
+    start_measure: int
+    with_count_in: bool
+    practice_speed_percent: int = Field(ge=25, le=100)
+    created_at: datetime
+
+
+class SharedPracticeVersionOut(SharedPracticeVersionSummary):
+    selected_part_ids: list[str]
+    measure_map: MeasureMapOut | None
+    approved_job_id: str | None
+    accompaniment: AccompanimentOut | None

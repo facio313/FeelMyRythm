@@ -2,6 +2,12 @@ export const CLICK_KINDS = ['downbeat', 'beat', 'sub', 'countIn'] as const;
 
 export type ClickKind = (typeof CLICK_KINDS)[number];
 
+/** Two readings for the same frame at the output device. */
+export interface AudioOutputTimestamp {
+  readonly audioTimeSec: number;
+  readonly performanceTimeMs: number;
+}
+
 /** Platform adapter from DESIGN.md §5.1. All times and latencies are seconds. */
 export interface AudioEngine {
   /**
@@ -11,10 +17,19 @@ export interface AudioEngine {
   readonly schedulingStrategy?: 'lookahead' | 'entireTimeline';
   /** Reserve a click at an absolute audio-clock time. */
   scheduleClick(atAudioTime: number, kind: ClickKind): void;
+  /** Pitched foreground score playback, on the same clock as clicks when supported. */
+  scheduleTone?(atAudioTime: number, durationSec: number, midi: number): void;
   /** Current monotonic audio-clock time in seconds. */
   now(): number;
   /** Estimated graph + output-device latency in seconds. */
   outputLatency(): number;
+  /** Latest valid frame at the output device, when the platform exposes it. */
+  outputTimestamp?(): AudioOutputTimestamp | undefined;
+  /** Allow a newly started output to produce its first frame before a future audible start. */
+  waitForOutputTimestamp?(
+    startPerformanceTimeMs: number,
+    isCurrent: () => boolean,
+  ): Promise<AudioOutputTimestamp | undefined>;
   /** Resume/prepare the platform audio system. Call from a user gesture. */
   start(): Promise<void>;
   /** Stop pending output and suspend the platform audio system. */

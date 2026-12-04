@@ -37,6 +37,8 @@ docker volume inspect feelmyrythm-fmr-uploads
 
 External volume은 container 교체와 Compose 삭제 명령으로부터 파일 수명을 분리하지만 host disk 자체의 고장·분실까지 복구하는 backup은 아니다. 아직 보존을 약속하지 않는 시험 운영에서는 별도 backup/restore 자동화가 기능 gate가 아니며, 악보 보존이 중요해질 때 S3 도입 여부와 별개로 snapshot·restore rehearsal을 추가한다.
 
+활성화된 환경은 마디 영역과 함께 8 MiB 이하의 인식 MusicXML을 악보별 검토본·승인본으로 저장한다. 서버 도입 시 Alembic의 `aa4c932fd127` 테이블 생성과 기존 데이터 보존을 확인한다. macOS ARM64의 Audiveris 5.11.0을 배치로 시험할 때 JVM에 `-Djava.awt.headless=true`를 지정하니 GUI 종료 대기 없이 결과를 반환했다. PDF에 마디 표시를 덧씌우면 인식 결과가 달라질 수 있어 표시 없는 원본과 비교해 승인한다.
+
 OMR은 PDF나 사진 악보를 읽어 마디 영역의 **초안**을 만드는 Optical Music Recognition 보조 기능이다. 정확도를 보장하지 않고 사용자가 미리 본 뒤 저장해야 하며, 수동 마디 매핑은 Audiveris 없이 계속 동작한다. 현재 Compose는 `FMR_OMR_ENABLED=false`이고 runtime image에 Audiveris를 넣지 않으므로, OMR을 실제로 제공하기로 결정할 때만 실행 파일·CPU/RAM·timeout·대표 악보 정확도를 검증한다.
 
 이 문서는 실제 계정·인증서·기기·인프라가 필요한 마지막 검증을 재현 가능한 순서로 묶는다. 저장소의 자동 테스트가 통과해도 이 절차의 결과를 대신하지는 않는다. RPi가 중단된 동안에도 1–5단계는 독립적으로 준비할 수 있다.
@@ -199,6 +201,21 @@ Validate의 JavaScript job은 `@playwright/test`와 같은 버전의 digest 고�
 2. 같은 SHA의 `Build and deploy to RPi5`에서 publish와 restricted deployment job이 모두 성공한다.
 3. 공개 health와 HTML/asset 응답이 새 배포 이후 값으로 바뀌고, 핵심 경로 smoke가 통과한다.
 
+### WebKit 연습 흐름 검사
+
+macOS의 dev 체크아웃에서 저장소 고정 Playwright 브라우저를 확인한 뒤 실행한다. 버전이 없으면 첫 명령의 설치 경로를 확인하고 별도의 빈 폴더를 PLAYWRIGHT_BROWSERS_PATH로 지정해 설치·실행한다.
+
+```sh
+corepack pnpm exec playwright install --dry-run webkit
+corepack pnpm test:e2e:webkit
+```
+
+검증 환경은 Apple Silicon macOS 27.2.1, Playwright 1.62.1, WebKit 26.5 revision 2336이었다. 공식 호스트 최소 요구사항은 macOS 14다. 휴대폰·태블릿 크기로 실행하는 macOS WebKit이며 iOS Safari와 실제 마이크·스피커의 지연은 별도 기기 검증 대상이다. [호스트 요구사항](https://playwright.dev/docs/intro#system-requirements) · [WebKit 지원 범위](https://playwright.dev/docs/browsers#webkit)
+
 ### 로컬 미리보기의 홈 주소
 
 Vite 기본 주소는 `http://127.0.0.1:5173/feelmyrythm/`이다. 웹 router basename도 마지막 `/`를 보존하므로 메뉴에서 홈으로 돌아온 뒤 새로고침해도 정상 앱이 열린다. 모바일 검토는 iframe으로 감싸지 않고 앱 주소를 직접 연 뒤 브라우저 viewport를 적용한다. 전체 문서 탐색 후 viewport override가 풀리면 다시 적용한다.
+
+연습 속도 마이그레이션 `b86328a0c9d4`는 공유 버전에 정수 백분율을 추가하고 기존 행을 100으로 채운다. 공유 연습 버전 마이그레이션 `b718c2d90ea4`는 기존 악보·마디 맵·템포 revision을 수정하지 않고 두 테이블을 추가한다. 승인 반주가 포함된 버전은 해당 압축 XML을 악보·인식 job별로 한 번 데이터베이스에 보관하므로 DB 백업에 포함된다. 기존 원본 업로드 볼륨의 백업도 유지한다. 마이그레이션은 DB 연결 URL의 퍼센트 인코딩을 보존하므로 특수 문자가 들어간 자격 증명과 Unix 소켓 경로를 그대로 전달할 수 있다.
+
+로컬 객체 저장소의 임시 업로드·다운로드 URL은 한글 파일명에도 동일한 서명과 만료 검사를 적용한다. 서명된 대상 키와 실제 저장 키는 UTF-8 바이트 단위로 일치해야 한다.

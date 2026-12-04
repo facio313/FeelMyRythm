@@ -1,5 +1,11 @@
-import { CLICK_KINDS, type AudioEngine, type ClickKind } from './engine.js';
+import {
+  CLICK_KINDS,
+  type AudioEngine,
+  type AudioOutputTimestamp,
+  type ClickKind,
+} from './engine.js';
 import { AudioEnvironmentError, assertFiniteNumber } from './errors.js';
+import { LOOKAHEAD_SEC } from './scheduler.js';
 
 export type ClickSampleSource = AudioBuffer | ArrayBuffer;
 
@@ -13,9 +19,15 @@ export interface WebAudioEngineOptions {
 }
 
 interface ScheduledSource {
-  readonly source: AudioBufferSourceNode;
+  readonly source: AudioScheduledSourceNode;
+  readonly toneEnd?: number;
   readonly atAudioTime: number;
 }
+
+// A running output supplies recent frames. A frozen background timestamp cannot anchor a new start.
+const MAX_OUTPUT_FRAME_AGE_MS = 1_000;
+const OUTPUT_FRAME_POLL_MS = 12;
+const MAX_OUTPUT_WAIT_MS = 144;
 
 /** Web/Capacitor implementation that only schedules prebuilt AudioBuffer samples. */
 export class WebAudioEngine implements AudioEngine {
@@ -29,6 +41,7 @@ export class WebAudioEngine implements AudioEngine {
   private preparePromise: Promise<void> | null = null;
   private lifecyclePromise: Promise<void> = Promise.resolve();
   private started = false;
+  private resumedAtMs = 0;
   private volume: number;
 
   constructor(options: WebAudioEngineOptions = {}) {
@@ -55,7 +68,10 @@ export class WebAudioEngine implements AudioEngine {
       throw new AudioEnvironmentError('audio-context-closed', 'The Web Audio context is closed.');
     }
 
-    if (context.state === 'suspended') await context.resume();
+    if (context.state === 'suspended') {
+      this.resumedAtMs = performance.now();
+      await context.resume();
+    }
     this.ensureGain(context);
 
     this.preparePromise ??= this.prepareBuffers(context).catch((error: unknown) => {
@@ -88,8 +104,95 @@ export class WebAudioEngine implements AudioEngine {
     source.start(actualStartTime);
   }
 
+  scheduleTone(atAudioTime: number, durationSec: number, midi: number): void {
+    const context = this.context;
+    if (!this.started || !context || !this.gain) {
+      throw new AudioEnvironmentError(
+        'audio-engine-not-started',
+        'Start the audio engine before scheduling notes.',
+      );
+    }
+    assertFiniteNumber(atAudioTime, 'atAudioTime');
+    assertFiniteNumber(durationSec, 'durationSec');
+    assertFiniteNumber(midi, 'midi');
+    if (midi < 0 || midi > 127 || durationSec <= 0)
+      throw new RangeError('Invalid accompaniment note.');
+    const start = Math.max(context.currentTime, atAudioTime);
+    const end = atAudioTime + durationSec;
+    if (start >= end) return;
+    const oscillator = context.createOscillator();
+    oscillator.type = 'triangle';
+    oscillator.frequency.value = 440 * 2 ** ((midi - 69) / 12);
+    const envelope = context.createGain();
+    const length = end - start;
+    envelope.gain.setValueAtTime(0, start);
+    envelope.gain.linearRampToValueAtTime(0.08, start + Math.min(0.008, length / 3));
+    envelope.gain.setValueAtTime(0.08, end - Math.min(0.035, length / 3));
+    envelope.gain.linearRampToValueAtTime(0, end);
+    oscillator.connect(envelope);
+    envelope.connect(this.gain);
+    const scheduled = { source: oscillator, atAudioTime: start, toneEnd: end };
+    this.scheduled.add(scheduled);
+    oscillator.onended = () => {
+      oscillator.disconnect();
+      envelope.disconnect();
+      this.scheduled.delete(scheduled);
+    };
+    oscillator.start(start);
+    oscillator.stop(end);
+  }
+
   now(): number {
     return this.context?.currentTime ?? 0;
+  }
+
+  outputTimestamp(): AudioOutputTimestamp | undefined {
+    const context = this.context;
+    if (!this.started || context?.state !== 'running') return undefined;
+    const stamp = context.getOutputTimestamp?.();
+    if (!stamp) return undefined;
+    const { contextTime, performanceTime } = stamp;
+    const now = performance.now();
+    if (
+      contextTime !== undefined &&
+      contextTime > 0 &&
+      contextTime <= context.currentTime &&
+      performanceTime !== undefined &&
+      performanceTime > 0 &&
+      performanceTime <= now &&
+      performanceTime >= Math.max(this.resumedAtMs, now - MAX_OUTPUT_FRAME_AGE_MS)
+    ) {
+      return { audioTimeSec: contextTime, performanceTimeMs: performanceTime };
+    }
+    return undefined;
+  }
+
+  async waitForOutputTimestamp(
+    startPerformanceTimeMs: number,
+    isCurrent: () => boolean,
+  ): Promise<AudioOutputTimestamp | undefined> {
+    const context = this.context;
+    if (typeof context?.getOutputTimestamp !== 'function') return undefined;
+    const schedulingReserveMs = (this.outputLatency() + LOOKAHEAD_SEC) * 1_000;
+    const deadline = Math.min(
+      performance.now() + MAX_OUTPUT_WAIT_MS,
+      startPerformanceTimeMs - schedulingReserveMs,
+    );
+    for (let waitedMs = 0; waitedMs < MAX_OUTPUT_WAIT_MS; waitedMs += OUTPUT_FRAME_POLL_MS) {
+      if (
+        performance.now() + OUTPUT_FRAME_POLL_MS > deadline ||
+        !this.started ||
+        context.state !== 'running' ||
+        globalThis.document?.hidden ||
+        !isCurrent()
+      )
+        break;
+      await new Promise<void>((resolve) => setTimeout(resolve, OUTPUT_FRAME_POLL_MS));
+      if (!isCurrent() || performance.now() > deadline) return undefined;
+      const stamp = this.outputTimestamp();
+      if (stamp) return stamp;
+    }
+    return undefined;
   }
 
   outputLatency(): number {
@@ -110,7 +213,12 @@ export class WebAudioEngine implements AudioEngine {
   cancelScheduledFrom(atAudioTime: number): void {
     assertFiniteNumber(atAudioTime, 'atAudioTime');
     for (const scheduled of [...this.scheduled]) {
-      if (scheduled.atAudioTime + Number.EPSILON < atAudioTime) continue;
+      if (scheduled.atAudioTime + Number.EPSILON < atAudioTime) {
+        if (scheduled.toneEnd !== undefined && scheduled.toneEnd > atAudioTime) {
+          scheduled.source.stop(atAudioTime);
+        }
+        continue;
+      }
       stopSource(scheduled.source);
       this.scheduled.delete(scheduled);
     }
@@ -184,6 +292,18 @@ export class WebAudioEngine implements AudioEngine {
   }
 }
 
+/** WebKit can complete a new context's queued auto-start after an immediate close.
+ * Wait for suspension to settle before closing a context that still reports suspended.
+ */
+export async function closeBrowserAudioContext(context: AudioContext): Promise<void> {
+  if (context.state === 'suspended') {
+    // A platform interruption or an overlapping close can reject suspension.
+    // Closing below still releases an owned context.
+    await context.suspend().catch(() => undefined);
+  }
+  if (context.state !== 'closed') await context.close();
+}
+
 export function createBrowserAudioContext(): AudioContext {
   type AudioContextConstructor = new (options?: AudioContextOptions) => AudioContext;
   const browserGlobal = globalThis as typeof globalThis & {
@@ -250,7 +370,7 @@ function normalizeVolume(value: number): number {
   return value;
 }
 
-function stopSource(source: AudioBufferSourceNode): void {
+function stopSource(source: AudioScheduledSourceNode): void {
   try {
     source.stop();
   } catch {

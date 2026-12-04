@@ -1,6 +1,8 @@
 import {
   AudioPerformanceMapper,
   BrowserWakeLockAdapter,
+  ENSEMBLE_LOOKAHEAD_SEC,
+  followEnsembleOutput,
   OffsetServerPerformanceMapper,
   ServerAudioMapper,
   TimelineTransport,
@@ -17,7 +19,14 @@ import {
 } from '@feelmyrythm/core';
 import { nativeBridge } from '@feelmyrythm/mobile';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { buildAccompanimentTones, type ScoreAccompaniment } from './scoreAccompaniment';
 import type { BeatFrame } from '@feelmyrythm/ui';
+import {
+  ORIGINAL_SPEED,
+  practiceSpeedRatio,
+  scaleScoreTimeline,
+  scaleScoreTones,
+} from './scorePracticeSpeed';
 import { createPlatformAudioEngine, type ManagedAudioEngine } from './audioEngine';
 
 export interface MetronomePosition {
@@ -39,12 +48,19 @@ export interface MetronomeController {
   position: MetronomePosition;
   frameSource: () => BeatFrame;
   prepareAudio: () => Promise<void>;
-  start: (measure?: number, pass?: number, withCountIn?: boolean) => Promise<void>;
+  start: (
+    measure?: number,
+    pass?: number,
+    withCountIn?: boolean,
+    accompaniment?: ScoreAccompaniment,
+    practiceSpeedPercent?: number,
+  ) => Promise<void>;
   startSynchronized: (options: {
     measure: number;
     pass: number;
     serverStartTimeMs: number;
     serverOffsetMs: number;
+    latestServerOffsetMs?: () => number;
     withCountIn?: boolean;
   }) => Promise<void>;
   stop: () => void;
@@ -132,7 +148,7 @@ function frameFor(
       isWaiting: fallback.isWaiting ?? false,
     };
   }
-  const audioNow = engine.now();
+  const audioNow = transport.now();
   const visualAudioTime = visualFrameAudioTimeSec(audioNow, visualOffsetMs);
   if (anchor && Math.min(audioNow, visualAudioTime) < anchor.firstAudioTime) {
     return {
@@ -289,13 +305,20 @@ export function lateJoinEntry(
   );
 }
 
-export function useMetronome(map: TempoMap): MetronomeController {
-  const timeline = useMemo(() => expandTimeline(map), [map]);
-  const timelineRef = useRef(timeline);
+export function useMetronome(
+  map: TempoMap,
+  countInSource: 'settings' | 'score' = 'settings',
+): MetronomeController {
+  const sourceTimeline = useMemo(() => expandTimeline(map), [map]);
+  const timelineRef = useRef(sourceTimeline);
+  const practiceSpeed = useRef(ORIGINAL_SPEED);
   const engineRef = useRef<ManagedAudioEngine | null>(null);
+  const usingForegroundAudio = useRef(false);
+  const engineRetirementRef = useRef<Promise<void> | null>(null);
   const engineStartRef = useRef<{ engine: ManagedAudioEngine; promise: Promise<void> } | null>(
     null,
   );
+  const accompanimentRef = useRef<ScoreAccompaniment | undefined>(undefined);
   const transportRef = useRef<TimelineTransport | null>(null);
   const displayAnchorRef = useRef<DisplayAnchor | null>(null);
   const wakeLockRef = useRef<BrowserWakeLockAdapter | null>(null);
@@ -396,18 +419,50 @@ export function useMetronome(map: TempoMap): MetronomeController {
     [clearDisplayPhase, releasePlaybackPower],
   );
 
-  const getAudioEngine = useCallback(() => {
-    const engine =
-      engineRef.current ??
-      createPlatformAudioEngine(Number(localStorage.getItem('fmr.volume') ?? 0.75));
-    engineRef.current = engine;
-    bindExternalStop(engine);
-    return engine;
-  }, [bindExternalStop]);
+  const retireAudioEngine = useCallback((engine: ManagedAudioEngine) => {
+    if ('onStopped' in engine) engine.onStopped = null;
+    const pending = engineStartRef.current;
+    const previous = pending?.engine === engine ? pending.promise : engineRetirementRef.current;
+    const dispose = () => engine.dispose();
+    // Both engines share the device output session. Finish pending starts and releases in order.
+    engineRetirementRef.current = previous ? previous.then(dispose, dispose) : dispose();
+    return engineRetirementRef.current;
+  }, []);
+
+  const getAudioEngine = useCallback(
+    (pitched = false) => {
+      let engine = engineRef.current;
+      if (
+        engine &&
+        ((pitched && !engine.scheduleTone) || (!pitched && usingForegroundAudio.current))
+      ) {
+        void retireAudioEngine(engine);
+        engine = null;
+      }
+      if (!engine) {
+        engine = createPlatformAudioEngine(
+          Number(localStorage.getItem('fmr.volume') ?? 0.75),
+          pitched,
+        );
+        usingForegroundAudio.current = Boolean(pitched && nativeBridge.native);
+      }
+      engineRef.current = engine;
+      bindExternalStop(engine);
+      return engine;
+    },
+    [bindExternalStop, retireAudioEngine],
+  );
 
   const startAudioEngine = useCallback((engine: ManagedAudioEngine): Promise<void> => {
     if (engineStartRef.current?.engine === engine) return engineStartRef.current.promise;
-    const promise = engine.start().finally(() => {
+    const retirement = engineRetirementRef.current;
+    const starting = retirement
+      ? retirement.then(() => {
+          if (engineRef.current === engine && audioRequestedRef.current) return engine.start();
+        })
+      : engine.start();
+    const promise = starting.finally(() => {
+      if (engineRetirementRef.current === retirement) engineRetirementRef.current = null;
       if (engineStartRef.current?.promise === promise) engineStartRef.current = null;
     });
     engineStartRef.current = { engine, promise };
@@ -436,10 +491,22 @@ export function useMetronome(map: TempoMap): MetronomeController {
 
   useEffect(() => {
     const previous = timelineRef.current;
+    const timeline = scaleScoreTimeline(sourceTimeline, practiceSpeed.current);
     timelineRef.current = timeline;
     if (transportRef.current?.isPlaying && previous !== timeline) {
       try {
-        const transition = transportRef.current.queueTimelineTransition(timeline);
+        const accompaniment = accompanimentRef.current;
+        const transition = transportRef.current.queueTimelineTransition(
+          accompaniment
+            ? {
+                ...timeline,
+                tones: scaleScoreTones(
+                  buildAccompanimentTones(map, sourceTimeline, accompaniment),
+                  practiceSpeed.current,
+                ),
+              }
+            : timeline,
+        );
         const anchor = displayAnchorRef.current;
         if (anchor) {
           anchor.timelines = [
@@ -455,7 +522,7 @@ export function useMetronome(map: TempoMap): MetronomeController {
         // The transport may already be at its final measure; a fresh start will use the new map.
       }
     }
-  }, [timeline]);
+  }, [map, sourceTimeline]);
 
   const frameSource = useCallback(
     () =>
@@ -485,7 +552,7 @@ export function useMetronome(map: TempoMap): MetronomeController {
         0,
         displayAnchorRef.current,
       );
-      const audioNow = engine?.now() ?? 0;
+      const audioNow = transport?.now() ?? 0;
       const audibleScheduled =
         engine && transport ? transport.beatQueue.currentAt(audioNow, 4) : null;
       const nextPosition = positionFromFrame(
@@ -538,19 +605,30 @@ export function useMetronome(map: TempoMap): MetronomeController {
       void wakeLockRef.current?.dispose();
       const engine = engineRef.current;
       engineRef.current = null;
-      if (engine && 'onStopped' in engine) engine.onStopped = null;
-      void engine?.dispose();
+      if (engine)
+        void retireAudioEngine(engine).catch((error: unknown) => {
+          console.error('Could not release the audio engine.', error);
+        });
     },
-    [releasePlaybackPower],
+    [releasePlaybackPower, retireAudioEngine],
   );
 
   const start = useCallback(
-    async (measure = 1, pass = 1, withCountIn = true) => {
+    async (
+      measure = 1,
+      pass = 1,
+      withCountIn = true,
+      accompaniment?: ScoreAccompaniment,
+      practiceSpeedPercent = ORIGINAL_SPEED,
+    ) => {
+      const percent = countInSource === 'score' ? practiceSpeedPercent : ORIGINAL_SPEED;
+      const ratio = practiceSpeedRatio(percent);
       const request = ++startRequestRef.current;
       audioRequestedRef.current = true;
       visualOffsetMsRef.current = readVisualOffsetMs();
       transportRef.current?.stop();
-      const engine = getAudioEngine();
+      accompanimentRef.current = accompaniment;
+      const engine = getAudioEngine(Boolean(accompaniment));
       let transport: TimelineTransport | null = null;
       try {
         await startAudioEngine(engine);
@@ -562,8 +640,13 @@ export function useMetronome(map: TempoMap): MetronomeController {
         audioClockRef.current.sampleNow(engine, performance.now());
         transport = new TimelineTransport(engine);
         transportRef.current = transport;
-        const anchorTimelineTimeSec = seekPoint(timelineRef.current, measure, pass);
-        const storedCountIn = localStorage.getItem('fmr.countInMeasures');
+        const timeline = scaleScoreTimeline(sourceTimeline, percent);
+        timelineRef.current = timeline;
+        practiceSpeed.current = percent;
+        const sourceAnchor = seekPoint(sourceTimeline, measure, pass);
+        const anchorTimelineTimeSec = sourceAnchor / ratio;
+        const storedCountIn =
+          countInSource === 'settings' ? localStorage.getItem('fmr.countInMeasures') : null;
         const preferredCountInMeasures: 1 | 2 =
           storedCountIn === '1' || storedCountIn === '2'
             ? (Number(storedCountIn) as 1 | 2)
@@ -572,27 +655,31 @@ export function useMetronome(map: TempoMap): MetronomeController {
           ...map,
           countIn: { ...map.countIn, measures: preferredCountInMeasures },
         };
-        const rawCountIn = withCountIn ? buildCountIn(localPlaybackMap, anchorTimelineTimeSec) : [];
+        const rawCountIn = withCountIn ? buildCountIn(localPlaybackMap, sourceAnchor) : [];
         const countInBeatCount = Math.max(1, ...rawCountIn.map((beat) => beat.beatIndex + 1));
         const countIn = rawCountIn.map((beat) => ({
-          timeSec: beat.timeSec - anchorTimelineTimeSec,
+          timeSec: (beat.timeSec - sourceAnchor) / ratio,
           accent: beat.accent,
           countdown: countInBeatCount - beat.beatIndex,
         }));
         const firstRelative = countIn[0]?.timeSec ?? 0;
+        const scoreTimeline = accompaniment
+          ? {
+              ...timeline,
+              tones: scaleScoreTones(
+                buildAccompanimentTones(map, sourceTimeline, accompaniment, sourceAnchor),
+                percent,
+              ),
+            }
+          : timeline;
         const anchorAudioTime = engine.now() + 0.12 - Math.min(0, firstRelative);
         setDisplayAnchor(timelineRef.current, anchorTimelineTimeSec, anchorAudioTime, countIn);
-        await transport.start({
-          timeline: timelineRef.current,
+        transport.startPrepared({
+          timeline: scoreTimeline,
           anchorTimelineTimeSec,
           anchorAudioTime,
           countIn,
         });
-        if (request !== startRequestRef.current) {
-          transport.stop();
-          if (engineRef.current !== engine || !audioRequestedRef.current) engine.stop();
-          return;
-        }
         transport.scheduler.onEnded = () => {
           audioRequestedRef.current = false;
           clearDisplayPhase();
@@ -615,6 +702,8 @@ export function useMetronome(map: TempoMap): MetronomeController {
     },
     [
       clearDisplayPhase,
+      countInSource,
+      sourceTimeline,
       getAudioEngine,
       keepPlaybackAwake,
       map,
@@ -630,14 +719,17 @@ export function useMetronome(map: TempoMap): MetronomeController {
       pass,
       serverStartTimeMs,
       serverOffsetMs,
+      latestServerOffsetMs,
       withCountIn = true,
     }: {
       measure: number;
       pass: number;
       serverStartTimeMs: number;
       serverOffsetMs: number;
+      latestServerOffsetMs?: () => number;
       withCountIn?: boolean;
     }) => {
+      accompanimentRef.current = undefined;
       const request = ++startRequestRef.current;
       audioRequestedRef.current = true;
       visualOffsetMsRef.current = readVisualOffsetMs();
@@ -650,11 +742,35 @@ export function useMetronome(map: TempoMap): MetronomeController {
           if (engineRef.current !== engine || !audioRequestedRef.current) engine.stop();
           return;
         }
+        const storedOffset = localStorage.getItem('fmr.calibrationOffsetMs');
+        const offsetMs = storedOffset?.trim() ? Number(storedOffset) : Number.NaN;
+        const hasCalibration = Number.isFinite(offsetMs);
+        const manualOffsetSec = hasCalibration ? offsetMs / 1_000 : 0;
+        // Tap calibration measures the residual against the engine's reported latency.
+        const serverClock = new OffsetServerPerformanceMapper(serverOffsetMs);
+        let outputTimestamp = hasCalibration ? undefined : engine.outputTimestamp?.();
+        if (!hasCalibration && !outputTimestamp && engine.waitForOutputTimestamp) {
+          outputTimestamp = await engine.waitForOutputTimestamp(
+            serverClock.serverToPerformance(serverStartTimeMs),
+            () => request === startRequestRef.current,
+          );
+          if (request !== startRequestRef.current) return;
+        }
         audioClockRef.current.clear();
         audioClockRef.current.sampleNow(engine, performance.now());
-        transport = new TimelineTransport(engine);
+        const roomEngine = followEnsembleOutput(
+          engine,
+          outputTimestamp,
+          serverOffsetMs,
+          latestServerOffsetMs,
+        );
+        // The room's pinned map is known in advance, and a stop cancels queued audio.
+        // Keep the next beat ready across a busy renderer or a delayed worker tick.
+        transport = new TimelineTransport(roomEngine, { lookaheadSec: ENSEMBLE_LOOKAHEAD_SEC });
         transportRef.current = transport;
-        const timeline = timelineRef.current;
+        const timeline = sourceTimeline;
+        practiceSpeed.current = ORIGINAL_SPEED;
+        timelineRef.current = timeline;
         let anchorTimelineTimeSec = seekPoint(timeline, measure, pass);
         const rawCountIn = withCountIn ? buildCountIn(map, anchorTimelineTimeSec) : [];
         let countIn = rawCountIn.map((beat, index) => ({
@@ -666,12 +782,11 @@ export function useMetronome(map: TempoMap): MetronomeController {
         }));
         const firstRelative = countIn[0]?.timeSec ?? 0;
         const mapper = new ServerAudioMapper(
-          new OffsetServerPerformanceMapper(serverOffsetMs),
+          serverClock,
           audioClockRef.current,
           () => engine.outputLatency(),
+          outputTimestamp,
         );
-        const manualOffsetSec =
-          Number(localStorage.getItem('fmr.calibrationOffsetMs') ?? 0) / 1_000;
         let anchorAudioTime =
           mapper.serverToScheduledAudio(serverStartTimeMs, manualOffsetSec) - firstRelative;
 
@@ -692,17 +807,12 @@ export function useMetronome(map: TempoMap): MetronomeController {
         }
 
         setDisplayAnchor(timeline, anchorTimelineTimeSec, anchorAudioTime, countIn);
-        await transport.start({
+        transport.startPrepared({
           timeline,
           anchorTimelineTimeSec,
           anchorAudioTime,
           countIn,
         });
-        if (request !== startRequestRef.current) {
-          transport.stop();
-          if (engineRef.current !== engine || !audioRequestedRef.current) engine.stop();
-          return;
-        }
         transport.scheduler.onEnded = () => {
           audioRequestedRef.current = false;
           clearDisplayPhase();
@@ -730,6 +840,7 @@ export function useMetronome(map: TempoMap): MetronomeController {
       map,
       releasePlaybackPower,
       setDisplayAnchor,
+      sourceTimeline,
       startAudioEngine,
     ],
   );

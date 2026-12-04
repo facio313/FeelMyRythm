@@ -20,12 +20,14 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
 import { localDb } from '../lib/localDb';
 import { useMetronome } from '../lib/useMetronome';
 import { createDefaultTempoMap } from '../lib/defaultTempoMap';
+import { readTapMode, recordTempoTap } from '../lib/tapTempo';
 
 const METER_OPTIONS = ['2/4', '3/4', '4/4', '5/4', '6/8', '9/8', '12/8'];
 
@@ -97,6 +99,7 @@ export function MetronomePage() {
     status: user && repertoireItemId ? 'remote-loading' : 'local-loading',
   });
   const tapsRef = useRef<number[]>([]);
+  const tapPressAtRef = useRef<number | undefined>(undefined);
   const fullscreenTapRef = useRef<number | undefined>(undefined);
   const containerRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -579,20 +582,26 @@ export function MetronomePage() {
     return () => window.cancelAnimationFrame(frame);
   }, [bpmDialogOpen]);
 
-  const tapTempo = () => {
-    const now = performance.now();
-    const taps = tapsRef.current;
-    if (taps.length > 0 && now - (taps.at(-1) ?? now) > 2000) taps.length = 0;
-    taps.push(now);
-    if (taps.length > 8) taps.shift();
+  const rememberTapPress = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.isPrimary && event.button === 0) tapPressAtRef.current = performance.now();
+  };
+  const tapTempo = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    const activatedAt = performance.now();
+    const mode = readTapMode();
+    const now =
+      mode === 'full-range' && event.detail > 0
+        ? (tapPressAtRef.current ?? activatedAt)
+        : activatedAt;
+    tapPressAtRef.current = undefined;
+    const { taps, bpm } = recordTempoTap(tapsRef.current, now, mode);
+    tapsRef.current = taps;
     setTapFeedback(taps.length === 1 ? '다시 탭' : `${taps.length}회`);
-    tapFeedbackExpiresAtRef.current = now + 2000;
+    tapFeedbackExpiresAtRef.current = activatedAt + 2000;
     if (tapFeedbackFrameRef.current !== undefined) {
       window.cancelAnimationFrame(tapFeedbackFrameRef.current);
     }
     const clearExpiredFeedback = (frameTime: number) => {
       if (frameTime >= tapFeedbackExpiresAtRef.current) {
-        tapsRef.current.length = 0;
         setTapFeedback('');
         tapFeedbackFrameRef.current = undefined;
         return;
@@ -600,12 +609,7 @@ export function MetronomePage() {
       tapFeedbackFrameRef.current = window.requestAnimationFrame(clearExpiredFeedback);
     };
     tapFeedbackFrameRef.current = window.requestAnimationFrame(clearExpiredFeedback);
-    if (taps.length >= 2) {
-      const intervals = taps.slice(1).map((value, index) => value - taps[index]!);
-      const sorted = [...intervals].sort((a, b) => a - b);
-      const median = sorted[Math.floor(sorted.length / 2)] ?? 500;
-      setBpm(60_000 / median);
-    }
+    if (bpm !== null) setBpm(bpm);
   };
 
   const toggleAccent = (index: number) => {
@@ -1096,6 +1100,10 @@ export function MetronomePage() {
                   aria-label="박자에 맞춰 탭"
                   aria-describedby="tap-tempo-instructions"
                   data-feedback={tapFeedback || undefined}
+                  onPointerDown={rememberTapPress}
+                  onPointerCancel={() => {
+                    tapPressAtRef.current = undefined;
+                  }}
                   onClick={tapTempo}
                   disabled={!mapReadyForPlayback}
                 >
@@ -1131,6 +1139,10 @@ export function MetronomePage() {
                 className="tap-button"
                 aria-label="탭 템포"
                 data-feedback={tapFeedback || undefined}
+                onPointerDown={rememberTapPress}
+                onPointerCancel={() => {
+                  tapPressAtRef.current = undefined;
+                }}
                 onClick={tapTempo}
                 disabled={!mapReadyForPlayback}
               >

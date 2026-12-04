@@ -44,7 +44,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function makeRenderer(load: (xml: string) => Promise<void> = async () => undefined) {
+function makeRenderer(load: (xml: Document) => Promise<void> = async () => undefined) {
   return { load: vi.fn(load), render: vi.fn(), clear: vi.fn() };
 }
 
@@ -54,11 +54,13 @@ describe('MusicXML rendering lifetime', () => {
     osmd.create.mockReturnValue(renderer);
     const container = document.createElement('div');
     const controller = new AbortController();
-    await renderMusicXml(container, '<score/>', controller.signal, vi.fn());
+    await renderMusicXml(container, '<score-partwise/>', controller.signal, vi.fn());
     expect(osmd.create).toHaveBeenCalledWith(
       container.firstElementChild,
       expect.objectContaining({ autoResize: false }),
     );
+    expect(renderer.load.mock.calls[0]?.[0]).toBeInstanceOf(Document);
+    expect(renderer.load.mock.calls[0]?.[0].documentElement.localName).toBe('score-partwise');
     expect(renderer.render).toHaveBeenCalledTimes(1);
     resize();
     expect(frames.size).toBe(0);
@@ -94,11 +96,11 @@ describe('MusicXML rendering lifetime', () => {
     osmd.create.mockReturnValueOnce(old).mockReturnValueOnce(current);
     const container = document.createElement('div');
     const first = new AbortController();
-    const oldLoad = renderMusicXml(container, 'old', first.signal, vi.fn());
+    const oldLoad = renderMusicXml(container, '<score-partwise id="old"/>', first.signal, vi.fn());
     await vi.waitFor(() => expect(old.load).toHaveBeenCalled());
     first.abort();
     const second = new AbortController();
-    await renderMusicXml(container, 'new', second.signal, vi.fn());
+    await renderMusicXml(container, '<score-partwise id="new"/>', second.signal, vi.fn());
     const surface = container.firstElementChild;
     finish();
     await oldLoad;
@@ -112,7 +114,12 @@ describe('MusicXML rendering lifetime', () => {
   it('does not construct a renderer for an already cancelled request', async () => {
     const controller = new AbortController();
     controller.abort();
-    await renderMusicXml(document.createElement('div'), 'old', controller.signal, vi.fn());
+    await renderMusicXml(
+      document.createElement('div'),
+      '<score-partwise id="old"/>',
+      controller.signal,
+      vi.fn(),
+    );
     expect(osmd.create).not.toHaveBeenCalled();
   });
 
@@ -125,15 +132,15 @@ describe('MusicXML rendering lifetime', () => {
     osmd.create.mockReturnValueOnce(failed);
     const controller = new AbortController();
     const container = document.createElement('div');
-    await expect(renderMusicXml(container, 'invalid', controller.signal, vi.fn())).rejects.toThrow(
-      'invalid XML',
-    );
+    await expect(
+      renderMusicXml(container, '<score-partwise id="invalid"/>', controller.signal, vi.fn()),
+    ).rejects.toThrow('invalid XML');
     expect(failed.clear).toHaveBeenCalledTimes(1);
     expect(container.childElementCount).toBe(0);
     const renderer = makeRenderer();
     osmd.create.mockReturnValueOnce(renderer);
     const onError = vi.fn();
-    await renderMusicXml(container, 'valid', controller.signal, onError);
+    await renderMusicXml(container, '<score-partwise id="valid"/>', controller.signal, onError);
     renderer.render.mockImplementationOnce(() => {
       throw new Error('resize failed');
     });

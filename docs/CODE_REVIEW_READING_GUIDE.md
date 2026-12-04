@@ -2038,10 +2038,10 @@ sequenceDiagram
     Member->>Server: JOIN_ROOM
     Server-->>LeaderPage: JOINED · 현재 TRANSPORT
     Server-->>Member: JOINED · 현재 TRANSPORT
-    LeaderPage->>Server: PING · 기기 시각 t0
-    Server-->>LeaderPage: PONG · 서버 시각 t1
-    Member->>Server: PING · 기기 시각 t0
-    Server-->>Member: PONG · 서버 시각 t1
+    LeaderPage->>Server: PING · 응답 식별자 t0
+    Server-->>LeaderPage: PONG · 서버 수신·송신 시각
+    Member->>Server: PING · 응답 식별자 t0
+    Server-->>Member: PONG · 서버 수신·송신 시각
     Note over LeaderPage,Member: 각자 offset 추정 · 사용자 조작으로 오디오 준비
     Leader->>LeaderPage: 합주 시작
     LeaderPage->>Server: CMD_START · measure, pass, countIn
@@ -2244,7 +2244,7 @@ useEffect(() => {
 
 **원본** [roomClient.ts](../apps/web/src/lib/roomClient.ts)의 `openSocket` → [ws.py](../apps/server/app/ws.py)의 `room_socket`
 
-브라우저 URL은 [paths.ts](../apps/web/src/lib/paths.ts)의 `websocketUrl`이 만든다. 웹 경로는 `/feelmyrythm/ws/rooms/{roomId}`이며 HTTPS에서는 `wss:`를 사용한다. 서버 라우트는 `/ws/rooms/{room_id}`다.
+브라우저 URL은 [paths.ts](../apps/web/src/lib/paths.ts)의 `websocketUrl`이 만든다. 새 클라이언트의 웹 경로는 `/feelmyrythm/ws/rooms/{roomId}?clock=4`이며 HTTPS에서는 `wss:`를 사용한다. 쿼리 옵션은 응답에 서버 송신 시각을 포함해 달라는 요청이다. 서버 라우트는 `/ws/rooms/{room_id}`다.
 
 소켓이 열리면 첫 메시지로 `JOIN_ROOM`을 전송한다.
 
@@ -2254,7 +2254,13 @@ socket.addEventListener('open', () => {
   this.pingSamples = [];
   this.pendingPings.clear();
   this.clockEstimator.reset();
-  this.patch({ connected: false, error: undefined });
+  this.patch({
+    connected: false,
+    transport: null,
+    offsetMs: 0,
+    rttMs: Number.POSITIVE_INFINITY,
+    error: undefined,
+  });
   this.send('JOIN_ROOM', {
     roomId: this.roomId,
     accessToken: this.token,
@@ -2325,101 +2331,51 @@ const toggleReady = useCallback(async () => {
 
 ### 4단계. PING과 PONG으로 서버와 기기의 시각 차이를 추정한다
 
-**원본** [roomClient.ts](../apps/web/src/lib/roomClient.ts)의 `pingBurst`, `handle` → [core/clock-sync.ts](../packages/core/src/clock-sync.ts)
-
-기기마다 `performance.now()`의 시작점이 다르다. 서버는 `time.time_ns()`라는 epoch 기준 시각을 사용한다. **OS의 시계를 직접 고치지 않고, 두 시계 사이의 차이를 계산해 변환**한다.
+각 기기는 `performance.now()`로 실제 송신 시각을 보관한다. 전송하는 `t0`는 구 서버도 처리할 수 있도록 밀리초 정수로 반올림한다. 클라이언트는 PONG이 이 정수를 돌려주면 원래의 소수점 송신 시각을 찾는다. [측정 요청과 응답 처리](../apps/web/src/lib/roomClient.ts)
 
 ```ts
-private pingBurst(index: number): void {
-  if (this.snapshot.connectionState !== 'joined') return;
-  if (index >= 10) {
-    this.pingTimer = setTimeout(() => this.pingBurst(0), 10_000);
-    return;
-  }
-  const t0 = Math.round(clientMonotonicNow());
-  this.pendingPings.add(t0);
-  this.send('PING', { t0 });
-  this.pingTimer = setTimeout(() => this.pingBurst(index + 1), 80);
+const t0 = Math.round(sentAt);
+if (!this.pendingPings.has(t0) && this.send('PING', { t0 })) {
+  this.pendingPings.set(t0, sentAt);
 }
 ```
 
-처음에는 기본 80ms 간격으로 10개 PING을 보낸다. 한 묶음을 보낸 뒤 10초를 기다렸다가 다음 묶음을 시작한다. `clientMonotonicNow()`는 `performance.now()`이며, 보내는 `t0`는 반올림한 밀리초다.
-
-서버는 메시지를 받은 직후 `server_receive_time_ns = time.time_ns()`를 기록한다. 참가자 상태를 확인한 뒤 다음 PONG을 돌려준다.
+서버는 메시지를 받으면 시각을 기록하고 참가자 상태를 확인한다. `?clock=4`를 요청한 연결에서는 PONG 전송 직전의 시각도 보낸다. 구 클라이언트에는 수신 시각만 전달한다. [합주방 서버](../apps/server/app/ws.py)
 
 ```python
-await websocket.app.state.rooms.send(
-    websocket,
-    "PONG",
-    {
-        "t0": message.payload.t0,
-        "serverReceiveTimeNs": server_receive_time_ns,
-    },
-    message.request_id,
-)
+pong = {"t0": message.payload.t0, "serverReceiveTimeNs": server_receive_time_ns}
+if four_timestamp_clock:
+    pong["serverSendTimeNs"] = time.time_ns()
+await websocket.app.state.rooms.send(websocket, "PONG", pong, message.request_id)
 ```
 
-프론트는 실제로 기다리던 PING의 응답인지 확인하고 시간 단위를 맞춘다.
+클라이언트는 메시지 이벤트에서 JSON을 읽기 전에 수신 시각을 기록한다. 실제 요청과 대응하는 PONG만 사용하고 서버의 나노초를 밀리초로 바꾼다.
 
 ```ts
-case 'PONG': {
-  const t2 = clientMonotonicNow();
-  const t0 = Number(payload.t0);
-  const t1 = Number(payload.serverReceiveTimeNs) / 1_000_000;
-  if (!Number.isFinite(t0) || !Number.isFinite(t1) || !this.pendingPings.delete(t0)) {
-    this.patch({ error: '잘못된 시계 동기 응답입니다.' });
-    return;
-  }
-  const sample = {
-    clientSendTimeMs: t0,
-    serverTimeMs: t1,
-    clientReceiveTimeMs: t2,
-  };
-```
-
-| 값   | 누가 언제 읽는가              | 단위                                |
-| ---- | ----------------------------- | ----------------------------------- |
-| `t0` | 클라이언트가 PING을 보낼 때   | 기기 `performance.now()` 기준 ms    |
-| `t1` | 서버가 메시지를 받을 때       | 전송은 ns, 클라이언트에서 ms로 변환 |
-| `t2` | 클라이언트가 PONG을 처리할 때 | 기기 `performance.now()` 기준 ms    |
-
-추정식은 다음 코드에 있다. RTT는 **요청이 왕복하는 데 걸린 시간**이다.
-
-```ts
-const rttMs = sample.clientReceiveTimeMs - sample.clientSendTimeMs;
-if (rttMs < 0) throw new RangeError('clientReceiveTimeMs must not precede clientSendTimeMs');
-const clientMidpointTimeMs = (sample.clientSendTimeMs + sample.clientReceiveTimeMs) / 2;
-return {
-  offsetMs: sample.serverTimeMs - clientMidpointTimeMs,
-  rttMs,
-  clientMidpointTimeMs,
-  sample: { ...sample },
+const sample: ClockSyncSample = {
+  clientSendTimeMs: sentAt,
+  clientReceiveTimeMs: receivedAt,
+  serverTimeMs: serverReceiveTimeNs / 1_000_000,
+  ...(serverSendTimeNs === undefined ? {} : { serverSendTimeMs: serverSendTimeNs / 1_000_000 }),
 };
 ```
 
-- `RTT = t2 - t0`
-- `기기의 중간 시각 = (t0 + t2) / 2`
-- `offsetMs = t1 - 기기의 중간 시각`
-- 따라서 `추정 서버 시각 = performance.now() + offsetMs`
+| 표본 | 시계와 의미 |
+|---|---|
+| T0, T3 | 기기가 PING을 보낼 때와 PONG을 받을 때의 단조 시계(ms) |
+| T1, T2 | 서버가 PING을 받을 때와 PONG을 보낼 때의 서버 시계(ms로 환산) |
 
-초기 유효 응답 10개가 모이면 `ClockSyncEstimator.initialize`를 호출한다.
+순수 추정기는 서버 체류 시간 `T2 − T1`을 전체 왕복에서 빼고, 남은 시간의 절반을 요청의 편도 지연으로 사용한다. 구 서버가 T2를 생략하면 서버 체류 시간을 0으로 둬 기존 세 시각 공식을 사용한다. T2가 들어왔는데 값이 유효하지 않거나 순서가 역전됐거나 왕복 시간이 음수라면 해당 표본을 제외한다. [추정기와 이상치 필터](../packages/core/src/clock-sync.ts)
 
-```ts
-if (this.pingSamples.length < this.clockEstimator.initialBurstSize) {
-  this.pingSamples.push(sample);
-  if (this.pingSamples.length === this.clockEstimator.initialBurstSize) {
-    const state = this.clockEstimator.initialize(this.pingSamples);
-    this.patch({ offsetMs: state.offsetMs, rttMs: state.latestRttMs });
-    this.send('REPORT_RTT', { rttMs: state.latestRttMs });
-  }
-  return;
+```text
+네트워크 RTT = (T3 − T0) − (T2 − T1)
+서버와 기기의 시계 차이 = T1 − (T0 + 네트워크 RTT / 2)
+추정 서버 시각 = performance.now() + 시계 차이
 ```
 
-초기 추정에는 10개의 평균이 아니라 **RTT가 가장 짧은 표본의 offset**을 사용한다. 이후 표본은 최소 RTT의 2.5배와 `최소 RTT + 10ms` 중 큰 값보다 RTT가 크면 버리고, 받아들인 offset에는 `기존 값 × 0.8 + 새 값 × 0.2`를 적용한다. 새 측정값을 조금씩 반영하는 가중 평균 방식이다.
+예를 들어 T0가 1,000.25ms, T1이 100,008.25ms, T2가 100,048.25ms, T3가 1,056.25ms라면 전체 왕복은 56ms이고 서버 체류는 40ms다. 네트워크 RTT는 16ms이므로 시계 차이는 99,000ms다. 서버 수신 시각만 사용하면 같은 입력에서 98,980ms가 된다. 이 계산은 서버 처리 시간이 결과에 주는 영향을 보여 준다. 상향 18ms·하향 6ms라면 방향별 차이의 절반인 6ms가 시계 추정에 남는다.
 
-예를 들어 `t0 = 1,000ms`, `t2 = 1,040ms`, 축약한 서버 시각 `t1 = 100,020ms`라면 RTT는 40ms, offset은 `100,020 - 1,020 = 99,000ms`다. 기기의 `performance.now()`가 4,000ms인 순간을 서버 시각 103,000ms로 대응시킬 수 있다. 설명용 숫자이며 실제 측정 기록은 아니다.
-
-**확인할 질문:** 왕복 시간이 짧으면 시각 차이를 완벽하게 아는가? → 이 추정은 왕복 경로의 중간을 기준으로 하므로 편도 지연의 비대칭과 서버 처리 지연에 따른 오차가 남을 수 있다. 최소 RTT 선택과 이상치 제외는 이를 줄이는 방법이다.
+입장·재접속 직후에는 80ms 간격으로 PING을 보내고 유효한 응답 10개 중 RTT가 가장 짧은 표본을 선택한다. 유효 표본이 부족하면 다음 측정 묶음에서 채운다. 초기화 후에는 10초당 한 번 측정한다. 최근 유효 RTT 8개의 최솟값을 기준으로 `최솟값 × 2.5`와 `최솟값 + 10ms` 중 큰 값보다 느린 표본은 시계 보정에 쓰지 않는다. 새 회선의 RTT가 이어지면 예전 최솟값도 필터에서 빠진다. 채택한 시계 차이는 `이전 값 × 0.8 + 새 값 × 0.2`로 반영한다.
 
 ### 5단계. 서버가 권한과 시작점을 검사하고 미래 시각을 정한다
 
@@ -2654,7 +2610,7 @@ useEffect(() => {
 | ------------------------------- | ------------------------------------------------ |
 | `OffsetServerPerformanceMapper` | 서버 epoch ms ↔ 이 기기의 `performance.now()` ms |
 | `AudioPerformanceMapper`        | 이 기기의 performance ms ↔ 오디오 컨텍스트의 초  |
-| `ServerAudioMapper`             | 위 두 변환을 연결하고 출력 지연·수동 보정 적용   |
+| `ServerAudioMapper`             | 출력 프레임 시각 또는 엔진 시계와 수동 보정으로 합주 시각을 예약   |
 
 서버 목표 시각에서 기기의 offset을 빼면 그 기기의 performance 목표 시각이 된다.
 
@@ -2696,27 +2652,12 @@ serverToAudio(serverTimeMs: number): number {
 }
 ```
 
-마지막으로 실제 출력에 필요한 지연을 보정한다.
-
-```ts
-/** Positive calibration means additional audible delay and therefore earlier scheduling. */
-serverToScheduledAudio(serverTimeMs: number, calibrationOffsetSec = 0): number {
-  assertFiniteNumber(calibrationOffsetSec, 'calibrationOffsetSec');
-  const outputLatency = this.outputLatencyProvider();
-  assertFiniteNumber(outputLatency, 'outputLatency');
-  if (outputLatency < 0) throw new RangeError('outputLatency must not be negative');
-  return this.serverToAudio(serverTimeMs) - outputLatency - calibrationOffsetSec;
-}
-```
-
-출력 지연이 양수라면 목표로 듣고 싶은 시각보다 그만큼 먼저 예약한다. `fmr.calibrationOffsetMs`의 수동 보정도 ms에서 초로 바꿔 뺀다. 웹 엔진의 `outputLatency()`는 `baseLatency + outputLatency`를 반환하며, 네이티브 엔진이면 해당 엔진의 값을 사용한다.
-
-하나의 식으로 적으면 다음과 같다. `audioOffsetSec`는 `AudioPerformanceMapper`가 보관한 차이의 중앙값이다.
+합주 클릭은 엔진이 제공하는 두 기준 중 하나로 예약한다. 수동 보정값이 없는 웹 기기는 최근 출력 프레임이 가진 오디오 시각과 그 프레임이 출력된 기기 시각을 사용한다. 출력 지연이 이미 반영된 쌍이어서 추가 차감 없이 목표 시각까지의 차이만 더한다. 현재 쌍이 없으면 보이는 탭의 지원 브라우저에서 12ms마다 최대 144ms 재확인한다. 목표 시각 전에 클릭을 예약할 120ms와 엔진의 출력 지연을 확보해야 재확인할 수 있다. 여유가 없거나, 탭이 숨겨졌거나, 기한 안에 유효한 프레임이 없으면 엔진 시계에서 추정 출력 지연을 뺀다. 네이티브 엔진도 이 경로를 쓴다. 수동 보정값을 저장한 기기는 값이 0ms여도 측정에 사용했던 엔진 지연과 저장값을 함께 적용한다.
 
 ```text
-기기 performance 목표 ms = 서버 목표 ms - serverOffsetMs
-보정 전 오디오 목표 초 = 기기 performance 목표 ms / 1000 + audioOffsetSec
-실제 예약 초 = 보정 전 오디오 목표 초 - 출력 지연 초 - 수동 보정 초
+기기 목표 ms = 서버 목표 ms − serverOffsetMs
+유효 출력 프레임 사용 시 = frame.audioTimeSec + (기기 목표 ms − frame.performanceTimeMs) / 1000
+엔진 지연 사용 시 = serverToAudio(서버 목표 ms) − 엔진 출력 지연 초 − 수동 보정 초
 ```
 
 `fmr.visualOffsetMs`는 실습 03의 화면 표시 보정이며 위 소리 예약 식에 합치지 않는다. 서로 다른 종류의 보정을 같은 값으로 읽지 않는 것이 중요하다.
@@ -2727,7 +2668,7 @@ serverToScheduledAudio(serverTimeMs: number, calibrationOffsetSec = 0): number {
 
 다음은 **시계 추정과 출력 지연이 정확하다고 가정한 계산 예시**다. 실제 동기화 성능을 측정한 값은 아니다. 서버 시각은 읽기 쉬운 축약값을 사용한다.
 
-같은 순간을 다음과 같이 읽었다고 가정한다.
+두 기기 모두 수동 보정값을 저장해 엔진 지연을 사용하는 예다. 참가자 B는 측정값 0ms를 명시적으로 저장했다.
 
 | 값                       | 참가자 A       | 참가자 B        |
 | ------------------------ | -------------- | --------------- |
@@ -2755,7 +2696,7 @@ serverToScheduledAudio(serverTimeMs: number, calibrationOffsetSec = 0): number {
 
 **원본** [useMetronome.ts](../apps/web/src/lib/useMetronome.ts)의 `startSynchronized`
 
-훅은 기존 재생을 멈추고 엔진 준비를 기다린 다음, 취소된 시작 요청인지 확인한다. 그 뒤 오디오 시각 표본과 선택한 시작점을 준비한다.
+훅은 기존 재생을 멈추고 엔진 준비를 기다린 다음, 현재 요청인지 확인한다. 수동 보정값과 최근 출력 프레임을 확인한 뒤 오디오 시각을 다시 읽어 예약 기준을 만든다. 첫 출력 프레임을 기다리던 중에 사용자가 정지하거나 새 시작을 요청하면 이전 요청은 이 단계로 넘어오지 않는다.
 
 ```ts
 audioClockRef.current.clear();
@@ -2781,12 +2722,11 @@ const firstRelative = countIn[0]?.timeSec ?? 0;
 
 ```ts
 const mapper = new ServerAudioMapper(
-  new OffsetServerPerformanceMapper(serverOffsetMs),
+  serverClock,
   audioClockRef.current,
   () => engine.outputLatency(),
+  outputTimestamp,
 );
-const manualOffsetSec =
-  Number(localStorage.getItem('fmr.calibrationOffsetMs') ?? 0) / 1_000;
 let anchorAudioTime =
   mapper.serverToScheduledAudio(serverStartTimeMs, manualOffsetSec) - firstRelative;
 ```
@@ -2915,7 +2855,7 @@ if ((transport?.status === 'idle' || transport?.status === 'stopped') && playing
 | ----------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | 음악 데이터 | 방이 고정한 revision을 REST로 조회하고, WebSocket 연결·재생 전에 revision 일치를 검사한다. | 일치하지 않거나 조회에 실패하면 동기 재생으로 들어가지 않는다. 기존 방을 최신 맵으로 자동 교체하지 않는다.       |
 | 시작 계획   | 서버가 한 번 정한 시작 시각과 `(measure, pass, countIn)`을 모든 참가자에게 보낸다.         | 각 기기에 시계 추정값과 준비된 오디오가 필요하다. 늦으면 마디 경계 합류 분기를 탄다.                             |
-| 실제 발음   | 서버→기기→오디오 시계 변환과 출력 지연·수동 보정으로 예약한다.                             | 네트워크 비대칭, 출력 지연 추정, 장치별 시계 변화에 따른 오차는 남는다. 물리적 동시 발음은 별도 측정이 필요하다. |
+| 실제 발음   | 서버 시각을 기기의 출력 프레임 또는 엔진 지연·수동 보정으로 변환해 예약한다.                             | 네트워크 비대칭, 출력 지연 추정, 장치별 시계 변화에 따른 오차는 남는다. 물리적 동시 발음은 별도 측정이 필요하다. |
 
 **주기적인 PING이 진행 중인 소리를 계속 다시 맞추는가?** `RoomClient`는 offset 추정을 갱신하지만, 페이지는 같은 `serverStartTime`을 이미 처리했다면 `startSynchronized`를 다시 호출하지 않는다. 훅이 시작 시 계산한 `anchorAudioTime`을 이후 PONG마다 자동으로 다시 계산해 transport에 적용하는 경로도 없다. 현재 코드를 **같은 시작점을 맞추고 기기별 타임라인을 전개하는 구조**로 읽어야 하며, 연주 중 모든 기기의 장기 드리프트까지 계속 교정한다고 설명하면 안 된다.
 
@@ -2970,7 +2910,7 @@ expect(mapper.audioToServer(6)).toBeCloseTo(serverTime, 8);
 expect(mapper.serverToScheduledAudio(serverTime, 0.01)).toBeCloseTo(5.96, 8);
 ```
 
-서버 목표가 오디오 6초에 해당해도, 출력 지연 0.03초와 수동 보정 0.01초를 빼면 예약은 5.96초가 된다. 이 검증은 **변환 계산**의 근거이며, 실제 스피커에서 오차 없이 들렸다는 측정은 아니다.
+엔진 지연을 사용하는 이 예에서 서버 목표에 해당하는 오디오 6초에서 출력 지연 0.03초와 수동 보정 0.01초를 빼면 예약은 5.96초가 된다. 이 검증은 **변환 계산**의 근거이며, 실제 스피커에서 오차 없이 들렸다는 측정은 아니다.
 
 직접 리뷰하며 다음 질문에 답을 적어본다.
 
@@ -2978,7 +2918,7 @@ expect(mapper.serverToScheduledAudio(serverTime, 0.01)).toBeCloseTo(5.96, 8);
 - [ ] 방의 revision은 언제 결정되며, 기존 방에서 최신 맵을 다시 조회하는가?
 - [ ] WebSocket 연결 완료, `JOINED`, 오디오 준비, 시계 추정 완료는 어떻게 다른가?
 - [ ] 준비 완료 인원이 부족하면 서버가 시작을 거부하는가?
-- [ ] `t0`, `t1`, `t2`는 어느 시계와 단위를 사용하는가?
+- [ ] 네 시각 중 어떤 두 값이 서버 체류 시간을 나타내며, 전송한 정수 `t0`와 실제 기기 송신 시각은 어떻게 연결되는가?
 - [ ] 시각 차이를 계산할 때 처음 10개 응답 중 어떤 표본을 사용하는가?
 - [ ] 참가자별 offset과 `AudioContext.currentTime`이 달라도 같은 목표를 예약할 수 있는 이유는 무엇인가?
 - [ ] 예비박이 켜져 있을 때 `serverStartTime`과 `anchorAudioTime`은 각각 무엇의 시작인가?
@@ -8066,7 +8006,7 @@ return 'controlled';
 
 ### 튜너 1단계. 사용자의 시작 버튼으로 마이크를 연다
 
-**원본** [TunerPage.tsx](../apps/web/src/pages/TunerPage.tsx) · 발췌 시점 37–70행
+**원본** [TunerPage.tsx](../apps/web/src/pages/TunerPage.tsx) · 발췌 시점 71–97행
 
 ```tsx
 async function start() {
@@ -8089,13 +8029,7 @@ async function start() {
       engine.stop();
       return;
     }
-    const description = error instanceof Error ? error.message : String(error);
-    setStartError(description);
-    notify({
-      title: '마이크를 시작하지 못했습니다.',
-      description,
-      tone: 'danger',
-    });
+    setStartError(microphoneErrorMessage(error));
   } finally {
     if (request === startRequestRef.current && engineRef.current === engine) {
       startPendingRef.current = false;
@@ -8107,7 +8041,7 @@ async function start() {
 
 페이지 mount 때 `TunerEngine({windowSize:4096})`를 만들고 `onReading`을 React 상태에 연결한다. 시작 버튼은 A4 기준음을 설정한 뒤 `engine.start()`를 기다린다. 중복 시작은 ref로 막고, 기다리는 사이 사용자가 정지하거나 페이지를 떠났다면 요청 번호와 engine 참조를 비교해 늦은 결과를 버린다.
 
-**원본** [tuner.ts](../packages/audio/src/tuner.ts) · 발췌 시점 304–316행
+**원본** [tuner.ts](../packages/audio/src/tuner.ts) · 발췌 시점 285–297행
 
 ```ts
 const stream = await this.mediaDevices.getUserMedia({
@@ -8129,7 +8063,7 @@ this.stream = stream;
 
 ### 튜너 2단계. AudioWorklet은 샘플을 모으고 TypeScript가 분석한다
 
-**원본** [tuner.ts](../packages/audio/src/tuner.ts) · 발췌 시점 331–350행
+**원본** [tuner.ts](../packages/audio/src/tuner.ts) · 발췌 시점 316–335행
 
 ```ts
 const source = context.createMediaStreamSource(stream);
@@ -8143,7 +8077,7 @@ silentGain.gain.value = 0;
 worklet.port.onmessage = (event: MessageEvent<Float32Array | ArrayBuffer>) => {
   const frame =
     event.data instanceof Float32Array ? event.data : new Float32Array(event.data);
-  this.processFrame(frame, context.sampleRate);
+  this.processFrame(frame, analysisRate);
 };
 source.connect(worklet);
 worklet.connect(silentGain);
@@ -8154,7 +8088,7 @@ this.silentGain = silentGain;
 this.running = true;
 ```
 
-`workletSource`가 입력을 window 크기만큼 모아 메시지로 보낸다. 메인 쪽의 `port.onmessage`는 받은 프레임을 `processFrame`에 전달한다. 이 구현에서 YIN 계산 전체를 Worklet 안에서 실행하는 것은 아니다.
+`workletSource`는 48kHz를 넘는 입력에 두 단계 이동평균 필터를 적용하고 일정한 간격으로 샘플을 취한다. 그 결과를 window 크기만큼 모아 메시지로 보낸다. `analysisRate`는 이 프레임의 실제 샘플링 주파수다. 메인 쪽의 `port.onmessage`는 받은 프레임을 `processFrame`에 전달한다. 이 구현에서 YIN 계산 전체를 Worklet 안에서 실행하는 것은 아니다.
 
 `silentGain.gain.value=0`으로 출력에 연결하므로 마이크 소리를 스피커로 그대로 재생하지 않는다. 프레임 수집을 위한 오디오 그래프와 사용자가 듣는 메트로놈 출력 그래프를 구별한다.
 
@@ -8168,7 +8102,7 @@ this.running = true;
 4. 최소점 주변을 보간한 `periodSamples`로 `sampleRate / periodSamples`를 계산한다.
 5. `processFrame`이 기본 5개 주파수의 중앙값으로 흔들림을 줄인 뒤 아래 음이름 변환을 호출한다.
 
-**원본** [tuner.ts](../packages/audio/src/tuner.ts) · 발췌 시점 119–132행
+**원본** [tuner.ts](../packages/audio/src/tuner.ts) · 발췌 시점 100–113행
 
 ```ts
 export function frequencyToNote(frequency: number, a4 = 440): NoteReading {
@@ -8187,7 +8121,7 @@ export function frequencyToNote(frequency: number, a4 = 440): NoteReading {
 }
 ```
 
-`midiFloat`는 기준 A4를 중심으로 반음 위치를 계산하고, 가장 가까운 정수 음과의 차이가 cents다. 100 cents가 반음이다. A4=440Hz일 때 440Hz는 A4·0 cents, 442Hz는 약 +7.85 cents다. 기준을 442Hz로 바꾸면 같은 442Hz가 0 cents가 된다. 화면의 `inTune`은 편차의 절댓값이 3 cents 이하인지로 정한다.
+`midiFloat`는 기준 A4를 중심으로 반음 위치를 계산하고, 가장 가까운 정수 음과의 차이가 cents다. 100 cents가 반음이다. A4=440Hz일 때 440Hz는 A4·0 cents, 442Hz는 약 +7.85 cents다. 기준을 442Hz로 바꾸면 같은 442Hz가 0 cents가 된다. 화면에서는 자동 모드일 때 이 값을 그대로 사용한다. 고정 목표 모드에서는 측정 MIDI 음과 선택 MIDI 음의 반음 차이에 100을 곱해 더한다. 선택한 목표 기준 편차가 ±3센트이면 일치로 표시한다.
 
 `processFrame`은 검출 실패 시 null을 보내고, 연속 세 번 실패하면 중앙값 버퍼도 비운다. `stop`·unmount에서는 media track을 멈추고 node를 disconnect하며 소유한 AudioContext를 닫는다. 마이크 사용 표시만 끄고 실제 입력을 계속 유지하지 않는지 여기서 확인한다.
 
@@ -8279,21 +8213,26 @@ localStorage.setItem('fmr.calibrationOffsetMs', String(offset));
 
 ### 보정 6단계. 동기 재생의 청취 시각을 앞당겨 예약한다
 
-**원본** [useMetronome.ts](../apps/web/src/lib/useMetronome.ts) · 발췌 시점 668–676행
+**원본** [useMetronome.ts](../apps/web/src/lib/useMetronome.ts)의 `startSynchronized`
 
 ```ts
-const mapper = new ServerAudioMapper(
-  new OffsetServerPerformanceMapper(serverOffsetMs),
-  audioClockRef.current,
-  () => engine.outputLatency(),
-);
-const manualOffsetSec =
-  Number(localStorage.getItem('fmr.calibrationOffsetMs') ?? 0) / 1_000;
-let anchorAudioTime =
-  mapper.serverToScheduledAudio(serverStartTimeMs, manualOffsetSec) - firstRelative;
+const storedOffset = localStorage.getItem('fmr.calibrationOffsetMs');
+const offsetMs = storedOffset?.trim() ? Number(storedOffset) : Number.NaN;
+const hasCalibration = Number.isFinite(offsetMs);
+const manualOffsetSec = hasCalibration ? offsetMs / 1_000 : 0;
+// Tap calibration measures the residual against the engine's reported latency.
+const serverClock = new OffsetServerPerformanceMapper(serverOffsetMs);
+let outputTimestamp = hasCalibration ? undefined : engine.outputTimestamp?.();
+if (!hasCalibration && !outputTimestamp && engine.waitForOutputTimestamp) {
+  outputTimestamp = await engine.waitForOutputTimestamp(
+    serverClock.serverToPerformance(serverStartTimeMs),
+    () => request === startRequestRef.current,
+  );
+  if (request !== startRequestRef.current) return;
+}
 ```
 
-합주의 `startSynchronized`는 서버 시작 시각을 로컬 오디오 시계로 옮기면서 자동 출력 지연과 수동 offset을 반영한다. 양수 29.5ms는 예약을 그만큼 앞당긴다. 공용 계산의 의미는 [core/calibration.ts](../packages/core/src/calibration.ts)의 `calibratedAudioScheduleTime`, 실제 합주 경로는 [실습 04](#실습-04-합주-시작과-시계-동기화)의 `ServerAudioMapper`에서 확인한다.
+합주의 `startSynchronized`는 저장된 유한한 보정값을 읽으면 측정 당시의 기준인 엔진 출력 지연과 이 값을 함께 반영한다. 저장된 양수 29.5ms는 예약을 그만큼 앞당긴다. 보정값이 없는 웹 기기는 유효한 출력 프레임을 얻으면 그 시각 쌍으로 직접 예약한다. 첫 쌍을 기다린 경우에는 `request`가 여전히 현재 요청인지 확인하고 진행한다. 공용 계산의 의미는 [core/calibration.ts](../packages/core/src/calibration.ts)의 `calibratedAudioScheduleTime`, 실제 합주 경로는 [실습 04](#실습-04-합주-시작과-시계-동기화)의 `ServerAudioMapper`에서 확인한다.
 
 **현재 `useMetronome.start`의 개인 재생은 `engine.now()+0.12` 기반의 별도 시작 경로이며, 위 수동 offset 조회는 `startSynchronized`에 있다.** 보정 저장이 개인 재생의 시작 지연까지 같은 방식으로 바꾼다고 확대해 설명하지 않는다. 개인 재생과 합주는 기준 시각을 정하는 목적부터 다르다.
 

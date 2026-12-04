@@ -12,10 +12,9 @@ test('667×375 tuner keeps the note, cents reading, and microphone action visibl
   await expect(note).toBeVisible();
   await expect(cents).toBeVisible();
   await expect(action).toBeVisible();
-  await expect(page.getByRole('meter', { name: '튜닝 편차' })).toHaveAttribute(
-    'aria-valuetext',
-    '음을 기다리는 중',
-  );
+  await expect(page.getByRole('status', { name: '조율 안내' })).toHaveText('튜닝 시작을 누르세요');
+  await expect(page.getByRole('meter', { name: '튜닝 편차' })).toHaveCount(0);
+  await expect(page.locator('.tuner-needle')).toHaveCount(0);
 
   const geometry = await page.evaluate(() => {
     const selectors = ['.tuner-note', '.tuner-reading strong', '.tuner-mic-button'];
@@ -61,6 +60,66 @@ test('667×375 tuner keeps the note, cents reading, and microphone action visibl
   await expect(a442).toBeFocused();
   await expect(a442).toHaveAttribute('aria-checked', 'true');
 });
+
+for (const sampleRate of [48_000, 96_000]) {
+  test(`tuner follows a ${sampleRate} Hz microphone through silence, a low bass string, and fixed A4`, async ({
+    page,
+  }) => {
+    // Provide only the input stream. The app creates its real AudioWorklet,
+    // detects the pitch, stabilizes it, and drives the normal screen.
+    await page.addInitScript((rate) => {
+      const BrowserAudioContext = window.AudioContext;
+      window.AudioContext = class extends BrowserAudioContext {
+        constructor(options?: AudioContextOptions) {
+          super({ ...options, sampleRate: rate });
+        }
+      };
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+        value: async () => {
+          const audio = new AudioContext();
+          await audio.resume();
+          const oscillator = audio.createOscillator();
+          const gain = audio.createGain();
+          gain.gain.value = 0;
+          const output = audio.createMediaStreamDestination();
+          oscillator.connect(gain).connect(output);
+          oscillator.start();
+          window.addEventListener('tuner-test-tone', ((event: CustomEvent<number>) => {
+            if (event.detail > 0) oscillator.frequency.value = event.detail;
+            gain.gain.value = event.detail > 0 ? 0.4 : 0;
+          }) as EventListener);
+          return output.stream;
+        },
+      });
+    }, sampleRate);
+    const play = (frequency: number) =>
+      page.evaluate((value) => {
+        window.dispatchEvent(new CustomEvent('tuner-test-tone', { detail: value }));
+      }, frequency);
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.goto('/feelmyrythm/tuner');
+    await page.getByRole('button', { name: '튜닝 시작' }).click();
+    const status = page.getByRole('status', { name: '조율 안내' });
+    const meter = page.getByRole('meter', { name: '튜닝 편차' });
+    await expect(status).toContainText('한 음을 길게 연주하세요');
+    await expect(meter).toHaveCount(0);
+
+    await play(41.2034);
+    await expect(status).toContainText('E1 기준. 음정이 맞아요');
+    await page.getByRole('combobox', { name: '목표음' }).selectOption('바이올린-A4');
+    await play(453.4);
+    await expect(status).toContainText('A4 기준. 조금 낮추세요');
+    await expect(meter).toHaveAttribute('aria-valuetext', /A4 기준 \+5\d\.\d센트/);
+    await play(438);
+    await expect(status).toContainText('조금 높이세요');
+    await play(440);
+    await expect(status).toContainText('A4 기준. 음정이 맞아요');
+    await play(0);
+    await expect(meter).toHaveCount(0);
+    await page.getByRole('button', { name: '마이크 끄기' }).click();
+    await expect(status).toHaveText('튜닝 시작을 누르세요');
+  });
+}
 
 test('stand mode removes hidden controls from focus and exits on a touch double-tap', async ({
   page,

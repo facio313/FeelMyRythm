@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CLICK_KINDS, WebAudioEngine } from '../src/index.js';
 
@@ -141,5 +141,75 @@ describe('WebAudioEngine', () => {
     expect(engine.isReady).toBe(true);
     engine.scheduleClick(5, 'beat');
     expect(context.sources.at(-1)?.startedAt).toBe(5);
+  });
+
+  it('exposes only current output frames from the running context', async () => {
+    let now = 2_000;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const context = new FakeAudioContext();
+      const engine = new WebAudioEngine({ context: context as unknown as AudioContext });
+      await engine.start();
+      expect(engine.outputTimestamp()).toBeUndefined();
+
+      const read = vi.fn<() => AudioTimestamp>();
+      Object.assign(context, { getOutputTimestamp: read });
+      now = 2_100;
+      for (const timestamp of [
+        { contextTime: 0, performanceTime: 0 },
+        { contextTime: NaN, performanceTime: now },
+        { contextTime: 4.5, performanceTime: now },
+        { contextTime: 3.95 },
+        { contextTime: 3.95, performanceTime: now + 50 },
+      ]) {
+        read.mockReturnValue(timestamp);
+        expect(engine.outputTimestamp()).toBeUndefined();
+      }
+      read.mockReturnValue({ contextTime: 3.95, performanceTime: now - 5 });
+      expect(engine.outputTimestamp()).toEqual({ audioTimeSec: 3.95, performanceTimeMs: 2_095 });
+      engine.stop();
+      expect(engine.outputTimestamp()).toBeUndefined();
+      now += 25;
+      await engine.start();
+      expect(engine.outputTimestamp()).toBeUndefined();
+      read.mockReturnValue({ contextTime: 3.98, performanceTime: now });
+      expect(engine.outputTimestamp()).toEqual({ audioTimeSec: 3.98, performanceTimeMs: 2_125 });
+      now += 5_000;
+      expect(engine.outputTimestamp()).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('uses the first silent output frame and bounds the wait by the playback deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const context = new FakeAudioContext();
+      const engine = new WebAudioEngine({ context: context as unknown as AudioContext });
+      await engine.start();
+      const current = () => true;
+      expect(await engine.waitForOutputTimestamp(3_000, current)).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+      const read = vi.fn<() => AudioTimestamp>(() => ({ contextTime: 0, performanceTime: 0 }));
+      Object.assign(context, { getOutputTimestamp: read });
+      // Only 10 ms remain after reserving the reported 30 ms latency and 120 ms lookahead.
+      expect(await engine.waitForOutputTimestamp(160, current)).toBeUndefined();
+      expect(await engine.waitForOutputTimestamp(-100, current)).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+      const waiting = engine.waitForOutputTimestamp(3_000, current);
+      await vi.advanceTimersByTimeAsync(12);
+      expect(read).toHaveBeenCalledTimes(1);
+      read.mockReturnValueOnce({ contextTime: 3.95, performanceTime: 23 });
+      await vi.advanceTimersByTimeAsync(12);
+      expect(await waiting).toEqual({ audioTimeSec: 3.95, performanceTimeMs: 23 });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const noFrames = engine.waitForOutputTimestamp(3_000, current);
+      await vi.advanceTimersByTimeAsync(144);
+      expect(await noFrames).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

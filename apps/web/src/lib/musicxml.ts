@@ -1,15 +1,22 @@
-import type { TempoMap, TempoSection } from '@feelmyrythm/core';
+import { parseScoreDocument } from './musicxml-elements';
+import { alignPartwiseMeasures } from './musicxml-measure-alignment';
+import { renderedMusicXmlRegions, type ScoreRegion } from './musicxml-layout';
+export { musicXmlToTempoMap } from './musicxml-tempo';
 import { unzip, unzipSync, type UnzipFileInfo } from 'fflate';
 
 const MAX_MUSIC_XML_BYTES = 50 * 1024 * 1024;
 const MAX_CONTAINER_BYTES = 64 * 1024;
 const MAX_ARCHIVE_ENTRIES = 2048;
+export const MUSIC_XML_FILES = '.musicxml,.xml,.mxl,.musicmxl';
+export const isMusicXmlName = (name: string): boolean =>
+  /\.(?:musicxml|xml|mxl|musicmxl)$/i.test(name);
 
-const text = (element: Element | null, selector: string): string | null =>
-  element?.querySelector(selector)?.textContent?.trim() ?? null;
-
-const optionalNumber = (value: string | null): number =>
-  value === null || value === '' ? Number.NaN : Number(value);
+export async function isCompressedMusicXml(file: File): Promise<boolean> {
+  const filename = file.name.toLowerCase();
+  if (!filename.endsWith('.musicmxl')) return filename.endsWith('.mxl');
+  const signature = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  return signature[0] === 0x50 && signature[1] === 0x4b && signature[2] === 3 && signature[3] === 4;
+}
 
 async function decodeMusicXml(bytes: Uint8Array): Promise<string> {
   const entries = new Map<string, UnzipFileInfo>();
@@ -45,7 +52,9 @@ async function decodeMusicXml(bytes: Uint8Array): Promise<string> {
     if (containerXml.querySelector('parsererror')) {
       throw new Error('MXL container.xml 문법을 확인해 주세요.');
     }
-    target = containerXml.querySelector('rootfile')?.getAttribute('full-path') ?? target;
+    target =
+      containerXml.getElementsByTagNameNS('*', 'rootfile')[0]?.getAttribute('full-path') ??
+      undefined;
   }
   if (!target || /^META-INF\//i.test(target)) throw new Error('MXL에 MusicXML 악보가 없습니다.');
   return extract(target, MAX_MUSIC_XML_BYTES);
@@ -53,94 +62,10 @@ async function decodeMusicXml(bytes: Uint8Array): Promise<string> {
 
 export async function readMusicXml(file: File): Promise<string> {
   if (file.size > MAX_MUSIC_XML_BYTES) throw new Error('MusicXML 파일은 50 MiB 이하여야 합니다.');
-  if (file.name.toLowerCase().endsWith('.mxl')) {
+  if (await isCompressedMusicXml(file)) {
     return decodeMusicXml(new Uint8Array(await file.arrayBuffer()));
   }
   return file.text();
-}
-
-export function musicXmlToTempoMap(xml: string, title = 'MusicXML'): TempoMap {
-  const document = new DOMParser().parseFromString(xml, 'application/xml');
-  if (document.querySelector('parsererror')) throw new Error('MusicXML 문법을 확인해 주세요.');
-  const part = document.querySelector('part');
-  const measures = [...(part?.querySelectorAll(':scope > measure') ?? [])];
-  if (measures.length === 0) throw new Error('MusicXML에서 마디를 찾지 못했습니다.');
-
-  const sections: TempoSection[] = [];
-  let currentNum = 4;
-  let currentDenom = 4;
-  let currentBpm = 120;
-  let currentStart = 1;
-
-  const flush = (endMeasure: number) => {
-    if (endMeasure < currentStart) return;
-    sections.push({
-      id: crypto.randomUUID(),
-      label: sections.length === 0 ? title : `Section ${sections.length + 1}`,
-      startMeasure: currentStart,
-      endMeasure,
-      timeSignature: { num: currentNum, denom: currentDenom },
-      bpm: currentBpm,
-      beatUnit: currentDenom === 8 && currentNum % 3 === 0 ? 'dottedQuarter' : 'quarter',
-      accentPattern: Array.from(
-        { length: currentDenom === 8 && currentNum % 3 === 0 ? currentNum / 3 : currentNum },
-        (_, index) => (index === 0 ? 2 : 1),
-      ),
-      subdivision: 1,
-    });
-  };
-
-  measures.forEach((measure, index) => {
-    const nextNum = Number(text(measure, 'attributes time beats') ?? currentNum);
-    const nextDenom = Number(text(measure, 'attributes time beat-type') ?? currentDenom);
-    const metronomeBpm = optionalNumber(text(measure, 'direction metronome per-minute'));
-    const soundBpm = optionalNumber(
-      measure.querySelector('sound[tempo]')?.getAttribute('tempo') ?? null,
-    );
-    const nextBpm = Number.isFinite(soundBpm)
-      ? soundBpm
-      : Number.isFinite(metronomeBpm)
-        ? metronomeBpm
-        : currentBpm;
-    if (
-      index > 0 &&
-      (nextNum !== currentNum || nextDenom !== currentDenom || nextBpm !== currentBpm)
-    ) {
-      flush(index);
-      currentStart = index + 1;
-    }
-    currentNum = nextNum;
-    currentDenom = nextDenom;
-    currentBpm = nextBpm;
-  });
-  flush(measures.length);
-
-  const jumps: TempoMap['jumps'] = [];
-  let repeatStart = 1;
-  measures.forEach((measure, index) => {
-    const number = index + 1;
-    const forward = measure.querySelector('barline repeat[direction="forward"]');
-    if (forward) repeatStart = number;
-    const backward = measure.querySelector('barline repeat[direction="backward"]');
-    if (backward) {
-      const times = Number(backward.getAttribute('times') ?? 2);
-      jumps.push({ type: 'repeat', startMeasure: repeatStart, endMeasure: number, times });
-    }
-  });
-
-  const firstMeasure = measures[0];
-  const implicit = firstMeasure?.getAttribute('implicit') === 'yes';
-
-  return {
-    id: crypto.randomUUID(),
-    repertoireItemId: 'local',
-    revision: 1,
-    totalMeasures: measures.length,
-    ...(implicit ? { anacrusis: { beats: 1 } } : {}),
-    sections,
-    jumps,
-    countIn: { measures: 1, useSectionMeter: true },
-  };
 }
 
 export async function renderMusicXml(
@@ -148,6 +73,7 @@ export async function renderMusicXml(
   xml: string,
   signal: AbortSignal,
   onError: (error: unknown) => void,
+  onLayout?: (regions: ScoreRegion[], warnings: string[]) => void,
 ): Promise<void> {
   const { OpenSheetMusicDisplay } = await import('opensheetmusicdisplay');
   if (signal.aborted) return;
@@ -170,13 +96,23 @@ export async function renderMusicXml(
   };
   signal.addEventListener('abort', cleanup, { once: true });
   try {
-    await renderer.load(xml);
+    const root = parseScoreDocument(xml);
+    const warnings = new Set<string>();
+    alignPartwiseMeasures(root, (message) => warnings.add(message));
+    // OSMD treats a declaration-free string as a URL. A validated Document is always local XML.
+    await renderer.load(root.ownerDocument);
     if (signal.aborted) {
       // load() may finish after cleanup and repopulate the instance's sheet.
       renderer.clear();
       return;
     }
-    renderer.render();
+    const render = () => {
+      renderer.render();
+      const pageSurface = container.closest<HTMLElement>('.score-page-surface');
+      if (onLayout && pageSurface)
+        onLayout(renderedMusicXmlRegions(renderer, surface, pageSurface), [...warnings]);
+    };
+    render();
     let width = container.clientWidth;
     observer = new ResizeObserver(() => {
       if (signal.aborted || container.clientWidth === width) return;
@@ -186,7 +122,7 @@ export async function renderMusicXml(
         frame = undefined;
         if (signal.aborted) return;
         try {
-          renderer.render();
+          render();
         } catch (error) {
           cleanup();
           onError(error);

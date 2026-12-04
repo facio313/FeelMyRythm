@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import zipfile
 from datetime import timedelta
 from typing import Any
 
@@ -33,7 +35,9 @@ def _pen_annotation() -> dict[str, Any]:
     }
 
 
-def _uploaded_score(client: TestClient, ensemble: dict[str, Any]) -> dict[str, Any]:
+def _uploaded_score(
+    client: TestClient, ensemble: dict[str, Any], filename: str = "part.pdf"
+) -> dict[str, Any]:
     repertoire_id = ensemble["repertoire"]["id"]
     leader_headers = auth(ensemble["leader"]["accessToken"])
     payload = b"%PDF-1.7\nscore-data"
@@ -41,7 +45,7 @@ def _uploaded_score(client: TestClient, ensemble: dict[str, Any]) -> dict[str, A
         f"/api/repertoire/{repertoire_id}/scores/presign",
         headers=leader_headers,
         json={
-            "filename": "part.pdf",
+            "filename": filename,
             "contentType": "application/pdf",
             "sizeBytes": len(payload),
             "kind": "part",
@@ -95,7 +99,7 @@ def test_local_presigned_upload_download_and_score_permissions(
         },
     )
     assert denied.status_code == 403
-    score = _uploaded_score(client, ensemble)
+    score = _uploaded_score(client, ensemble, "실내악 파트보.pdf")
     assert score["uploadStatus"] == "ready"
     download = client.get(
         f"/api/scores/{score['id']}/download",
@@ -682,7 +686,13 @@ def test_log_anchors_require_a_renderable_shape_and_matching_repertoire(
     assert cross_repertoire.status_code == 422
 
 
-def test_musicxml_parser_builds_tempo_and_repeat_draft(client: TestClient, ensemble: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    ("filename", "compressed"),
+    [("etude.musicxml", False), ("etude.mxl", True), ("etude.MUSICMXL", False), ("etude.musicmxl", True)],
+)
+def test_musicxml_parser_builds_tempo_and_repeat_draft(
+    client: TestClient, ensemble: dict[str, Any], filename: str, compressed: bool
+) -> None:
     xml = b"""<?xml version="1.0"?>
     <score-partwise version="4.0">
       <work><work-title>Etude</work-title></work>
@@ -695,10 +705,20 @@ def test_musicxml_parser_builds_tempo_and_repeat_draft(client: TestClient, ensem
         <measure number="2"><barline><repeat direction="backward" times="2"/></barline></measure>
       </part>
     </score-partwise>"""
+    if compressed:
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("metadata.xml", "<metadata/>")
+            archive.writestr(
+                "META-INF/container.xml",
+                '<container><rootfiles><rootfile full-path="parts/first.xml"/></rootfiles></container>',
+            )
+            archive.writestr("parts/first.xml", xml)
+        xml = data.getvalue()
     response = client.post(
         f"/api/repertoire/{ensemble['repertoire']['id']}/musicxml/draft",
         headers=auth(ensemble["leader"]["accessToken"]),
-        files={"file": ("etude.musicxml", xml, "application/vnd.recordare.musicxml+xml")},
+        files={"file": (filename, xml, "application/octet-stream")},
     )
     assert response.status_code == 200, response.text
     draft = response.json()

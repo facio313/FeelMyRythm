@@ -1,31 +1,29 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type * as FeelMyRythmUi from '@feelmyrythm/ui';
+import type { TunerReading } from '@feelmyrythm/audio';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tunerEngine = vi.hoisted(() => ({
+  onReading: null as ((reading: TunerReading | null) => void) | null,
   setA4: vi.fn(),
+  setInputPaused: vi.fn(),
   start: vi.fn<() => Promise<void>>(),
   stop: vi.fn(),
 }));
 
 vi.mock('@feelmyrythm/audio', () => ({
+  REFERENCE_TONE_SECONDS: 4,
   TUNER_A4_PRESETS: [415, 430, 440, 442, 443],
   TunerEngine: class {
-    onReading: ((reading: unknown) => void) | null = null;
+    set onReading(handler: ((reading: TunerReading | null) => void) | null) {
+      tunerEngine.onReading = handler;
+    }
 
     setA4 = tunerEngine.setA4;
+    setInputPaused = tunerEngine.setInputPaused;
     start = tunerEngine.start;
     stop = tunerEngine.stop;
   },
 }));
-
-vi.mock('@feelmyrythm/ui', async (importOriginal) => {
-  const actual = await importOriginal<typeof FeelMyRythmUi>();
-  return {
-    ...actual,
-    useToast: () => ({ notify: vi.fn() }),
-  };
-});
 
 import { TunerPage } from './TunerPage';
 
@@ -48,13 +46,68 @@ describe('TunerPage accessibility', () => {
     vi.unstubAllGlobals();
   });
 
-  it('names the cents meter and describes its idle value', () => {
-    render(<TunerPage />);
+  it('only shows a measurement during a signal and describes how to tune without relying on color', async () => {
+    const { container } = render(<TunerPage />);
+    expect(screen.queryByRole('meter')).not.toBeInTheDocument();
+    expect(container.querySelector('.tuner-needle')).toBeNull();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    expect(screen.getByText('한 음을 길게 연주하세요')).toBeInTheDocument();
+    const value: TunerReading = {
+      a4: 440,
+      cents: 0,
+      clarity: 0.98,
+      frequency: 440,
+      midi: 69,
+      name: 'A',
+      octave: 4,
+      periodSamples: 109,
+      rms: 0.1,
+      timestampMs: 0,
+    };
+    for (const [cents, expected] of [
+      [-5, '조금 높이세요'],
+      [-3, '음정이 맞아요'],
+      [3, '음정이 맞아요'],
+      [5, '조금 낮추세요'],
+    ] as const) {
+      act(() => tunerEngine.onReading?.({ ...value, cents }));
+      expect(screen.getByRole('meter')).toHaveAttribute('aria-valuenow', String(cents));
+      expect(screen.getByRole('status', { name: '조율 안내' })).toHaveTextContent(expected);
+    }
+    act(() => tunerEngine.onReading?.(null));
+    expect(screen.queryByRole('meter')).not.toBeInTheDocument();
+    expect(container.querySelector('.tuner-needle')).toBeNull();
+  });
 
-    expect(screen.getByRole('meter', { name: '튜닝 편차' })).toHaveAttribute(
-      'aria-valuetext',
-      '음을 기다리는 중',
+  it('keeps a selected open string as the reference when the nearest chromatic note changes', async () => {
+    render(<TunerPage />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    fireEvent.change(screen.getByRole('combobox', { name: '목표음' }), {
+      target: { value: '바이올린-A4' },
+    });
+    act(() =>
+      tunerEngine.onReading?.({
+        a4: 440,
+        cents: -48,
+        clarity: 1,
+        frequency: 453.4,
+        midi: 70,
+        name: 'A♯',
+        octave: 4,
+        periodSamples: 106,
+        rms: 0.1,
+        timestampMs: 0,
+      }),
     );
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A4 기준 +52.0센트');
+    expect(screen.getByRole('status', { name: '조율 안내' })).toHaveTextContent('조금 낮추세요');
+    fireEvent.change(screen.getByRole('combobox', { name: '목표음' }), {
+      target: { value: 'auto' },
+    });
+    expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', 'A♯4 기준 -48.0센트');
+    expect(screen.getByRole('status', { name: '조율 안내' })).toHaveTextContent('조금 높이세요');
+    fireEvent.click(screen.getByRole('radio', { name: '442' }));
+    expect(screen.queryByRole('meter')).not.toBeInTheDocument();
   });
 
   it('uses roving focus and arrow/Home/End keys for the A4 radio group', () => {
@@ -80,6 +133,21 @@ describe('TunerPage accessibility', () => {
     fireEvent.keyDown(first, { key: 'End' });
     expect(last).toHaveFocus();
     expect(last).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('gives distinct next steps for a missing microphone and a blocked permission', async () => {
+    tunerEngine.start
+      .mockRejectedValueOnce(
+        new Error('start failed', { cause: new DOMException('no device', 'NotFoundError') }),
+      )
+      .mockRejectedValueOnce(
+        new Error('start failed', { cause: new DOMException('denied', 'NotAllowedError') }),
+      );
+    render(<TunerPage />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    expect(screen.getByRole('alert')).toHaveTextContent('마이크를 연결');
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '다시 시도' })));
+    expect(screen.getByRole('alert')).toHaveTextContent('마이크 권한을 허용');
   });
 
   it('deduplicates a pending permission request and cleans up after a late approval on unmount', async () => {

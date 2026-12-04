@@ -110,6 +110,38 @@ function timeline(secondMeasureBeats = [1, 1.5]): PerformanceTimelineLike {
 }
 
 describe('LookaheadScheduler', () => {
+  it('anchors pitched notes to clicks after count-in and rejoins a sustained note at a seek boundary', () => {
+    const timer = new ManualTimer();
+    const notes: number[][] = [];
+    const engine = Object.assign(new FakeEngine(), {
+      scheduleTone: (time: number, duration: number, midi: number) =>
+        notes.push([time, duration, midi]),
+    });
+    const scheduler = new LookaheadScheduler(engine, { timer });
+    scheduler.start({
+      timeline: {
+        ...timeline(),
+        tones: [
+          { timeSec: 0.5, durationSec: 1, midi: 60 },
+          { timeSec: 1.5, durationSec: 0.25, midi: 64 },
+        ],
+      },
+      anchorTimelineTimeSec: 1,
+      anchorAudioTime: 1,
+      countIn: [{ timeSec: -1 }],
+    });
+    expect(engine.scheduled).toEqual([{ at: 0, kind: 'countIn' }]);
+    expect(notes).toEqual([]);
+    engine.time = 0.9;
+    timer.fire();
+    expect(notes).toEqual([[1, 0.5, 60]]);
+    expect(engine.scheduled.at(-1)).toEqual({ at: 1, kind: 'downbeat' });
+    scheduler.stop();
+    engine.time = 1.41;
+    timer.fire();
+    expect(notes).toHaveLength(1);
+  });
+
   it('leaves breath silence empty, schedules reentry cues and waits for the complete final hold', () => {
     const engine = new NativeBatchEngine();
     const timer = new ManualTimer();
@@ -254,6 +286,19 @@ describe('TimelineTransport', () => {
 
     expect(engine.startCalls).toBe(1);
     expect(engine.stopCalls).toBe(0);
+  });
+
+  it('schedules immediately on the prepared engine without resampling its clock', async () => {
+    const engine = new FakeEngine();
+    const transport = new TimelineTransport(engine, { timer: new ManualTimer() });
+    await engine.start();
+    transport.startPrepared({ timeline: timeline(), anchorTimelineTimeSec: 0, anchorAudioTime: 0 });
+
+    expect(engine.startCalls).toBe(1);
+    expect(engine.scheduled[0]).toEqual({ at: 0, kind: 'downbeat' });
+    transport.stop();
+    expect(transport.isPlaying).toBe(false);
+    expect(engine.stopCalls).toBe(1);
   });
 
   it('replaces future beats at the next measure boundary', async () => {

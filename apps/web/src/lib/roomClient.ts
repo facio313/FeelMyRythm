@@ -1,5 +1,10 @@
 import { websocketUrl } from './paths';
-import { ClockSyncEstimator, type ClockSyncSample } from '@feelmyrythm/core';
+import {
+  ClockSyncEstimator,
+  estimateClockSample,
+  type ClockSyncSample,
+  type ClockSyncState,
+} from '@feelmyrythm/core';
 
 export interface TransportAnchor {
   measure: number;
@@ -58,6 +63,8 @@ export interface RoomClientOptions {
 }
 
 const clientMonotonicNow = (): number => performance.now();
+const CLOCK_SAMPLE_ERROR = '잘못된 시계 동기 응답입니다.';
+const MAX_PENDING_PING_AGE_MS = 120_000;
 
 export class RoomClient {
   private socket: WebSocket | null = null;
@@ -68,7 +75,7 @@ export class RoomClient {
   private closedByUser = false;
   private desiredReady = false;
   private pingSamples: ClockSyncSample[] = [];
-  private readonly pendingPings = new Set<number>();
+  private readonly pendingPings = new Map<number, number>();
   private readonly clockEstimator = new ClockSyncEstimator();
   private networkListenersAttached = false;
   private authRefreshAttempted = false;
@@ -162,6 +169,10 @@ export class RoomClient {
     return clientMonotonicNow() + this.snapshot.offsetMs;
   }
 
+  get clockOffsetMs(): number {
+    return this.snapshot.offsetMs;
+  }
+
   private openSocket(): void {
     if (this.closedByUser || this.socket) return;
     if (!this.isOnline()) {
@@ -179,6 +190,7 @@ export class RoomClient {
       reconnecting: this.reconnectAttempt > 0,
     });
     const url = new URL(websocketUrl(`/rooms/${this.roomId}`));
+    url.searchParams.set('clock', '4');
     const socket = new WebSocket(url);
     this.socket = socket;
 
@@ -187,7 +199,13 @@ export class RoomClient {
       this.pingSamples = [];
       this.pendingPings.clear();
       this.clockEstimator.reset();
-      this.patch({ connected: false, error: undefined });
+      this.patch({
+        connected: false,
+        transport: null,
+        offsetMs: 0,
+        rttMs: Number.POSITIVE_INFINITY,
+        error: undefined,
+      });
       this.send('JOIN_ROOM', {
         roomId: this.roomId,
         accessToken: this.token,
@@ -198,8 +216,9 @@ export class RoomClient {
 
     socket.addEventListener('message', (event) => {
       if (this.socket !== socket) return;
+      const receivedAt = clientMonotonicNow();
       try {
-        this.handle(JSON.parse(String(event.data)) as Envelope);
+        this.handle(JSON.parse(String(event.data)) as Envelope, receivedAt);
       } catch (error) {
         this.patch({ error: error instanceof Error ? error.message : '잘못된 실시간 메시지' });
       }
@@ -248,19 +267,74 @@ export class RoomClient {
     });
   }
 
-  private pingBurst(index: number): void {
+  private sendClockProbe(remaining: number): void {
     if (this.snapshot.connectionState !== 'joined') return;
-    if (index >= 10) {
-      this.pingTimer = setTimeout(() => this.pingBurst(0), 10_000);
+    const sentAt = clientMonotonicNow();
+    for (const [key, previousSend] of this.pendingPings) {
+      if (sentAt - previousSend <= MAX_PENDING_PING_AGE_MS) break;
+      this.pendingPings.delete(key);
+    }
+    // Older servers require an integer echo. Keep the full local timestamp for the calculation.
+    const t0 = Math.round(sentAt);
+    if (!this.pendingPings.has(t0) && this.send('PING', { t0 })) {
+      this.pendingPings.set(t0, sentAt);
+    }
+    if (remaining > 1 && !this.clockEstimator.initialized) {
+      this.pingTimer = setTimeout(() => this.sendClockProbe(remaining - 1), 80);
       return;
     }
-    const t0 = Math.round(clientMonotonicNow());
-    this.pendingPings.add(t0);
-    this.send('PING', { t0 });
-    this.pingTimer = setTimeout(() => this.pingBurst(index + 1), 80);
+    this.pingTimer = setTimeout(() => {
+      this.sendClockProbe(
+        this.clockEstimator.initialized ? 1 : this.clockEstimator.initialBurstSize,
+      );
+    }, 10_000);
   }
 
-  private handle(message: Envelope): void {
+  private recordPong(payload: Record<string, unknown>, receivedAt: number): void {
+    const { t0, serverReceiveTimeNs, serverSendTimeNs } = payload;
+    if (typeof t0 !== 'number') throw new Error(CLOCK_SAMPLE_ERROR);
+    const sentAt = this.pendingPings.get(t0);
+    this.pendingPings.delete(t0);
+    if (
+      sentAt === undefined ||
+      typeof serverReceiveTimeNs !== 'number' ||
+      (serverSendTimeNs !== undefined && typeof serverSendTimeNs !== 'number')
+    ) {
+      throw new Error(CLOCK_SAMPLE_ERROR);
+    }
+    const sample: ClockSyncSample = {
+      clientSendTimeMs: sentAt,
+      clientReceiveTimeMs: receivedAt,
+      serverTimeMs: serverReceiveTimeNs / 1_000_000,
+      ...(serverSendTimeNs === undefined ? {} : { serverSendTimeMs: serverSendTimeNs / 1_000_000 }),
+    };
+    let state: ClockSyncState;
+    try {
+      if (this.clockEstimator.initialized) {
+        const observation = this.clockEstimator.observe(sample);
+        if (!observation.accepted) return;
+        state = observation.state;
+      } else {
+        // Reject invalid intervals before they can enter the initial minimum-RTT selection.
+        estimateClockSample(sample);
+        this.pingSamples.push(sample);
+        if (this.pingSamples.length < this.clockEstimator.initialBurstSize) return;
+        state = this.clockEstimator.initialize(this.pingSamples);
+        this.pingSamples = [];
+      }
+    } catch (error) {
+      if (error instanceof RangeError) throw new Error(CLOCK_SAMPLE_ERROR, { cause: error });
+      throw error;
+    }
+    this.patch({
+      offsetMs: state.offsetMs,
+      rttMs: state.latestRttMs,
+      ...(this.snapshot.error === CLOCK_SAMPLE_ERROR ? { error: undefined } : {}),
+    });
+    this.send('REPORT_RTT', { rttMs: state.latestRttMs });
+  }
+
+  private handle(message: Envelope, receivedAt: number): void {
     const payload = message.payload ?? {};
     switch (message.type) {
       case 'JOINED':
@@ -274,40 +348,11 @@ export class RoomClient {
         });
         this.send('READY', { ready: this.desiredReady });
         if (this.pingTimer) clearTimeout(this.pingTimer);
-        this.pingBurst(0);
+        this.sendClockProbe(this.clockEstimator.initialBurstSize);
         break;
-      case 'PONG': {
-        const t2 = clientMonotonicNow();
-        const t0 = Number(payload.t0);
-        const t1 = Number(payload.serverReceiveTimeNs) / 1_000_000;
-        if (!Number.isFinite(t0) || !Number.isFinite(t1) || !this.pendingPings.delete(t0)) {
-          this.patch({ error: '잘못된 시계 동기 응답입니다.' });
-          return;
-        }
-        const sample = {
-          clientSendTimeMs: t0,
-          serverTimeMs: t1,
-          clientReceiveTimeMs: t2,
-        };
-        if (this.pingSamples.length < this.clockEstimator.initialBurstSize) {
-          this.pingSamples.push(sample);
-          if (this.pingSamples.length === this.clockEstimator.initialBurstSize) {
-            const state = this.clockEstimator.initialize(this.pingSamples);
-            this.patch({ offsetMs: state.offsetMs, rttMs: state.latestRttMs });
-            this.send('REPORT_RTT', { rttMs: state.latestRttMs });
-          }
-          return;
-        }
-        const observation = this.clockEstimator.observe(sample);
-        if (observation.accepted) {
-          this.patch({
-            offsetMs: observation.state.offsetMs,
-            rttMs: observation.state.latestRttMs,
-          });
-          this.send('REPORT_RTT', { rttMs: observation.state.latestRttMs });
-        }
+      case 'PONG':
+        this.recordPong(payload, receivedAt);
         break;
-      }
       case 'TRANSPORT': {
         const anchor = payload.anchor as TransportAnchor | undefined;
         const serverStartTimeNs =

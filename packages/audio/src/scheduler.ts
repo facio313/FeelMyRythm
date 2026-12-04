@@ -25,11 +25,24 @@ export interface TimelineMeasureLike {
   readonly resumeCountIn?: readonly (TimelineBeatLike & { readonly countdown: number })[];
 }
 
+export interface TimelineTone {
+  readonly timeSec: number;
+  readonly durationSec: number;
+  readonly midi: number;
+}
+
+interface PendingTone {
+  readonly audioTime: number;
+  readonly durationSec: number;
+  readonly midi: number;
+}
+
 /** Structurally compatible with packages/core PerformanceTimeline. */
 export interface PerformanceTimelineLike {
   readonly tempoMapRevision: number;
   readonly entries: readonly TimelineMeasureLike[];
   readonly totalDurationSec: number;
+  readonly tones?: readonly TimelineTone[];
 }
 
 /** `timeSec` is relative to the main anchor and is normally negative. */
@@ -192,6 +205,8 @@ export class LookaheadScheduler {
   private readonly lateToleranceSec: number;
   private readonly endTailSec: number;
   private pending: PendingBeat[] = [];
+  private tones: PendingTone[] = [];
+  private nextTone = 0;
   private endAudioTime: number | null = null;
   private running = false;
 
@@ -213,6 +228,7 @@ export class LookaheadScheduler {
   start(options: SchedulerStartOptions): void {
     this.stop();
     validateStartOptions(options);
+    this.tones = this.prepareTones(options);
     this.pending = flattenSchedule(options);
     this.endAudioTime = Math.max(
       options.anchorAudioTime + options.timeline.totalDurationSec - options.anchorTimelineTimeSec,
@@ -237,6 +253,14 @@ export class LookaheadScheduler {
       this.engine.schedulingStrategy === 'entireTimeline'
         ? Number.POSITIVE_INFINITY
         : now + this.lookaheadSec;
+    while (this.nextTone < this.tones.length) {
+      const tone = this.tones[this.nextTone]!;
+      if (tone.audioTime > horizon) break;
+      const start = Math.max(now, tone.audioTime);
+      const duration = tone.durationSec - (start - tone.audioTime);
+      if (duration > 0) this.engine.scheduleTone?.(start, duration, tone.midi);
+      this.nextTone += 1;
+    }
     let consumed = 0;
     const due: ScheduledBeat[] = [];
     for (const pending of this.pending) {
@@ -282,6 +306,7 @@ export class LookaheadScheduler {
       );
     }
     validateStartOptions(replacement);
+    const replacementTones = this.prepareTones(replacement);
 
     const scheduledAcrossBoundary = this.beatQueue
       .snapshot()
@@ -296,6 +321,15 @@ export class LookaheadScheduler {
       (this.engine as CancellableAudioEngine).cancelScheduledFrom(transitionAudioTime);
     }
     this.beatQueue.removeFrom(transitionAudioTime);
+    const retainedTones = this.tones
+      .slice(this.nextTone)
+      .filter((tone) => tone.audioTime < transitionAudioTime)
+      .map((tone) => ({
+        ...tone,
+        durationSec: Math.min(tone.durationSec, transitionAudioTime - tone.audioTime),
+      }));
+    this.tones = [...retainedTones, ...replacementTones];
+    this.nextTone = 0;
 
     const retained = this.pending.filter(
       ({ scheduled }) => scheduled.audioTime < transitionAudioTime,
@@ -323,13 +357,37 @@ export class LookaheadScheduler {
     this.running = false;
     this.pending = [];
     this.endAudioTime = null;
+    this.tones = [];
+    this.nextTone = 0;
     this.beatQueue.clear();
+  }
+
+  private prepareTones(options: SchedulerStartOptions): PendingTone[] {
+    const tones = options.timeline.tones;
+    if (!tones?.length) return [];
+    if (!this.engine.scheduleTone)
+      throw new Error('이 오디오 엔진은 악보 반주를 지원하지 않습니다.');
+    const result: PendingTone[] = [];
+    for (const tone of tones) {
+      const start = Math.max(tone.timeSec, options.anchorTimelineTimeSec);
+      const end = Math.min(tone.timeSec + tone.durationSec, options.timeline.totalDurationSec);
+      if (end > start) {
+        result.push({
+          audioTime: options.anchorAudioTime + start - options.anchorTimelineTimeSec,
+          durationSec: end - start,
+          midi: tone.midi,
+        });
+      }
+    }
+    return result.sort((left, right) => left.audioTime - right.audioTime);
   }
 
   private finish(): void {
     this.timer.stop();
     this.running = false;
     this.pending = [];
+    this.tones = [];
+    this.nextTone = 0;
     this.onEnded?.();
   }
 }

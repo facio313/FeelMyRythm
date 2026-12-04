@@ -272,6 +272,102 @@ describe('RoomClient protocol', () => {
     expect(snapshot?.error).toBe('잘못된 시계 동기 응답입니다.');
   });
 
+  it('removes server processing time, probes once per ten seconds after joining, and reacquires on reconnect', () => {
+    let now = 100.25;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const client = new RoomClient('room-1', 'token-1', { bluetooth: false });
+    let snapshot: RoomSnapshot | undefined;
+    client.subscribe((value) => {
+      snapshot = value;
+    });
+    client.connect();
+    const socket = FakeWebSocket.instances[0]!;
+    const pings = () => envelopes(socket).filter((message) => message.type === 'PING');
+    expect(new URL(socket.url).searchParams.get('clock')).toBe('4');
+    socket.open();
+    socket.message({ type: 'JOINED', payload: { userId: 'user-1', role: 'member' } });
+
+    for (let index = 0; index < 10; index++) {
+      const sentAt = now;
+      const oneWay = index === 4 ? 3 : 8;
+      const receivedByServer = sentAt + 1_000 + oneWay;
+      const t0 = pings().at(-1)!.payload.t0;
+      expect(t0).toBe(Math.round(sentAt));
+      now = sentAt + 2 * oneWay + 40;
+      socket.message({
+        type: 'PONG',
+        payload: {
+          t0,
+          serverReceiveTimeNs: receivedByServer * 1_000_000,
+          serverSendTimeNs: (receivedByServer + 40) * 1_000_000,
+        },
+      });
+      if (index < 9) {
+        now = sentAt + 80;
+        vi.advanceTimersByTime(80);
+      }
+    }
+    expect(snapshot).toMatchObject({ offsetMs: 1_000, rttMs: 6, error: undefined });
+    expect(pings()).toHaveLength(10);
+    for (let second = 0; second < 60; second++) {
+      now += 1_000;
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(pings()).toHaveLength(16);
+
+    socket.serverClose();
+    vi.advanceTimersByTime(500);
+    const replacement = FakeWebSocket.instances[1]!;
+    replacement.open();
+    expect(snapshot?.rttMs).toBe(Number.POSITIVE_INFINITY);
+    replacement.message({ type: 'JOINED', payload: { userId: 'user-1', role: 'member' } });
+    now += 80;
+    vi.advanceTimersByTime(80);
+    expect(envelopes(replacement).filter((message) => message.type === 'PING')).toHaveLength(2);
+    client.disconnect();
+  });
+
+  it('replaces an impossible startup measurement with a fresh probe before setting the clock', () => {
+    let now = 100;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const client = new RoomClient('room-1', 'token-1', { bluetooth: false });
+    let snapshot: RoomSnapshot | undefined;
+    client.subscribe((value) => {
+      snapshot = value;
+    });
+    client.connect();
+    const socket = FakeWebSocket.instances[0]!;
+    socket.open();
+    socket.message({ type: 'JOINED', payload: { userId: 'user-1', role: 'member' } });
+
+    for (let index = 0; index <= 10; index++) {
+      const delay = index === 10 ? 10_000 : 80;
+      if (index > 0) {
+        now += delay;
+        vi.advanceTimersByTime(delay);
+      }
+      const t0 = Number(
+        envelopes(socket)
+          .filter((message) => message.type === 'PING')
+          .at(-1)!.payload.t0,
+      );
+      now = t0 + 10;
+      socket.message({
+        type: 'PONG',
+        payload: {
+          t0,
+          serverReceiveTimeNs: (t0 + 1_005) * 1_000_000,
+          // The first server turnaround claims more time than elapsed on the client.
+          serverSendTimeNs: (t0 + 1_005 + (index === 0 ? 20 : 0)) * 1_000_000,
+        },
+      });
+      if (index === 9) expect(snapshot?.rttMs).toBe(Number.POSITIVE_INFINITY);
+    }
+    expect(snapshot).toMatchObject({ rttMs: 10, offsetMs: 1_000, error: undefined });
+    expect(envelopes(socket).filter((message) => message.type === 'REPORT_RTT')).toHaveLength(1);
+    client.disconnect();
+  });
+
   it('requires the roster Bluetooth field instead of inventing a default', () => {
     const client = new RoomClient('room-1', 'token-1', { bluetooth: false });
     let snapshot: RoomSnapshot | undefined;

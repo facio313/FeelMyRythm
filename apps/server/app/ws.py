@@ -75,6 +75,7 @@ async def _synchronize_participant(
 @router.websocket("/ws/rooms/{room_id}")
 async def room_socket(websocket: WebSocket, room_id: str) -> None:
     await websocket.accept()
+    four_timestamp_clock = websocket.query_params.get("clock") == "4"
     participant: Participant | None = None
     room = None
     try:
@@ -157,15 +158,10 @@ async def room_socket(websocket: WebSocket, room_id: str) -> None:
                     if sync_result == "closed":
                         break
                     continue
-                await websocket.app.state.rooms.send(
-                    websocket,
-                    "PONG",
-                    {
-                        "t0": message.payload.t0,
-                        "serverReceiveTimeNs": server_receive_time_ns,
-                    },
-                    message.request_id,
-                )
+                pong = {"t0": message.payload.t0, "serverReceiveTimeNs": server_receive_time_ns}
+                if four_timestamp_clock:
+                    pong["serverSendTimeNs"] = time.time_ns()
+                await websocket.app.state.rooms.send(websocket, "PONG", pong, message.request_id)
                 await websocket.app.state.rooms.send_transport(room, websocket, late_join=False)
             elif isinstance(message, ReportRttMessage):
                 participant.rtt_ms = message.payload.rtt_ms

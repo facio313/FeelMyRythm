@@ -31,7 +31,7 @@ const remoteAuthState = {
 
 test('shows a recoverable error when a PDF cannot be rendered', async ({ page }) => {
   await page.goto('/feelmyrythm/scores');
-  await page.locator('input[type="file"]').setInputFiles({
+  await page.getByLabel('가져올 악보 파일').setInputFiles({
     name: 'broken.pdf',
     mimeType: 'application/pdf',
     buffer: Buffer.from('not-a-pdf'),
@@ -292,7 +292,7 @@ test('maps a score, preserves canonical measure across parts, and persists pract
   page,
 }, testInfo) => {
   await page.goto('/feelmyrythm/scores');
-  await page.locator('input[type="file"]').setInputFiles({
+  await page.getByLabel('가져올 악보 파일').setInputFiles({
     name: 'violin.svg',
     mimeType: 'image/svg+xml',
     buffer: Buffer.from(scoreSvg),
@@ -385,7 +385,7 @@ test('maps a score, preserves canonical measure across parts, and persists pract
   await expect(page.locator('.annotation-text')).toHaveCount(2);
   await page.getByRole('button', { name: '11마디' }).click();
 
-  await page.locator('input[type="file"]').setInputFiles({
+  await page.getByLabel('가져올 악보 파일').setInputFiles({
     name: 'cello.svg',
     mimeType: 'image/svg+xml',
     buffer: Buffer.from(scoreSvg),
@@ -536,13 +536,23 @@ test('maps a score, preserves canonical measure across parts, and persists pract
         .filter(visible)
         .filter((element) => {
           const box = element.getBoundingClientRect();
-          if (element instanceof HTMLInputElement && element.type === 'radio') {
+          if (
+            element instanceof HTMLInputElement &&
+            (element.type === 'radio' || element.type === 'checkbox')
+          ) {
             const label = element.closest('label')?.getBoundingClientRect();
             return !label || label.width < 44 || label.height < 44;
           }
           return box.width < 44 || box.height < 44;
         })
-        .map((element) => element.getAttribute('aria-label') ?? element.textContent?.trim() ?? '');
+        .map((element) => {
+          const { width, height } = element.getBoundingClientRect();
+          const label =
+            element.getAttribute('aria-label') ||
+            element.textContent?.trim() ||
+            element.outerHTML.split('>')[0];
+          return `${label} (${width} × ${height})`;
+        });
       return {
         overflow: Math.max(
           document.documentElement.scrollWidth - document.documentElement.clientWidth,

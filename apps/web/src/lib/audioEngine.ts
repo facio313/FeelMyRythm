@@ -8,7 +8,9 @@ export interface ManagedAudioEngine extends CancellableAudioEngine {
   scheduleClick(atAudioTime: number, kind: ClickKind): void;
 }
 
-export function createPlatformAudioEngine(volume = 0.8): ManagedAudioEngine {
+export function createPlatformAudioEngine(volume = 0.8, pitched = false): ManagedAudioEngine {
+  // Foreground score accompaniment needs clicks and tones on one Web Audio clock.
+  if (pitched) return new WebAudioEngine({ volume });
   const nativeEngine = nativeBridge.createAudioEngine?.({ volume });
   return nativeEngine ?? new WebAudioEngine({ volume });
 }

@@ -226,6 +226,7 @@ export function SessionPage() {
   const [rosterOpen, setRosterOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scoreOpen, setScoreOpen] = useState(false);
+  const [scoreActions, setScoreActions] = useState<HTMLDivElement | null>(null);
   const [audioPrepared, setAudioPrepared] = useState(false);
   const [preparingAudio, setPreparingAudio] = useState(false);
   const preparingAudioRef = useRef(false);
@@ -539,6 +540,7 @@ export function SessionPage() {
         pass: transport.anchor.pass,
         serverStartTimeMs: transport.serverStartTime,
         serverOffsetMs: snapshot.offsetMs,
+        latestServerOffsetMs: () => roomClientRef.current?.clockOffsetMs ?? snapshot.offsetMs,
         withCountIn: transport.countIn,
       }).catch((error: unknown) => {
         scheduledStartRef.current = undefined;
@@ -911,6 +913,7 @@ export function SessionPage() {
             onStart={() => void sendStart()}
             onStop={sendStop}
           />
+          {scoreOpen ? <div className="session-score-actions" ref={setScoreActions} /> : null}
         </Card>
         <Card className="roster-panel roster-panel--desktop">
           <header>
@@ -930,6 +933,7 @@ export function SessionPage() {
       {scoreOpen && roomMetadata ? (
         <ScoresPage
           repertoireItemId={roomMetadata.repertoireId}
+          sessionActions={scoreActions}
           synchronizedPlayback={{
             tempoMap,
             playing,

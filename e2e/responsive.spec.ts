@@ -1193,7 +1193,9 @@ test('mobile tap pad preserves the upper layout at different sizes and text scal
     await expect(pad).toBeFocused();
     await expect.poll(layout).toEqual(before);
     const padRect = await pad.boundingBox();
-    expect(padRect?.height).toBe(before[4].height);
+    const controls = before[4];
+    if (!controls) throw new Error('The original mobile controls were not measured');
+    expect(padRect?.height).toBe(controls.height);
     expect(padRect?.height).toBeGreaterThanOrEqual(48);
     const alignment = () =>
       pad.evaluate((element) => {

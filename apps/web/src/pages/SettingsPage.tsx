@@ -12,6 +12,7 @@ import {
 } from '../lib/accountDeletionChallenge';
 import { useAuth } from '../lib/auth';
 import { storageEstimate } from '../lib/localDb';
+import { readTapMode, TAP_MODE_KEY, type TapMode } from '../lib/tapTempo';
 import { portfolioSsoEnabled } from '../lib/runtimeMode';
 import { applyTheme, readStoredTheme, type AppTheme } from '../lib/theme';
 import {
@@ -36,6 +37,7 @@ export function SettingsPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [theme, setTheme] = useState<AppTheme>(() => readStoredTheme());
+  const [tapMode, setTapMode] = useState<TapMode>(readTapMode);
   const [countIn, setCountIn] = useState(() =>
     Number(localStorage.getItem('fmr.countInMeasures') ?? 1),
   );
@@ -206,6 +208,7 @@ export function SettingsPage() {
   const save = () => {
     if (visualOffsetMs === null) return;
     localStorage.setItem('fmr.countInMeasures', String(countIn));
+    localStorage.setItem(TAP_MODE_KEY, tapMode);
     localStorage.setItem('fmr.volume', String(volume));
     localStorage.setItem(VISUAL_OFFSET_STORAGE_KEY, String(visualOffsetMs));
     notify({ title: '연습 설정을 저장했습니다.', tone: 'success' });
@@ -347,6 +350,19 @@ export function SettingsPage() {
             }}
           >
             <h2>메트로놈 기본값</h2>
+            <label className="fmr-field">
+              <span className="fmr-field__label">탭 템포 입력 방식</span>
+              <select
+                className="fmr-input"
+                value={tapMode}
+                onChange={(event) =>
+                  setTapMode(event.target.value === 'classic' ? 'classic' : 'full-range')
+                }
+              >
+                <option value="full-range">20–400 BPM · 누른 순간 측정</option>
+                <option value="classic">기존 방식 · 2초 뒤 새 측정</option>
+              </select>
+            </label>
             <Field
               label="예비박 마디"
               type="number"

@@ -15,7 +15,7 @@ import type {
   TempoSection,
   TimelineMeasure,
 } from './types.js';
-import { assertValidTempoMap, beatsPerMeasure } from './validation.js';
+import { assertValidTempoMap, beatsPerMeasure, noteValueInQuarterNotes } from './validation.js';
 
 const DEFAULT_MAX_ENTRIES = 100_000;
 const TIME_EPSILON_SEC = 1e-9;
@@ -296,15 +296,13 @@ function accentPattern(section: TempoSection, fullBeatCount: number): Accent[] {
   return Array.from({ length: fullBeatCount }, (_, index): Accent => (index === 0 ? 2 : 0));
 }
 
-function createTimelineMeasure(
+function resolveMeasureTiming(
   map: TempoMap,
   measureNumber: number,
-  pass: number,
-  startTimeSec: number,
   sectionTimings: ReadonlyMap<string, SectionTiming>,
   tempoPlan: ReturnType<typeof compileMeasureTempos>,
   expression: MeasureExpression | undefined,
-): { entry: TimelineMeasure; durationSec: number } {
+) {
   const section = sectionForMeasure(map, measureNumber);
   let sectionTiming = sectionTimings.get(section.id);
   let measureTiming = sectionTiming?.measures.get(measureNumber);
@@ -327,9 +325,6 @@ function createTimelineMeasure(
   }
 
   const fullBeatCount = Math.round(beatsPerMeasure(section));
-  const accents = accentPattern(section, fullBeatCount);
-  const subdivision = section.subdivision ?? 1;
-  const beats: Beat[] = [];
   const fermata = expression
     ? expression.fermata
     : measureNumber === section.endMeasure
@@ -340,6 +335,78 @@ function createTimelineMeasure(
   const extraDuration = fermata
     ? durationBetween(sectionTiming, heldScoreBeat, heldScoreBeat + 1) * fermata.extraBeats
     : 0;
+
+  return {
+    section,
+    sectionTiming,
+    measureTiming,
+    fullBeatCount,
+    fermata,
+    heldBeat,
+    heldScoreBeat,
+    extraDuration,
+  };
+}
+
+/** Converts offsets in a written measure (quarter notes) to local performance seconds. */
+export function createScoreMeasureClock(map: TempoMap) {
+  assertValidTempoMap(map);
+  const timings = createSectionTimings(map);
+  const tempos = compileMeasureTempos(map, beatsPerMeasure);
+  const expressions = new Map((map.measureExpressions ?? []).map((item) => [item.measure, item]));
+  return (measure: number) => {
+    const { section, sectionTiming, measureTiming, heldBeat, extraDuration } = resolveMeasureTiming(
+      map,
+      measure,
+      timings,
+      tempos,
+      expressions.get(measure),
+    );
+    const quartersPerBeat = noteValueInQuarterNotes(section.beatUnit);
+    const lengthQuarters = measureTiming.beatCount * quartersPerBeat;
+    return {
+      lengthQuarters,
+      secondsAt(quarters: number): number {
+        if (!Number.isFinite(quarters) || quarters < 0 || quarters > lengthQuarters) {
+          throw new RangeError('Written position is outside the measure');
+        }
+        const beat = quarters / quartersPerBeat;
+        // Stretch notes inside a held beat and preserve silence after the measure.
+        const hold = extraDuration * Math.min(1, Math.max(0, beat - heldBeat));
+        return (
+          durationBetween(
+            sectionTiming,
+            measureTiming.beatOffset,
+            measureTiming.beatOffset + beat,
+          ) + hold
+        );
+      },
+    };
+  };
+}
+
+function createTimelineMeasure(
+  map: TempoMap,
+  measureNumber: number,
+  pass: number,
+  startTimeSec: number,
+  sectionTimings: ReadonlyMap<string, SectionTiming>,
+  tempoPlan: ReturnType<typeof compileMeasureTempos>,
+  expression: MeasureExpression | undefined,
+): { entry: TimelineMeasure; durationSec: number } {
+  const {
+    section,
+    sectionTiming,
+    measureTiming,
+    fullBeatCount,
+    fermata,
+    heldBeat,
+    heldScoreBeat,
+    extraDuration,
+  } = resolveMeasureTiming(map, measureNumber, sectionTimings, tempoPlan, expression);
+  const accents = accentPattern(section, fullBeatCount);
+  const subdivision = section.subdivision ?? 1;
+  const beats: Beat[] = [];
 
   for (let localBeat = 0; localBeat < measureTiming.beatCount; localBeat += 1) {
     const nominalBeat = measureTiming.nominalBeatStart + localBeat;

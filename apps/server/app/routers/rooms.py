@@ -15,19 +15,19 @@ router = APIRouter(prefix="/api", tags=["practice rooms"])
 @router.post("/rooms", response_model=RoomOut, status_code=status.HTTP_201_CREATED)
 def create_room(body: RoomCreate, request: Request, db: DbSession, user: CurrentUser) -> RoomOut:
     require_repertoire(db, user, body.repertoire_id, "leader")
-    latest = db.scalar(
-        select(TempoMapRevision)
-        .where(TempoMapRevision.repertoire_id == body.repertoire_id)
-        .order_by(desc(TempoMapRevision.revision))
-        .limit(1)
-    )
-    if latest is None:
+    query = select(TempoMapRevision).where(TempoMapRevision.repertoire_id == body.repertoire_id)
+    if body.tempo_map_revision is not None:
+        query = query.where(TempoMapRevision.revision == body.tempo_map_revision)
+    selected = db.scalar(query.order_by(desc(TempoMapRevision.revision)).limit(1))
+    if selected is None:
+        if body.tempo_map_revision is not None:
+            raise HTTPException(status_code=404, detail="tempo map revision not found")
         raise HTTPException(status_code=409, detail="a tempo map is required before opening a room")
     room = request.app.state.rooms.create_room(
         repertoire_id=body.repertoire_id,
         leader_id=user.id,
-        tempo_map_revision=latest.revision,
-        total_measures=int(latest.data["totalMeasures"]),
+        tempo_map_revision=selected.revision,
+        total_measures=int(selected.data["totalMeasures"]),
     )
     return RoomOut(
         room_id=room.room_id,

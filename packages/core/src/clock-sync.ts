@@ -7,8 +7,10 @@ import {
 export interface ClockSyncSample {
   /** Client monotonic timestamp sent in PING. */
   clientSendTimeMs: number;
-  /** Server epoch timestamp recorded at receipt/response. */
+  /** Server epoch timestamp recorded when PING is received. */
   serverTimeMs: number;
+  /** Server epoch timestamp just before PONG is sent. Absent on older servers. */
+  serverSendTimeMs?: number;
   /** Client monotonic timestamp when PONG is received. */
   clientReceiveTimeMs: number;
 }
@@ -34,6 +36,7 @@ export interface ClockSyncEstimatorOptions {
 export interface ClockSyncState {
   offsetMs: number;
   latestRttMs: number;
+  /** Minimum network round trip in the recent filter window. */
   minRttMs: number;
   observedSamples: number;
   acceptedSamples: number;
@@ -53,6 +56,8 @@ const DEFAULT_OPTIONS = Object.freeze({
   rttOutlierSlackMs: 10,
 });
 
+const RTT_WINDOW_SIZE = 8;
+
 function assertFinite(value: number, label: string): void {
   if (!Number.isFinite(value)) throw new RangeError(`${label} must be finite`);
 }
@@ -61,13 +66,26 @@ export function estimateClockSample(sample: ClockSyncSample): ClockOffsetEstimat
   assertFinite(sample.clientSendTimeMs, 'clientSendTimeMs');
   assertFinite(sample.serverTimeMs, 'serverTimeMs');
   assertFinite(sample.clientReceiveTimeMs, 'clientReceiveTimeMs');
-  const rttMs = sample.clientReceiveTimeMs - sample.clientSendTimeMs;
-  if (rttMs < 0) throw new RangeError('clientReceiveTimeMs must not precede clientSendTimeMs');
-  const clientMidpointTimeMs = (sample.clientSendTimeMs + sample.clientReceiveTimeMs) / 2;
+  const elapsedMs = sample.clientReceiveTimeMs - sample.clientSendTimeMs;
+  assertFinite(elapsedMs, 'client elapsed time');
+  if (elapsedMs < 0) throw new RangeError('clientReceiveTimeMs must not precede clientSendTimeMs');
+
+  let processingMs = 0;
+  if (sample.serverSendTimeMs !== undefined) {
+    assertFinite(sample.serverSendTimeMs, 'serverSendTimeMs');
+    processingMs = sample.serverSendTimeMs - sample.serverTimeMs;
+    if (processingMs < 0) throw new RangeError('serverSendTimeMs must not precede serverTimeMs');
+  }
+  const rttMs = elapsedMs - processingMs;
+  // A negative interval, even from clock quantization, cannot rank as the best network path.
+  if (rttMs < 0) throw new RangeError('server processing time exceeds client round trip');
+  // At server receipt the client has advanced by an estimated half of the network round trip.
+  const offsetMs = sample.serverTimeMs - (sample.clientSendTimeMs + rttMs / 2);
+  assertFinite(offsetMs, 'clock offset');
   return {
-    offsetMs: sample.serverTimeMs - clientMidpointTimeMs,
+    offsetMs,
     rttMs,
-    clientMidpointTimeMs,
+    clientMidpointTimeMs: sample.clientSendTimeMs + elapsedMs / 2,
     sample: { ...sample },
   };
 }
@@ -91,6 +109,7 @@ export class ClockSyncEstimator {
   readonly rttOutlierSlackMs: number;
 
   private currentState: ClockSyncState | undefined;
+  private recentRttsMs: number[] = [];
 
   constructor(options: ClockSyncEstimatorOptions = {}) {
     this.initialBurstSize = options.initialBurstSize ?? DEFAULT_OPTIONS.initialBurstSize;
@@ -119,6 +138,7 @@ export class ClockSyncEstimator {
       );
     }
     const estimate = estimateClockOffset(samples);
+    this.recentRttsMs = [estimate.rttMs];
     this.currentState = {
       offsetMs: estimate.offsetMs,
       latestRttMs: estimate.rttMs,
@@ -131,11 +151,15 @@ export class ClockSyncEstimator {
 
   observe(sample: ClockSyncSample): ClockSyncObservation {
     const estimate = estimateClockSample(sample);
+    // Include outliers in the window so a persistent change of route can replace the old minimum.
+    this.recentRttsMs.push(estimate.rttMs);
+    if (this.recentRttsMs.length > RTT_WINDOW_SIZE) this.recentRttsMs.shift();
+    const minRttMs = Math.min(...this.recentRttsMs);
     if (this.currentState === undefined) {
       this.currentState = {
         offsetMs: estimate.offsetMs,
         latestRttMs: estimate.rttMs,
-        minRttMs: estimate.rttMs,
+        minRttMs,
         observedSamples: 1,
         acceptedSamples: 1,
       };
@@ -145,18 +169,18 @@ export class ClockSyncEstimator {
     const previous = this.currentState;
     const observedSamples = previous.observedSamples + 1;
     const outlierThreshold = Math.max(
-      previous.minRttMs * this.rttOutlierFactor,
-      previous.minRttMs + this.rttOutlierSlackMs,
+      minRttMs * this.rttOutlierFactor,
+      minRttMs + this.rttOutlierSlackMs,
     );
     if (estimate.rttMs > outlierThreshold) {
-      this.currentState = { ...previous, observedSamples };
+      this.currentState = { ...previous, minRttMs, observedSamples };
       return { accepted: false, reason: 'rtt-outlier', estimate, state: this.state };
     }
 
     this.currentState = {
       offsetMs: previous.offsetMs * (1 - this.emaAlpha) + estimate.offsetMs * this.emaAlpha,
       latestRttMs: estimate.rttMs,
-      minRttMs: Math.min(previous.minRttMs, estimate.rttMs),
+      minRttMs,
       observedSamples,
       acceptedSamples: previous.acceptedSamples + 1,
     };
@@ -176,6 +200,7 @@ export class ClockSyncEstimator {
 
   reset(): void {
     this.currentState = undefined;
+    this.recentRttsMs = [];
   }
 }
 

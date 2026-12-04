@@ -51,6 +51,8 @@ import {
   useSearchParams,
   type BlockerFunction,
 } from 'react-router-dom';
+import { TempoMapHistory } from '../components/TempoMapHistory';
+import { NOTE_VALUE_LABELS, tempoMapFromServer } from '../lib/tempoMapRevision';
 import { PageHeader } from '../components/PageHeader';
 import { ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
@@ -83,20 +85,6 @@ const JUMP_LABELS: Record<JumpType, string> = {
   dc: 'D.C.',
   ds: 'D.S.',
   coda: 'To Coda·Coda',
-};
-
-const NOTE_VALUE_LABELS: Record<TempoSection['beatUnit'], string> = {
-  whole: '온음표',
-  dottedWhole: '점온음표',
-  half: '2분음표',
-  dottedHalf: '점2분음표',
-  quarter: '4분음표',
-  dottedQuarter: '점4분음표',
-  eighth: '8분음표',
-  dottedEighth: '점8분음표',
-  sixteenth: '16분음표',
-  dottedSixteenth: '점16분음표',
-  thirtySecond: '32분음표',
 };
 
 function fingerprint(map: TempoMap): string {
@@ -437,17 +425,6 @@ function calculateTapTempo(timestampsMs: readonly number[]): number | null {
   const intervals = series.slice(1).map((time, index) => time - (series[index] ?? time));
   const average = intervals.reduce((total, interval) => total + interval, 0) / intervals.length;
   return Math.max(20, Math.min(400, Math.round(60_000 / average)));
-}
-
-function tempoMapFromServer(response: ServerTempoMap, repertoireItemId: string): TempoMap {
-  const candidate: unknown = {
-    ...response.data,
-    id: response.data.id || response.id,
-    repertoireItemId,
-    revision: response.revision,
-  };
-  assertValidTempoMap(candidate);
-  return candidate;
 }
 
 function isNetworkFailure(error: unknown): error is TypeError {
@@ -1134,6 +1111,7 @@ export function EditorPage() {
   const [selectedId, setSelectedId] = useState(map.sections[0]?.id ?? '');
   const [zoom, setZoom] = useState(1);
   const [tableMode, setTableMode] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitMeasure, setSplitMeasure] = useState(2);
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -1213,6 +1191,7 @@ export function EditorPage() {
       setRebasedPending(false);
       setServerSnapshot(undefined);
       setRemoteRole(undefined);
+      setHistoryOpen(false);
       setSplitOpen(false);
       setUndoDelete(undefined);
       setNewExpressionMeasure(1);
@@ -1685,6 +1664,11 @@ export function EditorPage() {
         <Button onClick={() => void navigate(playbackPath)} disabled={isSaving}>
           <Play size={17} aria-hidden /> 메트로놈에서 열기
         </Button>
+        {isRemote && !isOfflineReadOnly && serverSnapshot && serverSnapshot.revision > 0 ? (
+          <Button onClick={() => setHistoryOpen(true)} disabled={isSaving} aria-haspopup="dialog">
+            버전 기록
+          </Button>
+        ) : null}
         {scorePath ? (
           <Button onClick={() => void navigate(scorePath)} disabled={isSaving}>
             <BookOpen size={17} aria-hidden /> 악보로 돌아가기
@@ -1717,6 +1701,27 @@ export function EditorPage() {
 
       {loadState === 'ready' ? (
         <>
+          {historyOpen && isRemote && !isOfflineReadOnly && serverSnapshot && user && remoteRole ? (
+            <TempoMapHistory
+              key={user.id + '/' + serverSnapshot.repertoireItemId}
+              current={serverSnapshot}
+              canManage={remoteRole !== 'member'}
+              draftDirty={isDirty}
+              onClose={() => setHistoryOpen(false)}
+              onRestore={(historical) => {
+                if (isReadOnly || isDirty) return;
+                const draft = rebaseTempoMapDraft(historical, serverSnapshot);
+                setMap(draft);
+                setSelectedId(draft.sections[0]?.id ?? '');
+                setUndoDelete(undefined);
+                setRebasedPending(false);
+                setHistoryOpen(false);
+                notify({
+                  title: `버전 ${historical.revision}을 초안으로 열었습니다. 검토한 뒤 저장하세요.`,
+                });
+              }}
+            />
+          ) : null}
           {isOfflineReadOnly ? (
             <Card className="editor-offline-notice" role="status" aria-live="polite">
               <strong>오프라인 읽기 전용으로 열었습니다.</strong>

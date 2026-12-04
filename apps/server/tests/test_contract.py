@@ -742,6 +742,9 @@ def test_all_declared_domain_tables_are_created(client: TestClient) -> None:
         "storage_deletion_jobs",
         "measure_maps",
         "omr_draft_jobs",
+        "score_accompaniments",
+        "practice_accompaniment_sources",
+        "shared_practice_versions",
         "annotations",
         "practice_logs",
         "todos",
@@ -775,7 +778,7 @@ def test_application_lifespan_starts_and_stops_storage_worker(settings: Settings
 
 def test_alembic_initial_migration_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server_root = Path(__file__).resolve().parents[1]
-    database_path = tmp_path / "migration.db"
+    database_path = tmp_path / "migration-100%.db"
     monkeypatch.chdir(server_root)
     monkeypatch.setenv("FMR_DATABASE_URL", f"sqlite:///{database_path}")
     configuration = Config(str(server_root / "alembic.ini"))

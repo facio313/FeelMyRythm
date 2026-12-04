@@ -75,6 +75,8 @@
 
 ## 5. 실시간 동기화·오디오·서버 계약
 
+초기 합주방은 한 요청의 전체 왕복 시간을 반으로 나누어 편도 지연을 추정했다. 이때 서버가 참가 상태를 확인하는 데 40ms가 걸리면, 양방향 네트워크 지연이 같아도 시계 차이를 20ms 작게 계산한다. 네 시각을 협상한 소켓은 서버 수신·송신 시각으로 처리 시간을 제외한다. 초기 측정 뒤에는 10초마다 한 번만 요청하고, 회선 변경 전의 빠른 표본이 이상치 기준에 영구히 남지 않도록 최근 8개의 유효 RTT를 사용한다. 수동 출력 보정은 측정 당시의 엔진 지연 기준을 유지하며, 보정 기록이 없는 웹 기기는 최근 출력 프레임 시각을 이용한다. [설계와 계산식](./DESIGN.md#62-시계-동기-ntp-유사-ws-위에서)
+
 서버 입력 검증과 실제 응답은 별도 경계다. 템포맵의 optional 값을 생략해 저장하더라도 응답 모델이 `null`로 복원하면 TypeScript의 엄격한 validator가 읽기를 거부한다. 현재 [schema](../apps/server/app/schemas.py)는 값이 없는 optional 필드를 저장 응답·최신본·revision 목록·특정 revision과 MusicXML 초안에서 공통으로 생략하며 `false`·`0`·빈 문자열은 보존한다.
 
 표현 위치를 구간 경계로만 모델링하면 원하는 마디에 기호를 넣기 위해 구간을 불필요하게 나누게 된다. `measureExpressions`는 악보 마디 번호에 템포 변화 범위·페르마타의 박·쉼표를 직접 연결한다. 기존 section 설정은 기본값으로 남기되 마디 record가 있으면 그 마디의 페르마타·쉼표만 사용하며, 빈 record도 기본 표현을 해제하는 유효 데이터로 보존한다. 템포 변화의 방향 또한 고정 section BPM이 아니라 앞선 마디 지시와 구간 경계를 반영한 실제 시작 BPM으로 판단해야 한다.
@@ -109,6 +111,17 @@
 | presigned upload를 final key에 바로 쓰고 Score를 즉시 보이게 하면 client가 complete하지 않거나 늦은 PUT이 도착할 때 반쪽 데이터가 남았다. | upload capability, 객체 존재, DB 가시성을 하나의 단계로 간주했다. | 목록에 다운로드 불가능한 악보가 보이거나 삭제 뒤 같은 URL로 객체가 되살아날 수 있었다. | 고유 staging key와 숨겨진 pending Score를 만들고, complete에서 잠근 row를 기준으로 staging→final promote 후 `ready`와 staging cleanup outbox를 commit한다. 만료 reaper와 late-write guard가 잔여물을 회수한다. | 외부 upload는 prepare/upload/finalize 상태 머신이어야 하며 final namespace를 capability target으로 직접 노출하지 않는다. | **해결** — [score upload API](../apps/server/app/routers/scores.py), [object storage](../apps/server/app/storage.py), [upload·reaper 테스트](../apps/server/tests/test_scores_logs_musicxml.py), [lifecycle 테스트](../apps/server/tests/test_storage_lifecycle.py) |
 | 원격 악보 cache snapshot에서 MXL을 이미 정규화한 뒤 metadata만 바뀌어도 다시 unzip하려는 경로가 있었다. | blob의 실제 normalized content와 원래 filename/content type metadata를 동일한 신호로 사용했다. | offline 복원에서 정상 MusicXML을 손상된 압축 파일처럼 처리할 수 있었다. | snapshot에 정규화된 blob 의미를 유지하고 metadata 변경만으로 재압축 해제하지 않도록 했다. | 파생 artifact에는 원본 형식과 현재 payload 형식을 별도 필드로 표현한다. | **해결** — [악보 화면 테스트](../apps/web/src/pages/ScoresPage.test.ts), [MusicXML helper](../apps/web/src/lib/musicxml.ts) |
 
+### 공개 성악곡의 PDF 인식 측정
+
+2026-12-04에 OpenScore Lieder의 Louise Reichardt *Frühlingslied* (lc5067312)와 Clara Schumann *Ich stand in dunklen Träumen* (lc5133602) 원본 MXL을 사용했다. Verovio 6.4.1에서 A4, 배율 55%, 자동 줄바꿈으로 각각 1쪽과 2쪽을 조판하고 Chromium으로 출력한 PDF를 Audiveris 5.11.0으로 읽었다. 측정 원본은 고정된 [OpenScore Lieder 판본](https://github.com/OpenScore/Lieder/tree/38c5db510224d9facdc4b08d741fc788cfb58ea8)이다.
+
+| 곡 | 원본 음표 | 인식 음표 | 시작 시점·음높이 일치 | 길이까지 일치 | 피아노 시작 시점·음높이 일치 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frühlingslied | 293 | 292 | 291 | 290 | 221 / 221 |
+| Ich stand in dunklen Träumen | 935 | 931 | 898 | 893 | 817 / 849 |
+
+파트와 인쇄 마디 번호를 맞추고 첫 번호를 0으로 정규화했다. 같은 마디 안에서 4분음표 단위의 시작점과 실제 음높이가 맞는 음을 중복 횟수까지 비교했다. 길이 비교에는 같은 조건에 음의 기보 길이까지 더했다. 두 번째 곡은 인식본의 성악 파트에서 26번째 마디가 빠졌다. 더 온전한 피아노의 마디 번호와 대조하여 총 37마디와 원본 PDF의 마디 영역 37개를 유지했다. 음표 비교 수치는 인식 직후 XML 기준이다. 촬영·손필기·다른 조판 조건과 합성음의 표현 품질은 이 두 곡의 수치로 평가할 수 없다. [OMR 평가 연구](https://doi.org/10.1007/s10032-024-00485-8)
+
 ## 7. 반응형 UX·접근성·모바일 빌드
 
 예비박을 본박과 같은 숫자 표현만으로 보여 주면 준비 구간이라는 의미를 구분하기 어렵다. 공용 박 시각화는 시작·재진입 예비박에 라벨·구별되는 색·큰 카운트다운·진입 마디를 담은 비모달 카드를 사용한다. 표시 수명은 별도 타이머가 아니라 기존 오디오 frame/rAF를 따르며 본박 시작·정지에 맞춰 끝난다. 카드의 범위를 박 영역에 한정하고 focus와 정지·메뉴 조작을 보존해야 준비 안내가 재생 제어를 막지 않는다. 모바일 하단 원형 영역과 embedded score의 중복 표시는 억제하고, 짧은 악보 바는 가로형 카드로 맞추며 공용 기본 inline 모드는 호환 유지한다.
@@ -141,7 +154,7 @@
 | Universal Link / App Link (signed mobile 출시 시) | 실제 Team ID, release signing certificate fingerprint와 운영 `.well-known` 응답이 필요하다. Web/API만 운영하는 현재 단계의 차단 조건은 아니다. | 모바일 출시를 승인할 때 운영 AASA/assetlinks 게시 후 cold/warm launch에서 session/login/settings 링크 확인 | [association generator](../apps/mobile/scripts/association-files.mjs), [production preflight](../apps/server/scripts/production_preflight.py), [deep-link 테스트](../apps/mobile/src/deepLink.test.ts) |
 | production mobile SSO 구현 | 현재 WebView에는 중앙 browser session을 app token으로 교환하는 native proof 경로가 없고 production server의 local login은 의도적으로 닫혀 있다. | system-browser login, 일회용 code exchange, native callback, secure storage, logout·account switch를 구현하고 실제 설치 앱에서 E2E | [AuthProvider](../apps/web/src/lib/auth.tsx), [mobile 안내](../apps/mobile/README.md) |
 | 무음 스위치·백그라운드·화면 꺼짐·인터럽트·마이크·햅틱 | 브라우저와 simulator는 실제 오디오 세션, 전화/알림 인터럽트, 기기 권한과 진동을 재현하지 못한다. | 지원 iOS/Android 실기기 matrix에서 수동·녹화 검증 | [네이티브 audio adapter](../apps/mobile/src/nativeAudio.ts), [iOS plugin](../apps/mobile/ios/App/App/NativeAudioPlugin.swift), [Android service](../apps/mobile/android/app/src/main/java/work/bonifacio/feelmyrythm/NativeAudioPlaybackService.java) |
-| 30분 오디오 안정성과 2–3대 동기 ±10ms | fake clock과 단위 테스트는 oscillator/device output latency와 실제 Wi-Fi jitter를 증명하지 않는다. | 동시 녹음 파형으로 장기 drift와 기기 간 오차 측정, 허용 기준 기록 | [오디오 품질 도구](../scripts/audio_quality), [설계](./DESIGN.md) |
+| 30분 오디오 안정성과 2–3대 동기 ±10ms | 2026-12-04, 48kHz·120 BPM의 독립 Chromium 두 개에서 30분 3초 연주 후 리더가 정지했다. 각 3,610클릭 중 두 쪽이 같은 한 박을 예약하지 않아 1초 간격이 발생했다. 브라우저 출력 시각 추정 차이의 절댓값은 p95 42.727ms, 최대 42.844ms였다. | 누락 발생 시점의 스케줄러와 오디오 출력 시각 변화 원인을 분리해 조사하고, 실제 기기 공통 녹음으로 재검증 | [브라우저 측정 절차·결과와 실기기 녹음 도구](../scripts/audio_quality/README.md), [설계](./DESIGN.md) |
 | local-auth를 다시 열 때의 실제 SMTP·메일 deliverability·abuse 방어 | fake sender는 provider quota, spam 분류, DNS, CDN rate limit/CAPTCHA를 증명하지 않는다. 현재 SSO mode는 app SMTP를 사용하지 않는다. | FeelMyRythm이 public account email workflow를 소유할 때 운영 provider에서 발송·실패·queue saturation·enumeration/rate limit 확인 | [mailer](../apps/server/app/mailer.py), [메일 테스트](../apps/server/tests/test_mail_delivery.py) |
 | S3 backend를 선택할 때의 실제 CORS·lifecycle·권한 | local storage와 mock S3는 bucket policy, CORS, lifecycle rule, transient provider failure를 증명하지 않는다. 현재 external local volume 운영의 차단 조건은 아니다. | S3로 전환할 때 운영과 동일한 bucket에서 presign→PUT→complete→delete retry 및 lifecycle 확인 | [storage](../apps/server/app/storage.py), [환경 예시](../.env.example) |
 | local upload volume의 off-host backup/restore | external volume은 container 교체와 `down -v`로부터 분리되지만 host disk 장애·분실까지 복구하지는 않는다. 현재 시험 운영 기능을 막지는 않는다. | 업로드 보존을 약속하기 전에 volume snapshot을 별도 media로 복사하고 새 volume에서 DB object key와 size/hash 표본을 대조하는 restore rehearsal 수행 | [운영 Compose](../docker-compose.prod.yml), [운영 절차](./OPERATIONS.md) |
@@ -242,3 +255,20 @@ PDF 페이지 이동마다 파일 전체 읽기·worker 문서 생성을 반복�
 MXL은 전체 ZIP을 동기로 풀던 경로를 목록 조사와 선택 비동기 해제로 바꾸고 입력·출력 상한을 적용했다. Markdown은 내용이 같은 경우 재파싱을 생략하며, 사용하지 않는 zustand/Radix Tabs는 제거했다. [구조 가이드의 조사 표](./ARCHITECTURE_AND_CODE_GUIDE.md#라이브러리-비용과-수명-2026-11-12)에 유지/제거 이유와 회귀 근거를 함께 기록한다. PDF.js/OSMD 최초 로딩 및 저사양 실기기의 표시 시간은 이 호출 횟수 개선과 별도의 측정 대상이다.
 
 추가로 이미지 Blob URL을 render/useMemo에서 만들던 경로를 effect 소유의 `ScoreImage`로 옮겨 StrictMode와 악보 교체의 URL 회수를 확인했다. 로컬 Node 26에서 Vitest/jsdom의 localStorage 초기화가 실패해 CI가 고정한 Node 22.23.2로 검증 환경을 맞췄다. 병렬 전체 실행에서 발생한 Editor 테스트 5초 초과는 assertion·timeout을 바꾸지 않고 worker 수를 2로 제한해 검증한다.
+
+## 13. 악보 반주와 연습 버전
+
+macOS WebKit의 휴대폰·태블릿 화면 설정에서 12개 시나리오를 검증했다. 비공개 컨텍스트는 IndexedDB의 Blob/File 쓰기를 거부하고 ArrayBuffer는 저장했다. 대체 저장 후 PDF와 반주·연습 버전을 다시 열었고, 중복 키로 악보 가져오기가 실패해도 기존 악보와 맵 수가 유지됐다. 일반 프로필은 원래 Blob 형식 그대로 쓴 뒤 새로고침해 악보를 열었다.
+
+휴대폰 홈의 탭·집중 화면·예비박·정지, 합성 입력과 튜너 기준음의 상호 배제, 주입한 권한 거절 뒤 재시도를 확인했다. 막 생성한 오디오 컨텍스트의 자동 시작과 즉시 닫기가 경합하는 WebKit 동작을 재현하고, 일시정지 완료 후 닫아 종료 상태를 유지했다. 두 화면 크기에서 150 BPM 악보의 75% 연습은 예비박 1.067초 뒤 0.533초 간격으로 피아노를 예약했고, 브라우저 마스터 출력에서 A4를 확인했다. 정지 후 오디오 일시정지, 악보 이탈 후 컨텍스트 종료도 확인했다. [재현 설정](../e2e/webkit.config.ts)
+
+
+직접 작성한 8마디 이중주의 PDF와 MXL을 같은 음표 기준으로 검증했다. Audiveris 5.11.0은 화면 강조를 포함한 PDF에서 파트당 6마디와 잘못된 옥타브를 반환했고, 표시층을 뺀 인쇄본에서는 각 8마디와 C4·A4 각 16개를 읽었다. 악기명은 두 파트 모두 Voice였으므로 같은 이름이 겹치면 파트 ID를 함께 제공한다. 이는 입력 한 쌍의 결과다. 다른 출판 악보의 정확도는 별도 검증이 필요하다. 개인 PDF의 반주 연결을 해제하고 브라우저를 다시 연 뒤에도 저장된 버전의 반주·시작 마디·예비박과 원래 악보 설정이 독립적으로 복원되는 것을 Chrome에서 확인했다.
+
+375×667·667×375 화면에서 서로 높이가 다른 32마디 PDF 두 페이지를 검증했다. 재생 시 16마디에서 예비박 뒤 17마디의 두 번째 페이지로 넘어갔다. 하단 악보 도구가 이전 페이지 버튼을 덮는 문제와, 가로 모드에서 고정 바가 본문 상단 여백만큼 마디 윗부분을 가리는 문제를 수정했다. 손으로 페이지를 탐색해도 재생이 계속됐고, 고정 바의 복귀 버튼을 눌러 현재 마디를 다시 표시했다. 별도 로컬 서버에서도 375×667의 두 사용자가 16마디에서 함께 출발해 2쪽에 도달했다. 단원이 키보드로 1쪽 1마디를 훑는 동안 리더와 양쪽 박은 계속 진행했고, 상단 세션 조작에서 복귀한 뒤 리더가 양쪽을 정지시켰다. [브라우저 회귀 검증](../e2e/page-follow.spec.ts)
+
+독립 악보에서 180→240 BPM 두 구간을 50%로 재생했다. Chromium의 오디오 시작 시각에서 두 박 예비박 1.333초, 피아노 음표 간격 0.667초와 0.500초를 확인했다. 2·3마디의 커서 전환은 해당 마디 피아노 시작 시각과 350ms 이내였다. 원속도로 되돌린 첫 박 간격은 0.333초였다. 개인 PDF 버전은 65%를 복원했다. 별도 390px 리더·멤버 브라우저에서 원곡 100 BPM의 75% 버전을 저장하고 원곡을 160 BPM으로 수정한 뒤, 멤버가 다시 연 버전은 원곡 100 BPM과 재생 75 BPM을 복원했다. 이전 PostgreSQL 행은 속도 필드를 추가한 뒤 100%로 읽혔다. [브라우저 검사](../e2e/accompaniment.spec.ts) · [기존 데이터 이행 검사](../apps/server/tests/test_postgres_migration.py)
+
+그룹 연습 버전은 리더와 멤버용 별도 Chromium 세션에서 검증했다. 리더가 이중주의 3마디, 예비박 끔, 피아노만 선택한 버전을 저장한 뒤 원본 템포를 105 BPM으로 변경했다. 멤버는 이름으로 버전을 열고 페이지를 새로 고친 뒤에도 3마디에서 피아노(440 Hz)만 재생했고, 현재 프로젝트 악보로 돌아가 105 BPM을 확인했다. 서버 통합 검사에서 마디 영역·번호 보정 보존, 승인 교체 후의 이전 음표 조회, 명시적 공개 해제 뒤 과거 반주 접근 차단, 리더/멤버/비구성원 권한과 악보 삭제를 확인했다. 별도 390px Chromium 멤버 세션에서 승인 교체 후 PDF 버전의 440 Hz 반주, 공개 해제 후 같은 URL에서 안내와 클릭 전용 동작을 확인했다. 격리된 PostgreSQL 17에서 새 스키마와 기존 테이블의 업그레이드 및 작업자 동시 처리를 확인했다.
+
+표시한 PDF를 실제 브라우저에서 내려받아 PDF.js로 다시 열고 Poppler로 독립 렌더링했다. 90°·270° 회전과 서로 다른 CropBox가 있는 두 페이지에서 펜, ‘손을 가볍게’, ‘마침’이 작성한 위치에 표시됐다. 공개본은 비공개 글자를 제외했고, 구성원 사본은 자신의 글자만 추가했다. 다른 파트에서 작성한 공유 마디 표시는 대상 악보의 마디 번호 보정에 따라 옮겨졌다. 내려받은 네 사본의 원본 텍스트와 페이지 경계·회전은 원본과 일치했다. 그룹에서 멤버를 제거한 뒤 다시 내보내기를 누르면 새 다운로드를 거부했다.

@@ -1,4 +1,27 @@
-import { assertValidTempoMap, beatsPerMeasure, type TempoMap } from '@feelmyrythm/core';
+import { AnnotatedPdfExport } from '../components/AnnotatedPdfExport';
+import { penPoints, projectMeasureAnnotations } from '../lib/scoreAnnotations';
+import { ScorePracticeSpeed } from '../components/ScorePracticeSpeed';
+import { ORIGINAL_SPEED, practiceSpeedRatio } from '../lib/scorePracticeSpeed';
+import { PracticeLibrary } from '../components/PracticeLibrary';
+import { SharedPracticeLibrary } from '../components/SharedPracticeLibrary';
+import { loadSharedPractice } from '../lib/sharedPractice';
+import { ScoreMeasureIndex } from '../components/ScoreMeasureIndex';
+import { ScoreBeatGuide } from '../components/ScoreBeatGuide';
+import { followScoreRegion } from '../lib/scoreViewport';
+import { LocalAccompanimentFile } from '../components/LocalAccompanimentFile';
+import {
+  RecognizedAccompaniment,
+  RecognizedNoteReview,
+} from '../components/RecognizedAccompaniment';
+import type { ScoreRegion } from '../lib/musicxml-layout';
+import { ScoreAccompanimentControls } from '../components/ScoreAccompanimentControls';
+import { parseMusicXmlAccompaniment, type MusicXmlPart } from '../lib/musicxml-accompaniment';
+import {
+  assertValidTempoMap,
+  beatsPerMeasure,
+  tempoAtMeasureStart,
+  type TempoMap,
+} from '@feelmyrythm/core';
 import type { components } from '@feelmyrythm/protocol';
 import {
   BeatVisualizer,
@@ -41,7 +64,8 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { createPortal } from 'react-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { PageHeader } from '../components/PageHeader';
 import { PdfPage } from '../components/PdfPage';
 import { ScoreImage } from '../components/ScoreImage';
@@ -50,7 +74,14 @@ import { ApiError } from '../lib/api';
 import { AnnotationSyncClient, type AnnotationConnectionState } from '../lib/annotationClient';
 import { useAuth } from '../lib/auth';
 import { localDb, type LocalMeasureMap, type LocalScore } from '../lib/localDb';
-import { musicXmlToTempoMap, readMusicXml, renderMusicXml } from '../lib/musicxml';
+import {
+  isCompressedMusicXml,
+  isMusicXmlName,
+  MUSIC_XML_FILES,
+  musicXmlToTempoMap,
+  readMusicXml,
+  renderMusicXml,
+} from '../lib/musicxml';
 import { managedLocalSsoModeEnabled } from '../lib/runtimeMode';
 import {
   listPracticeLogs,
@@ -112,6 +143,8 @@ interface PendingTempoDraft {
   draft: MusicXmlDraft;
   filename: string;
   repertoireItemId: string;
+  expectedRevision: number;
+  mapId: string;
 }
 
 function annotationRevision(annotation: unknown, fallback = 0): number {
@@ -148,27 +181,16 @@ function localPracticeMarkers(repertoireItemId: string, scoreId: string): Practi
   }
 }
 
-function penPoints(payload: Record<string, unknown>): PenPoint[] {
-  const points = payload.points;
-  if (!Array.isArray(points)) return [];
-  return points.flatMap((point): PenPoint[] => {
-    if (typeof point !== 'object' || point === null) return [];
-    const x = Number((point as Record<string, unknown>).x);
-    const y = Number((point as Record<string, unknown>).y);
-    return Number.isFinite(x) && Number.isFinite(y) ? [{ x, y }] : [];
-  });
-}
-
 const MUSIC_XML_MIME = 'application/vnd.recordare.musicxml+xml';
 
-const isMusicXmlName = (name: string): boolean => /\.(?:musicxml|mxl|xml)$/i.test(name);
-
-function scoreContentType(file: File): string {
-  if (file.type && file.type !== 'application/octet-stream') return file.type;
+async function scoreContentType(file: File): Promise<string> {
   const lower = file.name.toLowerCase();
+  if (lower.endsWith('.musicmxl'))
+    return (await isCompressedMusicXml(file)) ? 'application/zip' : MUSIC_XML_MIME;
+  if (file.type && file.type !== 'application/octet-stream') return file.type;
   if (lower.endsWith('.pdf')) return 'application/pdf';
   if (lower.endsWith('.mxl')) return 'application/zip';
-  if (lower.endsWith('.musicxml') || lower.endsWith('.xml')) return MUSIC_XML_MIME;
+  if (isMusicXmlName(lower)) return MUSIC_XML_MIME;
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.webp')) return 'image/webp';
@@ -258,7 +280,13 @@ export function omrDraftCreationAvailableInCurrentBuild(): boolean {
   return !managedLocalSsoModeEnabled();
 }
 
-function MusicXmlPage({ blob }: { blob: Blob }) {
+function MusicXmlPage({
+  blob,
+  onLayout,
+}: {
+  blob: Blob;
+  onLayout: (blob: Blob, regions: ScoreRegion[], warnings: string[]) => void;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [renderError, setRenderError] = useState<string>();
   const [renderAttempt, setRenderAttempt] = useState(0);
@@ -275,14 +303,20 @@ function MusicXmlPage({ blob }: { blob: Blob }) {
       .text()
       .then(async (xml) => {
         if (controller.signal.aborted || !containerRef.current) return;
-        await renderMusicXml(containerRef.current, xml, controller.signal, reportError);
+        await renderMusicXml(
+          containerRef.current,
+          xml,
+          controller.signal,
+          reportError,
+          (regions, warnings) => onLayout(blob, regions, warnings),
+        );
         if (!controller.signal.aborted) setRenderError(undefined);
       })
       .catch(reportError);
     return () => {
       controller.abort();
     };
-  }, [blob, renderAttempt]);
+  }, [blob, renderAttempt, onLayout]);
   return (
     <>
       {renderError ? (
@@ -308,7 +342,9 @@ function ScoreSurface({
   score,
   page,
   onPageCount,
+  onMusicXmlLayout,
 }: {
+  onMusicXmlLayout: (blob: Blob, regions: ScoreRegion[], warnings: string[]) => void;
   score: LocalScore;
   page: number;
   onPageCount: (count: number) => void;
@@ -317,7 +353,7 @@ function ScoreSurface({
     return <PdfPage blob={score.blob} pageNumber={page} onPageCount={onPageCount} />;
   }
   if (score.mimeType.includes('musicxml') || score.name.endsWith('.musicxml')) {
-    return <MusicXmlPage blob={score.blob} />;
+    return <MusicXmlPage blob={score.blob} onLayout={onMusicXmlLayout} />;
   }
   if (score.mimeType.startsWith('image/')) {
     return <ScoreImage blob={score.blob} name={score.name} />;
@@ -335,6 +371,7 @@ export interface SynchronizedScorePlayback {
 export interface ScoresPageProps {
   repertoireItemId?: string;
   synchronizedPlayback?: SynchronizedScorePlayback;
+  sessionActions?: HTMLElement | null;
 }
 
 export function ScoresPage({ synchronizedPlayback, ...props }: ScoresPageProps = {}) {
@@ -353,7 +390,7 @@ export function ScoresPage({ synchronizedPlayback, ...props }: ScoresPageProps =
 
 function StandaloneScoresPage(props: Omit<ScoresPageProps, 'synchronizedPlayback'>) {
   const [playbackMap, setPlaybackMap] = useState<TempoMap>(() => createDefaultTempoMap());
-  const metronome = useMetronome(playbackMap);
+  const metronome = useMetronome(playbackMap, 'score');
   return (
     <ScoresPageContent
       {...props}
@@ -371,12 +408,14 @@ function ScoresPageContent({
   setPlaybackMap,
   metronome,
   localController,
+  sessionActions,
 }: {
   repertoireItemId?: string;
   playbackMap: TempoMap;
   setPlaybackMap?: (map: TempoMap) => void;
   metronome: Pick<MetronomeController, 'playing' | 'position' | 'frameSource'>;
   localController?: MetronomeController;
+  sessionActions?: HTMLElement | null;
 }) {
   const embedded = !localController;
   const [embeddedScoreId, setEmbeddedScoreId] = useState<string>();
@@ -403,10 +442,131 @@ function ScoresPageContent({
   const viewerRef = useRef<HTMLDivElement>(null);
   const keyboardPartFocusIdRef = useRef<string | null>(null);
   const [selected, setSelected] = useState<LocalScore>();
+  const requestedVersionId = !embedded
+    ? searchParams.get(repertoireItemId ? 'sharedPractice' : 'practiceVersion')
+    : null;
+  const versionSource = selected?.id === scoreId ? selected : undefined;
+  const practice = useAsync(async () => {
+    if (!requestedVersionId || !versionSource) return null;
+    const version = repertoireItemId
+      ? remoteMode
+        ? await loadSharedPractice(client, repertoireItemId, versionSource.id, requestedVersionId)
+        : undefined
+      : await localDb.getPracticeVersion(requestedVersionId);
+    if (!version || version.scoreId !== versionSource.id)
+      throw new Error('이 악보의 연습 버전을 찾지 못했습니다.');
+    assertValidTempoMap(version.tempoMap);
+    practiceSpeedRatio(version.practiceSpeedPercent ?? ORIGINAL_SPEED);
+    const blob = versionSource.mimeType.includes('musicxml')
+      ? versionSource.blob
+      : version.accompaniment?.xml;
+    const parts =
+      blob && version.selectedPartIds.length
+        ? parseMusicXmlAccompaniment(await blob.text(), {
+            useOmrReleases: Boolean(
+              'recognizedReview' in version && version.recognizedReview?.trimmed,
+            ),
+          }).parts.filter((part) => version.selectedPartIds.includes(part.id))
+        : [];
+    const withdrawn = 'accompanimentWithdrawn' in version && version.accompanimentWithdrawn;
+    if (repertoireItemId && !withdrawn && parts.length !== version.selectedPartIds.length) {
+      throw new Error('저장한 반주 파트를 원본에서 찾지 못했습니다.');
+    }
+    return { version, parts, withdrawn };
+  }, [requestedVersionId, versionSource, client, repertoireItemId, remoteMode, user?.id]);
+  const practiceVersion = practice.data?.version;
+  const recognizedReview =
+    practiceVersion && 'recognizedReview' in practiceVersion
+      ? practiceVersion.recognizedReview
+      : undefined;
+  const locationKey = useLocation().key;
+  const [speedChoice, setSpeedChoice] = useState<{
+    locationKey: string;
+    scoreId: string;
+    percent: number;
+  }>();
+  const practiceSpeedPercent =
+    speedChoice && speedChoice.locationKey === locationKey && speedChoice.scoreId === scoreId
+      ? speedChoice.percent
+      : (practiceVersion?.practiceSpeedPercent ?? ORIGINAL_SPEED);
+  const [countInChoice, setCountInChoice] = useState<{
+    scoreId: string;
+    versionId: string | null;
+    enabled: boolean;
+  }>();
+  const withCountIn =
+    countInChoice &&
+    countInChoice.scoreId === scoreId &&
+    countInChoice.versionId === requestedVersionId
+      ? countInChoice.enabled
+      : (practiceVersion?.withCountIn ?? true);
+  const [accompanimentSelection, setAccompanimentSelection] = useState<{
+    sourceScore: Blob;
+    versionId?: string | null;
+    jobId?: string;
+    approved?: boolean;
+    blob: Blob;
+    parts: MusicXmlPart[];
+  }>();
+  const accompanimentBlob = embedded
+    ? undefined
+    : selected?.mimeType.includes('musicxml')
+      ? selected.blob
+      : practiceVersion
+        ? practiceVersion.accompaniment?.xml
+        : remoteMode
+          ? undefined
+          : selected?.accompaniment?.xml;
+  const accompanimentParts =
+    !embedded &&
+    selected &&
+    accompanimentSelection?.sourceScore === selected.blob &&
+    (accompanimentSelection.versionId ?? null) === requestedVersionId &&
+    (remoteMode || accompanimentSelection.blob === accompanimentBlob)
+      ? accompanimentSelection.parts
+      : (practice.data?.parts ?? []);
+  const releaseAccompaniment = useCallback((blob: Blob) => {
+    setAccompanimentSelection((current) => (current?.blob === blob ? undefined : current));
+  }, []);
+  const stopScorePlayback = localController?.stop;
+  useEffect(
+    () => () => stopScorePlayback?.(),
+    [stopScorePlayback, scoreId, repertoireItemId, requestedVersionId, user?.id],
+  );
   const activeScoreIdRef = useRef(scoreId);
   const [page, setPage] = useState(1);
   const [pageCount, setPageCount] = useState(1);
-  const [measureMap, setMeasureMap] = useState<LocalMeasureMap>();
+  const [storedMeasureMap, setMeasureMap] = useState<LocalMeasureMap>();
+  const measureMap = practiceVersion ? practiceVersion.measureMap : storedMeasureMap;
+  const [engravingLayout, setEngravingLayout] = useState<{
+    blob: Blob;
+    regions: ScoreRegion[];
+    warnings: string[];
+  }>();
+  const onMusicXmlLayout = useCallback(
+    (blob: Blob, regions: ScoreRegion[], warnings: string[]) =>
+      setEngravingLayout({ blob, regions, warnings }),
+    [],
+  );
+  const navigationRegions = useMemo<ScoreRegion[]>(() => {
+    const saved = selected && measureMap?.scoreId === selected.id ? measureMap.regions : [];
+    if (!selected || engravingLayout?.blob !== selected.blob) return saved;
+    // Explicitly mapped bars take precedence over renderer-generated geometry.
+    const mapped = new Set(saved.map((region) => region.measureNumber));
+    return [
+      ...saved,
+      ...engravingLayout.regions.filter((region) => !mapped.has(region.measureNumber)),
+    ];
+  }, [selected, engravingLayout, measureMap]);
+  const indexedMeasures = useMemo(() => {
+    const offset = measureMap?.measureNumberOffset ?? 0;
+    const byMeasure = new Map<number, ScoreRegion>();
+    for (const region of navigationRegions) {
+      const canonical = canonicalMeasureNumber(region.measureNumber, offset);
+      if (canonical !== undefined && !byMeasure.has(canonical)) byMeasure.set(canonical, region);
+    }
+    return [...byMeasure].sort(([a], [b]) => a - b);
+  }, [measureMap?.measureNumberOffset, navigationRegions]);
   const [measureMapRevision, setMeasureMapRevision] = useState(0);
   const [annotations, setAnnotations] = useState<VersionedAnnotation[]>([]);
   const annotationVersionsRef = useRef(new Map<string, { revision: number; deleted: boolean }>());
@@ -438,7 +598,10 @@ function ScoresPageContent({
   const [savingDraft, setSavingDraft] = useState(false);
   const [usingOfflineCache, setUsingOfflineCache] = useState(false);
   const [localPlaybackReady, setPlaybackReady] = useState(false);
-  const playbackReady = embedded || localPlaybackReady;
+  const playbackReady =
+    embedded ||
+    (localPlaybackReady &&
+      (!requestedVersionId || (practiceVersion && playbackMap === practiceVersion.tempoMap)));
   const [linkingTempoMap, setLinkingTempoMap] = useState(false);
   const [playbackNotice, setPlaybackNotice] = useState<{
     message: string;
@@ -449,6 +612,7 @@ function ScoresPageContent({
   const [scoreDataWarnings, setScoreDataWarnings] = useState<string[]>([]);
   const [scoreReloadToken, setScoreReloadToken] = useState(0);
   const [autoPageFollowing, setAutoPageFollowing] = useState(true);
+  const [inspectedMeasure, setInspectedMeasure] = useState<number>();
   const [scoreZoom, setScoreZoom] = useState(1);
 
   useLayoutEffect(() => {
@@ -479,6 +643,7 @@ function ScoresPageContent({
       const root = nextScoreId ? `/scores/${encodeURIComponent(nextScoreId)}` : '/scores';
       if (!queryRepertoireId) return root;
       const params = new URLSearchParams(queryString);
+      params.delete('sharedPractice');
       params.set('repertoire', queryRepertoireId);
       if (nextScoreId) params.set('measure', String(currentMeasureRef.current));
       return `${root}?${params.toString()}`;
@@ -535,9 +700,10 @@ function ScoresPageContent({
     [client, remoteMode, repertoireItemId],
   );
   const canManageScores =
-    !remoteMode ||
-    repertoireAccess.data?.role === 'owner' ||
-    repertoireAccess.data?.role === 'leader';
+    !requestedVersionId &&
+    (!remoteMode ||
+      repertoireAccess.data?.role === 'owner' ||
+      repertoireAccess.data?.role === 'leader');
 
   const localTempoMaps = useAsync<TempoMap[]>(
     async () => (remoteMode || embedded ? [] : localDb.listTempoMaps()),
@@ -553,6 +719,13 @@ function ScoresPageContent({
       setPlaybackReady(false);
       setPlaybackNotice(undefined);
       try {
+        if (requestedVersionId) {
+          if (practiceVersion) {
+            setPlaybackMap(practiceVersion.tempoMap);
+            setPlaybackReady(true);
+          }
+          return;
+        }
         if (remoteMode && repertoireItemId) {
           const response = await client.get<ServerTempoMap>(
             `/repertoire/${encodeURIComponent(repertoireItemId)}/tempomap`,
@@ -628,26 +801,26 @@ function ScoresPageContent({
     scoreReloadToken,
     selected,
     setPlaybackMap,
+    practiceVersion,
+    requestedVersionId,
   ]);
 
   useEffect(() => {
-    if (embedded || !Number.isInteger(requestedMeasure) || requestedMeasure < 1) return;
+    const start = practiceVersion?.startMeasure ?? requestedMeasure;
+    if (embedded || !Number.isInteger(start) || start < 1) return;
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
-      currentMeasureRef.current = requestedMeasure;
-      setCurrentMeasure(requestedMeasure);
-      const scoreMeasure = scoreMeasureNumber(
-        requestedMeasure,
-        measureMap?.measureNumberOffset ?? 0,
-      );
+      currentMeasureRef.current = start;
+      setCurrentMeasure(start);
+      const scoreMeasure = scoreMeasureNumber(start, measureMap?.measureNumberOffset ?? 0);
       const target = measureMap?.regions.find((region) => region.measureNumber === scoreMeasure);
       if (target) setPage(target.page);
     });
     return () => {
       active = false;
     };
-  }, [embedded, measureMap, requestedMeasure]);
+  }, [embedded, measureMap, requestedMeasure, practiceVersion]);
 
   useEffect(() => {
     if (!metronome.playing && !embedded) return;
@@ -1115,6 +1288,29 @@ function ScoresPageContent({
     });
   }, [notify, remoteMode, scores.error]);
 
+  async function prepareTempoDraft(
+    file: File,
+    filename: string,
+    targetId: string,
+  ): Promise<PendingTempoDraft> {
+    const [draft, current] = await Promise.all([
+      createMusicXmlDraft(client, targetId, file),
+      client
+        .get<ServerTempoMap>(`/repertoire/${encodeURIComponent(targetId)}/tempomap`)
+        .catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 404) return undefined;
+          throw error;
+        }),
+    ]);
+    return {
+      draft,
+      filename,
+      repertoireItemId: targetId,
+      expectedRevision: current?.revision ?? 0,
+      mapId: current?.data.id ?? crypto.randomUUID(),
+    };
+  }
+
   async function upload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -1124,12 +1320,15 @@ function ScoresPageContent({
         throw new Error('리더 이상만 프로젝트 악보를 업로드할 수 있습니다.');
       }
       if (file.size <= 0) throw new Error('빈 파일은 올릴 수 없습니다.');
-      let mimeType = scoreContentType(file);
+      let mimeType = await scoreContentType(file);
       let storedBlob: Blob = file;
-      let localTempoMapId: string | undefined;
+      let localTempoDraft: TempoMap | undefined;
+      const localWarnings: string[] = [];
       let remoteTempoDraft: PendingTempoDraft | undefined;
       if (!supportsScore(file, mimeType)) {
-        throw new Error('PDF, 이미지, MusicXML(.musicxml/.mxl)만 올릴 수 있습니다.');
+        throw new Error(
+          'PDF, 이미지 또는 MusicXML(.musicxml, .xml, .mxl, .musicmxl) 파일을 선택해 주세요.',
+        );
       }
       if (
         remoteMode &&
@@ -1143,26 +1342,20 @@ function ScoresPageContent({
         if (remoteMode && repertoireItemId) {
           if (!embedded) {
             const targetRepertoireId = repertoireItemId;
-            const draft = await createMusicXmlDraft(client, targetRepertoireId, file);
+            remoteTempoDraft = await prepareTempoDraft(file, file.name, targetRepertoireId);
             if (activeRepertoireIdRef.current !== targetRepertoireId) return;
-            remoteTempoDraft = {
-              draft,
-              filename: file.name,
-              repertoireItemId: targetRepertoireId,
-            };
           }
         } else {
           const xml = await readMusicXml(file);
-          const draft = musicXmlToTempoMap(xml, file.name.replace(/\.[^.]+$/, ''));
-          await localDb.putTempoMap(draft);
-          localTempoMapId = draft.id;
+          localTempoDraft = musicXmlToTempoMap(
+            xml,
+            file.name.replace(/\.[^.]+$/, ''),
+            (message) => {
+              localWarnings.push(message);
+            },
+          );
           storedBlob = new Blob([xml], { type: MUSIC_XML_MIME });
           mimeType = MUSIC_XML_MIME;
-          notify({
-            title: 'MusicXML에서 템포맵 초안을 만들었습니다.',
-            description: `${draft.totalMeasures}마디와 ${draft.sections.length}개 구간을 인식했습니다.`,
-            tone: 'success',
-          });
         }
       }
       const kind = scores.data?.length ? 'part' : 'full';
@@ -1195,10 +1388,20 @@ function ScoresPageContent({
         kind,
         mimeType,
         blob: storedBlob,
-        ...(localTempoMapId ? { tempoMapId: localTempoMapId } : {}),
+        ...(localTempoDraft ? { tempoMapId: localTempoDraft.id } : {}),
         updatedAt: new Date().toISOString(),
       };
-      await localDb.putScore(score);
+      await localDb.importLocalScore(score, localTempoDraft);
+      if (localTempoDraft) {
+        notify({
+          title: 'MusicXML에서 템포맵 초안을 만들었습니다.',
+          description: [
+            `${localTempoDraft.totalMeasures}마디와 ${localTempoDraft.sections.length}개 구간을 인식했습니다.`,
+            ...localWarnings,
+          ].join(' '),
+          tone: 'success',
+        });
+      }
       scores.reload();
       openScore(score.id);
     } catch (error) {
@@ -1232,37 +1435,26 @@ function ScoresPageContent({
       void saveAnnotation({ x: 0.5, y: 0.5 }, 'measure');
       return;
     }
-    if (mode !== 'view' || !measureMap) return;
-    const measures = [...new Set(measureMap.regions.map((region) => region.measureNumber))]
-      .flatMap((measureNumber) => {
-        const canonical = canonicalMeasureNumber(measureNumber, measureMap.measureNumberOffset);
-        return canonical === undefined
-          ? []
-          : [
-              {
-                measureNumber,
-                canonical,
-                page: measureMap.regions.find((region) => region.measureNumber === measureNumber)
-                  ?.page,
-              },
-            ];
-      })
-      .sort((left, right) => left.canonical - right.canonical);
-    const currentIndex = measures.findIndex((entry) => entry.canonical >= currentMeasure);
+    if (mode !== 'view' || !navigationRegions.length) return;
+    const cursor =
+      embedded && !autoPageFollowing ? (inspectedMeasure ?? currentMeasure) : currentMeasure;
+    const firstAtOrAfter = indexedMeasures.findIndex(([measure]) => measure >= cursor);
+    const exact = indexedMeasures[firstAtOrAfter]?.[0] === cursor;
+    const nearest = firstAtOrAfter < 0 ? indexedMeasures.length : firstAtOrAfter;
     const targetIndex =
       event.key === 'Home'
         ? 0
         : event.key === 'End'
-          ? measures.length - 1
+          ? indexedMeasures.length - 1
           : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
-            ? Math.max(0, (currentIndex < 0 ? measures.length : currentIndex) - 1)
+            ? Math.max(0, nearest - 1)
             : event.key === 'ArrowRight' || event.key === 'ArrowDown'
-              ? Math.min(measures.length - 1, Math.max(0, currentIndex + 1))
+              ? Math.min(indexedMeasures.length - 1, nearest + Number(exact))
               : -1;
-    const target = measures[targetIndex];
+    const target = indexedMeasures[targetIndex];
     if (!target) return;
     event.preventDefault();
-    void selectCanonicalMeasure(target.canonical, target.page);
+    void selectCanonicalMeasure(target[0], target[1].page);
   };
 
   const pointerDown = (event: ReactPointerEvent) => {
@@ -1569,7 +1761,7 @@ function ScoresPageContent({
       return;
     }
     if (mode === 'view') {
-      const target = measureMap?.regions.find(
+      const target = navigationRegions.find(
         (region) =>
           region.page === page &&
           point.x >= region.rect.x &&
@@ -1955,23 +2147,15 @@ function ScoresPageContent({
     const targetRepertoireId = targetDraft.repertoireItemId;
     setSavingDraft(true);
     try {
-      let current: ServerTempoMap | undefined;
-      try {
-        current = await client.get<ServerTempoMap>(
-          `/repertoire/${encodeURIComponent(targetRepertoireId)}/tempomap`,
-        );
-      } catch (error) {
-        if (!(error instanceof ApiError && error.status === 404)) throw error;
-      }
       const map = tempoMapFromMusicXmlDraft(
         targetDraft.draft,
         targetRepertoireId,
-        current?.revision ?? 0,
-        current?.data.id ?? crypto.randomUUID(),
+        targetDraft.expectedRevision,
+        targetDraft.mapId,
       );
       const response = await client.put<ServerTempoMap>(
         `/repertoire/${encodeURIComponent(targetRepertoireId)}/tempomap`,
-        { expectedRevision: current?.revision ?? 0, data: map },
+        { expectedRevision: targetDraft.expectedRevision, data: map },
       );
       const data: unknown = response.data;
       assertValidTempoMap(data);
@@ -1987,7 +2171,7 @@ function ScoresPageContent({
         title: 'MusicXML 템포맵 초안을 저장하지 못했습니다.',
         description:
           error instanceof ApiError && error.status === 409
-            ? '다른 사용자가 템포맵을 먼저 수정했습니다. 초안을 다시 검토해 주세요.'
+            ? '검토 중에 다른 사용자가 템포맵을 저장했습니다. 최신 설정을 확인하고 초안을 다시 불러오세요.'
             : error instanceof Error
               ? error.message
               : String(error),
@@ -2062,6 +2246,34 @@ function ScoresPageContent({
     }
   };
 
+  const startScorePlayback = (measure: number, countIn: boolean) => {
+    const accompaniment = accompanimentParts.length
+      ? { parts: accompanimentParts, measureNumberOffset: measureMap?.measureNumberOffset ?? 0 }
+      : undefined;
+    return localController?.start(measure, 1, countIn, accompaniment, practiceSpeedPercent);
+  };
+
+  function resumeFollowing(measure: number) {
+    setAutoPageFollowing(true);
+    setInspectedMeasure(undefined);
+    const target = indexedMeasures.find(([number]) => number === measure);
+    if (target) setPage(target[1].page);
+  }
+
+  const resumeButton =
+    (metronome.playing || embedded) && !autoPageFollowing ? (
+      <Button
+        onClick={() => {
+          resumeFollowing(metronome.position.measureNumber);
+          viewerRef.current
+            ?.querySelector<HTMLElement>('.score-page-surface')
+            ?.focus({ preventScroll: true });
+        }}
+      >
+        재생 위치로 돌아가기
+      </Button>
+    ) : null;
+
   const togglePlayback = async () => {
     if (!localController) return;
     if (metronome.playing) {
@@ -2069,7 +2281,8 @@ function ScoresPageContent({
       return;
     }
     try {
-      await localController.start(currentMeasure, 1, true);
+      resumeFollowing(currentMeasure);
+      await startScorePlayback(currentMeasure, withCountIn);
     } catch (error) {
       notify({
         title: '악보 재생을 시작하지 못했습니다.',
@@ -2082,6 +2295,7 @@ function ScoresPageContent({
   async function selectCanonicalMeasure(canonical: number, targetPage?: number): Promise<void> {
     if (embedded) {
       setAutoPageFollowing(false);
+      setInspectedMeasure(canonical);
       if (targetPage !== undefined) setPage(targetPage);
       return;
     }
@@ -2090,7 +2304,8 @@ function ScoresPageContent({
     if (targetPage !== undefined) setPage(targetPage);
     if (!metronome.playing || !localController) return;
     try {
-      await localController.start(canonical, 1, false);
+      resumeFollowing(canonical);
+      await startScorePlayback(canonical, false);
     } catch (error) {
       notify({
         title: '선택한 마디로 이동하지 못했습니다.',
@@ -2100,10 +2315,40 @@ function ScoresPageContent({
     }
   }
 
-  const visibleRegions =
-    measureMap && selected && measureMap.scoreId === selected.id
-      ? measureMap.regions.filter((region) => region.page === page)
-      : [];
+  const visibleRegions = navigationRegions.filter((region) => region.page === page);
+  const pageMeasures = useMemo(
+    () => indexedMeasures.filter(([, region]) => region.page === page),
+    [indexedMeasures, page],
+  );
+  useEffect(() => {
+    const stage = viewerRef.current;
+    if (!stage || !embedded || autoPageFollowing || !inspectedMeasure) return;
+    return followScoreRegion(stage, `[data-score-measure="${inspectedMeasure}"]`);
+  }, [embedded, autoPageFollowing, inspectedMeasure, page]);
+  const browsedMeasure = embedded && !autoPageFollowing ? inspectedMeasure : undefined;
+  const currentRegion = visibleRegions.find(
+    (region) =>
+      canonicalMeasureNumber(region.measureNumber, measureMap?.measureNumberOffset ?? 0) ===
+      currentMeasure,
+  );
+  useEffect(() => {
+    const stage = viewerRef.current;
+    if (!stage || !currentRegion || !metronome.playing || !autoPageFollowing || mode !== 'view')
+      return;
+    return followScoreRegion(stage);
+  }, [currentRegion, metronome.playing, autoPageFollowing, mode]);
+
+  useEffect(() => {
+    if (!metronome.playing || !autoPageFollowing || mode !== 'view') return;
+    const viewport = viewerRef.current?.closest('.app-content');
+    const pause = () => setAutoPageFollowing(false);
+    viewport?.addEventListener('wheel', pause, { passive: true });
+    viewport?.addEventListener('touchmove', pause, { passive: true });
+    return () => {
+      viewport?.removeEventListener('wheel', pause);
+      viewport?.removeEventListener('touchmove', pause);
+    };
+  }, [metronome.playing, autoPageFollowing, mode]);
   const visibleOmrRegions =
     showOmrPreview && omrDraft?.status === 'succeeded' && omrDraft.scoreId === selected?.id
       ? omrDraft.regions.filter((region) => region.page === page)
@@ -2114,29 +2359,11 @@ function ScoresPageContent({
       annotation.page === page &&
       annotation.payload.anchorType !== 'measure',
   );
-  const visibleMeasureAnnotations = annotations.flatMap((annotation) => {
-    if (
-      annotation.payload.anchorType !== 'measure' ||
-      annotation.measureNumber === undefined ||
-      (annotation.kind !== 'text' && annotation.kind !== 'stamp')
-    ) {
-      return [];
-    }
-    const scoreMeasure = scoreMeasureNumber(
-      annotation.measureNumber,
-      measureMap?.measureNumberOffset ?? 0,
-    );
-    const region = visibleRegions.find((candidate) => candidate.measureNumber === scoreMeasure);
-    return region
-      ? [
-          {
-            annotation,
-            x: region.rect.x + region.rect.w / 2,
-            y: region.rect.y + region.rect.h / 2,
-          },
-        ]
-      : [];
-  });
+  const visibleMeasureAnnotations = projectMeasureAnnotations(
+    annotations,
+    visibleRegions,
+    measureMap?.measureNumberOffset ?? 0,
+  );
   const visibleEditableAnnotations = [
     ...visibleAnnotations,
     ...visibleMeasureAnnotations
@@ -2178,13 +2405,19 @@ function ScoresPageContent({
     (section) => section.startMeasure <= playbackMeasure && section.endMeasure >= playbackMeasure,
   );
   const playbackBeatCount = playbackSection ? beatsPerMeasure(playbackSection) : 4;
-  const playbackSectionBpm =
-    playbackSection?.tempoChange?.type === 'aTempo'
-      ? playbackSection.tempoChange.targetBpm
-      : playbackSection?.bpm;
-  const playbackBpm = metronome.playing
-    ? (metronome.position.bpm ?? playbackSectionBpm)
-    : playbackSectionBpm;
+  const idleOriginalBpm = useMemo(
+    () =>
+      playbackSection && !metronome.playing && !embedded
+        ? tempoAtMeasureStart(playbackMap, playbackMeasure)
+        : playbackSection?.bpm,
+    [embedded, metronome.playing, playbackMap, playbackMeasure, playbackSection],
+  );
+  const practiceRatio = practiceSpeedPercent / ORIGINAL_SPEED;
+  const playbackBpm =
+    (metronome.playing ? metronome.position.bpm : undefined) ??
+    (idleOriginalBpm === undefined ? undefined : idleOriginalBpm * practiceRatio);
+  const originalBpm = playbackBpm === undefined ? undefined : playbackBpm / practiceRatio;
+  const formatBpm = (bpm?: number) => (bpm === undefined ? '—' : Math.round(bpm * 10) / 10);
   const scoreFrameSource = useCallback(
     () =>
       metronome.playing || embedded
@@ -2198,6 +2431,14 @@ function ScoresPageContent({
           },
     [currentMeasure, embedded, metronome, playbackBeatCount],
   );
+  const openPracticeVersion = (targetId: string, versionId?: string) => {
+    const params = new URLSearchParams(
+      versionId ? { practiceVersion: versionId } : { measure: '1' },
+    );
+    setMode('view');
+    setAutoPageFollowing(true);
+    void navigate(`/scores/${encodeURIComponent(targetId)}?${params}`);
+  };
   const selectPartFromKeyboard = (
     event: ReactKeyboardEvent<HTMLButtonElement>,
     currentIndex: number,
@@ -2234,7 +2475,7 @@ function ScoresPageContent({
             세션 r{playbackMap.revision} · {currentMeasure}마디를 따라갑니다.
           </p>
           <Button
-            disabled={uploading || scores.loading || !canManageScores}
+            disabled={uploading || scores.loading || (remoteMode && !canManageScores)}
             onClick={() => inputRef.current?.click()}
           >
             <Upload size={18} aria-hidden /> {uploading ? '업로드 중…' : '악보 가져오기'}
@@ -2253,7 +2494,7 @@ function ScoresPageContent({
             <>
               <Button
                 variant="primary"
-                disabled={uploading || scores.loading || !canManageScores}
+                disabled={uploading || scores.loading || (remoteMode && !canManageScores)}
                 onClick={() => inputRef.current?.click()}
               >
                 <Upload size={18} aria-hidden /> {uploading ? '업로드 중…' : '악보 가져오기'}
@@ -2265,7 +2506,8 @@ function ScoresPageContent({
       <input
         ref={inputRef}
         type="file"
-        accept=".pdf,image/*,.musicxml,.mxl,.xml"
+        aria-label="가져올 악보 파일"
+        accept={`.pdf,image/*,${MUSIC_XML_FILES}`}
         hidden
         onChange={(event) => void upload(event)}
       />
@@ -2280,8 +2522,8 @@ function ScoresPageContent({
               {pendingTempoDraft.draft.jumps.length}개
             </span>
             <p className="subtle">
-              {playbackReady
-                ? `현재 r${playbackMap.revision} · ${playbackMap.totalMeasures}마디에서 새 revision으로 교체됩니다.`
+              {pendingTempoDraft.expectedRevision > 0
+                ? `검토를 시작한 버전 ${pendingTempoDraft.expectedRevision} 다음에 새 버전으로 저장합니다.`
                 : '현재 템포맵이 없으면 이 초안이 첫 revision이 됩니다.'}
               {pendingTempoDraft.draft.anacrusis
                 ? ` · 못갖춘마디 ${pendingTempoDraft.draft.anacrusis.beats}박`
@@ -2404,7 +2646,7 @@ function ScoresPageContent({
             </strong>
             <span>
               {playbackSection
-                ? `${playbackBpm === undefined ? '—' : Math.round(playbackBpm * 10) / 10} BPM · ${playbackSection.timeSignature.num}/${playbackSection.timeSignature.denom}`
+                ? `원곡 ${formatBpm(originalBpm)} BPM · ${practiceSpeedPercent}% · 재생 ${formatBpm(playbackBpm)} BPM · ${playbackSection.timeSignature.num}/${playbackSection.timeSignature.denom}`
                 : '재생 범위 밖'}
             </span>
             <span>
@@ -2448,8 +2690,9 @@ function ScoresPageContent({
               <PenLine size={17} aria-hidden />
               {linkingTempoMap ? '준비 중…' : '구간 편집'}
             </Button>
+            {resumeButton}
           </div>
-          {!remoteMode ? (
+          {!remoteMode && !requestedVersionId ? (
             <details className="score-tempo-link">
               <summary>저장한 템포맵 연결</summary>
               <p className="subtle">
@@ -2499,6 +2742,205 @@ function ScoresPageContent({
         </Card>
       ) : null}
 
+      {!embedded && selected && playbackReady && (
+        <ScorePracticeSpeed
+          percent={practiceSpeedPercent}
+          playing={metronome.playing}
+          onChange={(percent) => setSpeedChoice({ locationKey, scoreId: selected.id, percent })}
+        />
+      )}
+
+      {!embedded &&
+      selected &&
+      selected.id === scoreId &&
+      selected.mimeType === 'application/pdf' &&
+      (!repertoireItemId || remoteMode) ? (
+        <AnnotatedPdfExport
+          key={`pdf-export:${user?.id ?? 'local'}:${selected.id}`}
+          score={selected}
+          regions={navigationRegions}
+          offset={measureMap?.measureNumberOffset ?? 0}
+          {...(remoteMode && user && repertoireItemId
+            ? { project: { client, userId: user.id, repertoireId: repertoireItemId } }
+            : {})}
+        />
+      ) : null}
+      {!embedded && remoteMode && repertoireItemId && selected?.id === scoreId && selected ? (
+        <SharedPracticeLibrary
+          key={`shared-practice:${user?.id}:${selected.id}`}
+          client={client}
+          scoreId={selected.id}
+          canManage={
+            !usingOfflineCache &&
+            (repertoireAccess.data?.role === 'owner' || repertoireAccess.data?.role === 'leader')
+          }
+          playing={metronome.playing}
+          canSave={Boolean(
+            !usingOfflineCache &&
+            playbackReady &&
+            playbackSection &&
+            playbackMap.repertoireItemId === repertoireItemId,
+          )}
+          activeId={requestedVersionId}
+          {...(practiceVersion ? { activeName: practiceVersion.name } : {})}
+          {...(practice.error ? { activeError: practice.error.message } : {})}
+          unapprovedParts={Boolean(
+            accompanimentParts.length &&
+            accompanimentSelection?.sourceScore === selected.blob &&
+            accompanimentSelection.approved === false,
+          )}
+          withdrawn={Boolean(practice.data?.withdrawn)}
+          withCountIn={withCountIn}
+          onCountInChange={(enabled) =>
+            setCountInChoice({ scoreId: selected.id, versionId: requestedVersionId, enabled })
+          }
+          onOpen={(id) => {
+            const path =
+              '/repertoire/' +
+              encodeURIComponent(repertoireItemId) +
+              '/scores/' +
+              encodeURIComponent(selected.id);
+            setMode('view');
+            setAutoPageFollowing(true);
+            void navigate(
+              id ? path + '?sharedPractice=' + encodeURIComponent(id) : path + '?measure=1',
+            );
+          }}
+          snapshot={() => ({
+            tempoMapRevision: playbackMap.revision,
+            expectedMeasureMapId: storedMeasureMap?.remoteId ?? null,
+            expectedMeasureMapRevision: measureMapRevision,
+            startMeasure: currentMeasure,
+            withCountIn,
+            practiceSpeedPercent,
+            selectedPartIds: accompanimentParts.map((part) => part.id),
+            approvedJobId:
+              accompanimentParts.length && accompanimentSelection?.sourceScore === selected.blob
+                ? (accompanimentSelection.jobId ?? null)
+                : null,
+          })}
+        />
+      ) : null}
+      {!embedded && !repertoireItemId && selected && selected.id === scoreId ? (
+        <>
+          {requestedVersionId ? (
+            <div className="practice-library__active">
+              <strong>
+                {practice.error
+                  ? practice.error.message
+                  : practiceVersion
+                    ? `연습 버전 · ${practiceVersion.name}`
+                    : '연습 버전을 여는 중…'}
+              </strong>
+              <Button disabled={metronome.playing} onClick={() => openPracticeVersion(selected.id)}>
+                원래 악보 설정으로
+              </Button>
+            </div>
+          ) : null}
+          <PracticeLibrary
+            scores={parts}
+            selectedId={selected.id}
+            {...(requestedVersionId ? { activeVersionId: requestedVersionId } : {})}
+            disabled={metronome.playing}
+            canSave={Boolean(playbackReady && playbackSection)}
+            withCountIn={withCountIn}
+            onCountInChange={(enabled) =>
+              setCountInChoice({ scoreId: selected.id, versionId: requestedVersionId, enabled })
+            }
+            onOpen={openPracticeVersion}
+            onActiveVersionRenamed={practice.reload}
+            snapshot={() => ({
+              tempoMap: playbackMap,
+              startMeasure: currentMeasure,
+              withCountIn,
+              practiceSpeedPercent,
+              selectedPartIds: accompanimentParts.map((part) => part.id),
+              partNames: [...new Set(accompanimentParts.map((part) => part.name))],
+              ...(measureMap ? { measureMap } : {}),
+              ...(practiceVersion
+                ? { accompaniment: practiceVersion.accompaniment }
+                : { accompaniment: selected.accompaniment }),
+            })}
+          />
+        </>
+      ) : null}
+      {!embedded &&
+      !remoteMode &&
+      !requestedVersionId &&
+      selected &&
+      !selected.mimeType.includes('musicxml') ? (
+        <LocalAccompanimentFile
+          key={`companion:${selected.id}`}
+          score={selected}
+          playing={metronome.playing}
+          onSave={(score) => {
+            if (activeScoreIdRef.current === score.id) setSelected(score);
+          }}
+        />
+      ) : null}
+      {recognizedReview ? <RecognizedNoteReview {...recognizedReview} /> : null}
+      {accompanimentBlob && selected ? (
+        <ScoreAccompanimentControls
+          key={`parts:${selected.id}`}
+          blob={accompanimentBlob}
+          useOmrReleases={Boolean(recognizedReview?.trimmed)}
+          selectedParts={accompanimentParts}
+          playing={metronome.playing}
+          onChange={(parts) =>
+            setAccompanimentSelection({
+              sourceScore: selected.blob,
+              versionId: requestedVersionId,
+              blob: accompanimentBlob,
+              parts,
+            })
+          }
+        />
+      ) : null}
+
+      {!embedded &&
+      remoteMode &&
+      !requestedVersionId &&
+      selected &&
+      !usingOfflineCache &&
+      (selected.mimeType === 'application/pdf' || selected.mimeType.startsWith('image/')) ? (
+        <RecognizedAccompaniment
+          key={`${user?.id}:${selected.id}`}
+          client={client}
+          scoreId={selected.id}
+          canManage={canManageScores}
+          playing={metronome.playing}
+          {...(omrDraft?.scoreId === selected.id && omrDraft.status === 'succeeded'
+            ? { draftId: omrDraft.id }
+            : {})}
+          {...(accompanimentSelection?.sourceScore === selected.blob
+            ? { selection: accompanimentSelection }
+            : {})}
+          onTempoDraft={async (blob) => {
+            if (
+              !repertoireItemId ||
+              (pendingTempoDraft && !window.confirm('검토 중인 템포맵 초안을 바꿀까요?'))
+            )
+              return false;
+            const next = await prepareTempoDraft(
+              new File([blob], 'recognized.musicxml', { type: MUSIC_XML_MIME }),
+              selected.name,
+              repertoireItemId,
+            );
+            if (
+              activeScoreIdRef.current !== selected.id ||
+              activeRepertoireIdRef.current !== repertoireItemId
+            )
+              return false;
+            setPendingTempoDraft(next);
+            return true;
+          }}
+          onRelease={releaseAccompaniment}
+          onChange={(blob, parts, jobId, approved) =>
+            setAccompanimentSelection({ sourceScore: selected.blob, blob, parts, jobId, approved })
+          }
+        />
+      ) : null}
+
       {!scores.loading && !scores.error && parts.length === 0 ? (
         <Card>
           <EmptyState
@@ -2508,7 +2950,7 @@ function ScoresPageContent({
             action={
               <Button
                 variant="primary"
-                disabled={uploading || scores.loading || !canManageScores}
+                disabled={uploading || scores.loading || (remoteMode && !canManageScores)}
                 onClick={() => inputRef.current?.click()}
               >
                 {uploading ? '업로드 중…' : '파일 선택'}
@@ -2905,6 +3347,15 @@ function ScoresPageContent({
             </Card>
 
             <div className="score-stage-wrap">
+              {selected &&
+              engravingLayout?.blob === selected.blob &&
+              engravingLayout.warnings.length ? (
+                <div className="subtle" role="note" aria-label="악보의 마디 확인">
+                  {engravingLayout.warnings.map((message) => (
+                    <p key={message}>{message}</p>
+                  ))}
+                </div>
+              ) : null}
               <div className="score-view-controls" aria-label="악보 보기 설정">
                 <Button
                   size="icon"
@@ -2925,23 +3376,8 @@ function ScoresPageContent({
                 >
                   <ZoomIn size={18} aria-hidden />
                 </Button>
-                {(metronome.playing || embedded) && !autoPageFollowing ? (
-                  <Button
-                    onClick={() => {
-                      setAutoPageFollowing(true);
-                      const scoreMeasure = scoreMeasureNumber(
-                        metronome.position.measureNumber,
-                        measureMap?.measureNumberOffset ?? 0,
-                      );
-                      const target = measureMap?.regions.find(
-                        (region) => region.measureNumber === scoreMeasure,
-                      );
-                      if (target) setPage(target.page);
-                    }}
-                  >
-                    재생 위치로 돌아가기
-                  </Button>
-                ) : null}
+                {embedded &&
+                  (sessionActions ? createPortal(resumeButton, sessionActions) : resumeButton)}
               </div>
               <div ref={viewerRef} className={`score-stage score-stage--${mode}`}>
                 <div
@@ -2958,9 +3394,10 @@ function ScoresPageContent({
                 >
                   {selected ? (
                     <ScoreSurface
-                      key={`${selected.id}:${scoreZoom}`}
+                      key={selected.id}
                       score={selected}
                       page={page}
+                      onMusicXmlLayout={onMusicXmlLayout}
                       onPageCount={setPageCount}
                     />
                   ) : null}
@@ -2970,23 +3407,46 @@ function ScoresPageContent({
                     preserveAspectRatio="none"
                     aria-label="마디 매핑과 필기"
                   >
-                    {visibleRegions.map((region) => (
-                      <rect
-                        key={region.id}
-                        className={
-                          canonicalMeasureNumber(
-                            region.measureNumber,
-                            measureMap?.measureNumberOffset ?? 0,
-                          ) === currentMeasure
-                            ? 'measure-region measure-region--current'
-                            : 'measure-region'
+                    {visibleRegions.map((region) => {
+                      const number = canonicalMeasureNumber(
+                        region.measureNumber,
+                        measureMap?.measureNumberOffset ?? 0,
+                      );
+                      return (
+                        <rect
+                          key={region.id}
+                          data-score-measure={number}
+                          data-browsed={
+                            browsedMeasure !== undefined && number === browsedMeasure
+                              ? true
+                              : undefined
+                          }
+                          className={
+                            number === currentMeasure
+                              ? 'measure-region measure-region--current'
+                              : 'measure-region'
+                          }
+                          x={region.rect.x}
+                          y={region.rect.y}
+                          width={region.rect.w}
+                          height={region.rect.h}
+                        />
+                      );
+                    })}
+                    {currentRegion &&
+                    metronome.playing &&
+                    mode === 'view' &&
+                    playbackSection &&
+                    metronome.position.measureNumber === currentMeasure ? (
+                      <ScoreBeatGuide
+                        region={currentRegion}
+                        position={metronome.position}
+                        section={playbackSection}
+                        pickupBeats={
+                          currentMeasure === 1 ? playbackMap.anacrusis?.beats : undefined
                         }
-                        x={region.rect.x}
-                        y={region.rect.y}
-                        width={region.rect.w}
-                        height={region.rect.h}
                       />
-                    ))}
+                    ) : null}
                     {visibleOmrRegions.map((region, index) => (
                       <rect
                         key={`omr:${omrDraft?.id}:${index}`}
@@ -3087,28 +3547,12 @@ function ScoresPageContent({
                   </svg>
                 </div>
               </div>
-              {visibleRegions.length ? (
-                <nav className="score-measure-index" aria-label={`${page}페이지 마디 선택`}>
-                  {visibleRegions.flatMap((region) => {
-                    const canonical = canonicalMeasureNumber(
-                      region.measureNumber,
-                      measureMap?.measureNumberOffset ?? 0,
-                    );
-                    return canonical === undefined
-                      ? []
-                      : [
-                          <button
-                            key={region.id}
-                            type="button"
-                            aria-current={canonical === currentMeasure ? 'true' : undefined}
-                            onClick={() => void selectCanonicalMeasure(canonical, region.page)}
-                          >
-                            {canonical}마디
-                          </button>,
-                        ];
-                  })}
-                </nav>
-              ) : null}
+              <ScoreMeasureIndex
+                page={page}
+                measures={pageMeasures}
+                current={browsedMeasure ?? currentMeasure}
+                onSelect={(measure, targetPage) => void selectCanonicalMeasure(measure, targetPage)}
+              />
               {currentPracticeMarkers.length ? (
                 <Card
                   className="score-practice-notes"

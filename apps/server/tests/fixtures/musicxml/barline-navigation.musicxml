@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="p"><part-name>Viola</part-name></score-part></part-list>
+  <part id="p">
+    <measure number="1"><barline location="left" segno="S"><segno/></barline></measure>
+    <measure number="2"><sound tocoda="C"/></measure>
+    <measure number="3"><sound dalsegno="S"/></measure>
+    <measure number="4"><barline location="left" coda="C"><coda/></barline></measure>
+  </part>
+</score-partwise>

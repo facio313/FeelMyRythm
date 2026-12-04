@@ -184,24 +184,22 @@ def test_database_preflight_only_allows_known_upgrade_ancestors() -> None:
         )
         == 0
     )
-    assert (
-        validate_database_revision_state(
-            script,
-            current={"b44b9e7c2d10"},
-            expected=expected,
-            allow_database_behind=True,
+    for ancestor, pending_migrations in (
+        ("b718c2d90ea4", 1),
+        ("aa4c932fd127", 2),
+        ("f4c8d1a2b3e5", 3),
+        ("c7f2a9d4e6b1", 5),
+        ("b44b9e7c2d10", 6),
+    ):
+        assert (
+            validate_database_revision_state(
+                script,
+                current={ancestor},
+                expected=expected,
+                allow_database_behind=True,
+            )
+            == pending_migrations
         )
-        == 3
-    )
-    assert (
-        validate_database_revision_state(
-            script,
-            current={"c7f2a9d4e6b1"},
-            expected=expected,
-            allow_database_behind=True,
-        )
-        == 2
-    )
 
     with pytest.raises(RuntimeError, match="not at the repository Alembic head"):
         validate_database_revision_state(

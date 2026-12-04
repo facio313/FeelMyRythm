@@ -191,9 +191,33 @@ describe('score playback ownership and tempo map connections', () => {
     remoteScores.getScore.mockImplementation(async (_client, id: string) =>
       records.find((score) => score.id === id),
     );
+    remoteScores.getMeasureMap.mockImplementation(async (_client, scoreId: string) => ({
+      revision: 1,
+      map: {
+        scoreId,
+        measureNumberOffset: 0,
+        regions: [1, 3, 5].map((number) => ({
+          id: String(number),
+          page: 1,
+          measureNumber: number,
+          rect: { x: 0.1, y: number / 10, w: 0.6, h: 0.1 },
+        })),
+      },
+    }));
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const sessionActions = document.createElement('div');
     const synchronizedPlayback = { ...controller, tempoMap: { ...map, revision: 2 } };
     const view = render(
-      scoreView({ repertoireItemId: 'shared-song', synchronizedPlayback }, '/session/room'),
+      scoreView(
+        { repertoireItemId: 'shared-song', synchronizedPlayback, sessionActions },
+        '/session/room',
+      ),
     );
     expect(await screen.findByRole('tab', { name: 'score-1', selected: true })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('tab', { name: 'score-2' }));
@@ -206,6 +230,7 @@ describe('score playback ownership and tempo map connections', () => {
       scoreView(
         {
           repertoireItemId: 'shared-song',
+          sessionActions,
           synchronizedPlayback: {
             ...synchronizedPlayback,
             playing: true,
@@ -217,6 +242,25 @@ describe('score playback ownership and tempo map connections', () => {
     );
     await waitFor(() => expect(screen.getByLabelText('현재 마디')).toHaveValue(5));
     expect(screen.getByLabelText('현재 마디')).toHaveAttribute('readonly');
+    const otherBar = screen.getByRole('button', { name: /^3마디$/ });
+    fireEvent.click(otherBar);
+    expect(otherBar).toHaveAttribute('aria-current', 'true');
+    expect(view.container.querySelector('[data-browsed="true"]')).toHaveAttribute(
+      'data-score-measure',
+      '3',
+    );
+    expect(view.container.querySelector('.measure-region--current')).toHaveAttribute(
+      'data-score-measure',
+      '5',
+    );
+    expect(screen.getByLabelText('현재 마디')).toHaveValue(5);
+    const resume = sessionActions.querySelector('button');
+    expect(resume).toHaveTextContent('재생 위치로 돌아가기');
+    fireEvent.click(resume!);
+    expect(sessionActions).toBeEmptyDOMElement();
+    expect(view.container.querySelector('.score-page-surface')).toHaveFocus();
+    expect(screen.getByRole('button', { name: /^5마디$/ })).toHaveAttribute('aria-current', 'true');
+    expect(view.container.querySelector('[data-browsed="true"]')).toBeNull();
     expect(screen.getByText('세션 r2 · 5마디를 따라갑니다.')).toBeInTheDocument();
     expect(authState.client.get).not.toHaveBeenCalledWith(expect.stringContaining('/tempomap'));
     expect(useMetronome).not.toHaveBeenCalled();
@@ -261,12 +305,12 @@ describe('score playback ownership and tempo map connections', () => {
         expect.objectContaining({ id: 'score-1', tempoMapId: map.id }),
       ),
     );
-    await waitFor(() => expect(useMetronome).toHaveBeenLastCalledWith(map));
+    await waitFor(() => expect(useMetronome).toHaveBeenLastCalledWith(map, 'score'));
     fireEvent.change(screen.getByLabelText('현재 마디'), { target: { value: '5' } });
-    expect(screen.getByText('150 BPM · 3/4')).toBeInTheDocument();
+    expect(screen.getByText('원곡 150 BPM · 100% · 재생 150 BPM · 3/4')).toBeInTheDocument();
     expect(screen.getByText('1 / 3박')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '이 마디부터 재생' }));
-    expect(controller.start).toHaveBeenCalledWith(5, 1, true);
+    expect(controller.start).toHaveBeenCalledWith(5, 1, true, undefined, 100);
   });
 
   it('does not silently replace a missing connected map with a default when editing', async () => {

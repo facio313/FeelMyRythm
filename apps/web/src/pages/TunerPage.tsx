@@ -1,42 +1,93 @@
-import { TUNER_A4_PRESETS, TunerEngine, type TunerReading } from '@feelmyrythm/audio';
-import { Button, Card, StatusBadge, useToast } from '@feelmyrythm/ui';
-import { AlertTriangle, Mic, MicOff, Radio, Waves } from 'lucide-react';
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  playTunerReferenceTone,
+  REFERENCE_TONE_SECONDS,
+  TUNER_A4_PRESETS,
+  TunerEngine,
+  type TunerReading,
+  type TunerReferenceTone,
+} from '@feelmyrythm/audio';
+import { Button, Card, StatusBadge } from '@feelmyrythm/ui';
+import { AlertTriangle, Mic, MicOff, Radio, Volume2, VolumeX, Waves } from 'lucide-react';
+import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from 'react';
 import { PageHeader } from '../components/PageHeader';
 
+const targetGroups = [
+  { label: '기준음', notes: { A4: 69 } },
+  { label: '바이올린', notes: { G3: 55, D4: 62, A4: 69, E5: 76 } },
+  { label: '비올라', notes: { C3: 48, G3: 55, D4: 62, A4: 69 } },
+  { label: '첼로', notes: { C2: 36, G2: 43, D3: 50, A3: 57 } },
+  { label: '더블베이스·베이스 기타', notes: { B0: 23, E1: 28, A1: 33, D2: 38, G2: 43 } },
+  { label: '기타', notes: { E2: 40, A2: 45, D3: 50, G3: 55, B3: 59, E4: 64 } },
+].map(({ label, notes }) => ({
+  label,
+  options: Object.entries(notes).map(([note, midi]) => ({ id: `${label}-${note}`, note, midi })),
+}));
+const targets = targetGroups.flatMap(({ options }) => options);
+
+function microphoneErrorMessage(error: unknown) {
+  if (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === 'tuner-unsupported' || error.code === 'audio-context-unsupported')
+  ) {
+    return '이 브라우저에서는 마이크 튜너를 사용할 수 없어요. 마이크를 지원하는 브라우저에서 다시 여세요.';
+  }
+  const cause = error instanceof Error && error.cause ? error.cause : error;
+  if (typeof cause === 'object' && cause !== null && 'name' in cause) {
+    if (cause.name === 'NotAllowedError') {
+      return '브라우저와 기기 설정에서 이 사이트의 마이크 권한을 허용한 뒤 다시 시도하세요.';
+    }
+    if (cause.name === 'NotFoundError')
+      return '사용할 마이크를 찾지 못했어요. 마이크를 연결한 뒤 다시 시도하세요.';
+    if (cause.name === 'NotReadableError')
+      return '마이크를 열 수 없어요. 다른 앱의 마이크 사용이나 장치 연결을 확인하세요.';
+  }
+  return '마이크 연결과 브라우저의 마이크 권한을 확인한 뒤 다시 시도하세요.';
+}
+
 export function TunerPage() {
-  const { notify } = useToast();
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
   const [a4, setA4] = useState(() => {
     const stored = Number(localStorage.getItem('fmr.tuner.a4') ?? 440);
     return TUNER_A4_PRESETS.some((preset) => preset === stored) ? stored : 440;
   });
+  const [targetId, setTargetId] = useState('auto');
   const [reading, setReading] = useState<TunerReading | null>(null);
   const [startError, setStartError] = useState<string>();
   const engineRef = useRef<TunerEngine | null>(null);
   const startRequestRef = useRef(0);
   const startPendingRef = useRef(false);
+  const [tonePhase, setTonePhase] = useState<'off' | 'playing' | 'stopping'>('off');
+  const [toneError, setToneError] = useState(false);
+  const toneRef = useRef<TunerReferenceTone | null>(null);
+  const micDesired = useRef(false);
+  const restoreMic = useRef(false);
   const presetRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     const tuner = new TunerEngine({ windowSize: 4096 });
     tuner.onReading = (nextReading) => {
-      if (engineRef.current === tuner) setReading(nextReading);
+      if (engineRef.current === tuner && !toneRef.current) setReading(nextReading);
     };
     engineRef.current = tuner;
     return () => {
       startRequestRef.current += 1;
       startPendingRef.current = false;
+      engineRef.current = null;
+      micDesired.current = false;
+      restoreMic.current = false;
       tuner.onReading = null;
       tuner.stop();
-      engineRef.current = null;
+      toneRef.current?.dispose();
+      toneRef.current = null;
     };
   }, []);
 
   async function start() {
     const engine = engineRef.current;
-    if (!engine || startPendingRef.current) return;
+    if (!engine || startPendingRef.current || toneRef.current || document.hidden) return;
+    micDesired.current = true;
     const request = ++startRequestRef.current;
     startPendingRef.current = true;
     setStarting(true);
@@ -45,22 +96,17 @@ export function TunerPage() {
     try {
       await engine.start();
       if (request !== startRequestRef.current || engineRef.current !== engine) {
-        engine.stop();
+        if (engineRef.current !== engine || !micDesired.current) engine.stop();
         return;
       }
       setRunning(true);
     } catch (error) {
       if (request !== startRequestRef.current || engineRef.current !== engine) {
-        engine.stop();
+        if (engineRef.current !== engine || !micDesired.current) engine.stop();
         return;
       }
-      const description = error instanceof Error ? error.message : String(error);
-      setStartError(description);
-      notify({
-        title: '마이크를 시작하지 못했습니다.',
-        description,
-        tone: 'danger',
-      });
+      micDesired.current = false;
+      setStartError(microphoneErrorMessage(error));
     } finally {
       if (request === startRequestRef.current && engineRef.current === engine) {
         startPendingRef.current = false;
@@ -70,6 +116,7 @@ export function TunerPage() {
   }
 
   function stop() {
+    micDesired.current = false;
     startRequestRef.current += 1;
     startPendingRef.current = false;
     engineRef.current?.stop();
@@ -78,8 +125,33 @@ export function TunerPage() {
     setReading(null);
   }
 
+  const suspendPage = useEffectEvent(() => {
+    restoreMic.current ||= running;
+    if (micDesired.current) stop();
+    toneRef.current?.dispose();
+  });
+  const resumePage = useEffectEvent(() => {
+    if (!restoreMic.current || document.hidden) return;
+    restoreMic.current = false;
+    void start();
+  });
+  useEffect(() => {
+    const hide = () => suspendPage();
+    const show = () => resumePage();
+    const visible = () => (document.hidden ? hide() : show());
+    document.addEventListener('visibilitychange', visible);
+    window.addEventListener('pagehide', hide);
+    window.addEventListener('pageshow', show);
+    return () => {
+      document.removeEventListener('visibilitychange', visible);
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', show);
+    };
+  }, []);
+
   const setConcertA = (value: number) => {
     setA4(value);
+    setReading(null);
     localStorage.setItem('fmr.tuner.a4', String(value));
     engineRef.current?.setA4(value);
   };
@@ -111,19 +183,64 @@ export function TunerPage() {
     presetRefs.current[nextIndex]?.focus();
   };
 
-  const cents = Math.max(-50, Math.min(50, reading?.cents ?? 0));
-  const inTune = reading !== null && Math.abs(reading.cents) <= 3;
+  const target = targets.find(({ id }) => id === targetId);
+  const referenceHz = a4 * 2 ** (((target?.midi ?? 69) - 69) / 12);
+  useEffect(() => {
+    toneRef.current?.setFrequency(referenceHz);
+  }, [referenceHz]);
+
+  function toggleReference() {
+    if (toneRef.current) {
+      setTonePhase('stopping');
+      toneRef.current.stop();
+      return;
+    }
+    const tuner = engineRef.current;
+    if (!tuner || startPendingRef.current || document.hidden) return;
+    setToneError(false);
+    setReading(null);
+    tuner.setInputPaused(true);
+    const finished = (error?: Error) => {
+      if (engineRef.current !== tuner) return;
+      toneRef.current = null;
+      tuner.setInputPaused(false);
+      setTonePhase('off');
+      setToneError(Boolean(error));
+    };
+    try {
+      toneRef.current = playTunerReferenceTone(referenceHz, finished);
+      setTonePhase('playing');
+    } catch (error) {
+      finished(error instanceof Error ? error : new Error('Reference audio unavailable.'));
+    }
+  }
+
+  const reference = target?.note ?? (reading ? `${reading.name}${reading.octave}` : '');
+  const cents = reading ? reading.cents + (target ? 100 * (reading.midi - target.midi) : 0) : 0;
+  const meterCents = Math.max(-50, Math.min(50, cents));
+  const inTune = Math.abs(cents) <= 3;
+  let guidance = '튜닝 시작을 누르세요';
+  if (starting) guidance = '마이크 권한을 확인하세요';
+  if (running) guidance = '한 음을 길게 연주하세요';
+  if (reading) {
+    if (inTune) guidance = '음정이 맞아요';
+    else if (target && Math.abs(cents) >= 100) guidance = '목표음과 옥타브를 확인하세요';
+    else guidance = cents < 0 ? '조금 높이세요' : '조금 낮추세요';
+  }
+  if (tonePhase !== 'off')
+    guidance = running ? '기준음 재생 중 · 마이크 측정 일시정지' : '기준음을 듣고 있어요';
+  const deviation = `${cents > 0 ? '+' : ''}${cents.toFixed(1)}센트`;
 
   return (
     <div className="page page--narrow tuner-page">
       <PageHeader
         eyebrow="Chromatic tuner"
         title="튜너"
-        description="AudioWorklet으로 수집한 단음 악기 신호를 YIN 알고리즘으로 분석합니다."
+        description="한 음씩 연주하며 바늘이 가운데에 오도록 음높이를 맞추세요."
         actions={
           running ? (
             <StatusBadge tone="success">
-              <Radio size={13} /> 마이크 사용 중
+              <Radio size={13} /> {tonePhase === 'off' ? '마이크 사용 중' : '마이크 측정 대기'}
             </StatusBadge>
           ) : (
             <StatusBadge>마이크 꺼짐</StatusBadge>
@@ -134,31 +251,28 @@ export function TunerPage() {
         <Card className="error-panel tuner-error" role="alert">
           <AlertTriangle size={20} aria-hidden />
           <div>
-            <strong>마이크 권한을 확인해 주세요.</strong>
-            <span>
-              브라우저 또는 OS 설정에서 이 사이트의 마이크를 허용한 뒤 다시 시도하세요. {startError}
-            </span>
+            <strong>마이크를 시작하지 못했어요.</strong>
+            <span>{startError}</span>
           </div>
-          <Button onClick={() => void start()}>다시 시도</Button>
+          <Button disabled={tonePhase !== 'off'} onClick={() => void start()}>
+            다시 시도
+          </Button>
         </Card>
       ) : null}
       <Card className="tuner-card">
-        <div className="tuner-note" aria-live="polite" aria-atomic="true">
+        <div className="tuner-note" aria-label="측정한 음">
           <span className="tuner-note__name">{reading?.name ?? '—'}</span>
           <span className="tuner-note__octave">{reading?.octave ?? ''}</span>
         </div>
         <div
           className="tuner-meter"
-          role="meter"
-          aria-label="튜닝 편차"
-          aria-valuemin={-50}
-          aria-valuemax={50}
-          aria-valuenow={reading ? cents : undefined}
-          aria-valuetext={
-            reading
-              ? `${reading.cents >= 0 ? '+' : ''}${reading.cents.toFixed(1)} cent`
-              : '음을 기다리는 중'
-          }
+          role={reading ? 'meter' : undefined}
+          aria-hidden={reading ? undefined : true}
+          aria-label={reading ? '튜닝 편차' : undefined}
+          aria-valuemin={reading ? -50 : undefined}
+          aria-valuemax={reading ? 50 : undefined}
+          aria-valuenow={reading ? meterCents : undefined}
+          aria-valuetext={reading ? `${reference} 기준 ${deviation}` : undefined}
         >
           <div className="tuner-meter__ticks" aria-hidden>
             {[-50, -25, 0, 25, 50].map((value) => (
@@ -167,30 +281,28 @@ export function TunerPage() {
               </span>
             ))}
           </div>
-          <div
-            className={inTune ? 'tuner-needle tuner-needle--in-tune' : 'tuner-needle'}
-            style={{
-              left: `${cents + 50}%`,
-              transform: `translateX(-50%) rotate(${cents * 0.8}deg)`,
-            }}
-          />
+          {reading ? (
+            <div
+              className={inTune ? 'tuner-needle tuner-needle--in-tune' : 'tuner-needle'}
+              style={{ left: `${meterCents + 50}%` }}
+            />
+          ) : null}
         </div>
         <div className="tuner-reading">
-          <strong className="fmr-tabular">
-            {reading
-              ? `${reading.cents >= 0 ? '+' : ''}${reading.cents.toFixed(1)} cent`
-              : '음을 연주하세요'}
+          <strong role="status" aria-label="조율 안내" aria-atomic="true">
+            {reading ? <span className="sr-only">{reference} 기준. </span> : null}
+            {guidance}
           </strong>
-          <span className="fmr-tabular">
-            {reading
-              ? `${reading.frequency.toFixed(2)} Hz · 명료도 ${Math.round(reading.clarity * 100)}%`
-              : '50–2000 Hz'}
-          </span>
+          {reading ? (
+            <span className="fmr-tabular">
+              {reference} 기준 {deviation}
+            </span>
+          ) : null}
         </div>
         <Button
           className="tuner-mic-button"
           variant={running ? 'danger' : 'primary'}
-          disabled={starting}
+          disabled={starting || (!running && tonePhase !== 'off')}
           onClick={() => (running ? stop() : void start())}
         >
           {running ? <MicOff size={22} /> : <Mic size={22} />}
@@ -198,6 +310,50 @@ export function TunerPage() {
         </Button>
       </Card>
 
+      <Card className="tuner-target-card">
+        <label htmlFor="tuner-target">목표음</label>
+        <select
+          id="tuner-target"
+          className="fmr-input"
+          value={targetId}
+          onChange={(event) => setTargetId(event.target.value)}
+        >
+          <option value="auto">자동 · 가장 가까운 음</option>
+          {targetGroups.map(({ label, options }) => (
+            <optgroup key={label} label={label}>
+              {options.map(({ id, note }) => (
+                <option key={id} value={id}>
+                  {label} · {note}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+        <div className="tuner-reference-control">
+          <Button
+            variant="secondary"
+            aria-describedby="tuner-reference-pitch"
+            disabled={starting || tonePhase === 'stopping'}
+            onClick={toggleReference}
+          >
+            {tonePhase === 'off' ? (
+              <Volume2 size={18} aria-hidden />
+            ) : (
+              <VolumeX size={18} aria-hidden />
+            )}
+            {tonePhase === 'off' ? '기준음 듣기' : '기준음 끄기'}
+          </Button>
+          <small id="tuner-reference-pitch">
+            {target?.note ?? 'A4'} · {Number(referenceHz.toFixed(2))} Hz · {REFERENCE_TONE_SECONDS}
+            초
+          </small>
+        </div>
+        {toneError && (
+          <p role="alert">
+            기준음을 재생할 수 없어요. 기기의 오디오 출력을 확인한 뒤 다시 눌러 주세요.
+          </p>
+        )}
+      </Card>
       <Card className="concert-a-card">
         <div>
           <Waves size={22} aria-hidden />
@@ -225,6 +381,16 @@ export function TunerPage() {
           ))}
         </div>
       </Card>
+      <details className="tuner-signal">
+        <summary>측정 상세</summary>
+        {reading ? (
+          <p className="fmr-tabular">
+            {reading.frequency.toFixed(2)} Hz · 신호 주기성 {Math.round(reading.clarity * 100)}%
+          </p>
+        ) : (
+          <p>음을 감지하면 주파수와 신호의 반복 정도를 표시합니다.</p>
+        )}
+      </details>
     </div>
   );
 }

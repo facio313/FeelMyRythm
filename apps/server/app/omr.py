@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
 import logging
 import shlex
 import subprocess
@@ -12,15 +13,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
+from xml.etree.ElementTree import Element, tostring
 
 from defusedxml import ElementTree
 from sqlalchemy import select, update
 
 from .config import Settings
 from .db import Database
-from .models import OmrDraftJob, Score
+from .models import OmrDraftJob, Score, ScoreAccompaniment
+from .musicxml_alignment import written_measure_axis
+from .omr_geometry import read_book_regions
 from .storage import ObjectStorage
 
+MAX_ACCOMPANIMENT_BYTES = 8 * 1024 * 1024
 MAX_MUSICXML_BYTES = 64 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
@@ -33,6 +38,7 @@ class OmrProcessingError(RuntimeError):
 class OmrDraftResult:
     regions: list[dict[str, object]]
     warnings: list[str]
+    music_xml: bytes | None = None
 
 
 class OmrProcessor(Protocol):
@@ -45,15 +51,17 @@ def _local_name(tag: str) -> str:
 
 def _read_musicxml(path: Path) -> bytes:
     if path.suffix.casefold() != ".mxl":
-        data = path.read_bytes()
-        if len(data) > MAX_MUSICXML_BYTES:
+        if path.stat().st_size > MAX_MUSICXML_BYTES:
             raise OmrProcessingError("Audiveris MusicXML output exceeds the safety limit")
-        return data
+        return path.read_bytes()
 
     try:
         with zipfile.ZipFile(path) as archive:
             try:
-                container = ElementTree.fromstring(archive.read("META-INF/container.xml"))
+                info = archive.getinfo("META-INF/container.xml")
+                if info.file_size > 64 * 1024:
+                    raise OmrProcessingError("Audiveris MXL container exceeds the size limit")
+                container = ElementTree.fromstring(archive.read(info))
                 rootfile = next(
                     node.attrib["full-path"]
                     for node in container.iter()
@@ -69,18 +77,43 @@ def _read_musicxml(path: Path) -> bytes:
         raise OmrProcessingError("Audiveris produced an unreadable MXL file") from exc
 
 
-def _measure_layouts(musicxml: bytes) -> list[tuple[int, int]]:
+def _read_score_root(musicxml: bytes) -> Element:
     try:
-        root = ElementTree.fromstring(musicxml)
+        return ElementTree.fromstring(musicxml)
     except ElementTree.ParseError as exc:
         raise OmrProcessingError("Audiveris produced invalid MusicXML") from exc
 
-    part = next((node for node in root.iter() if _local_name(node.tag) == "part"), None)
-    if part is None:
-        raise OmrProcessingError("Audiveris MusicXML contains no score part")
-    measures = [node for node in part if _local_name(node.tag) == "measure"]
+
+def _accompaniment_xml(root: Element) -> bytes | None:
+    # Audiveris writes the worker's absolute input path in two provenance fields.
+    for identification in (node for node in root if _local_name(node.tag) == "identification"):
+        for child in list(identification):
+            if _local_name(child.tag) == "source":
+                identification.remove(child)
+            elif _local_name(child.tag) == "miscellaneous":
+                for field in list(child):
+                    if field.get("name") == "source-file":
+                        child.remove(field)
+    data = tostring(root, encoding="utf-8")
+    return data if len(data) <= MAX_ACCOMPANIMENT_BYTES else None
+
+
+def _measure_layouts(musicxml: bytes | Element, warnings: list[str] | None = None) -> list[tuple[int, int]]:
+    root = _read_score_root(musicxml) if isinstance(musicxml, bytes) else musicxml
+    axis = written_measure_axis(root)
+    measures = axis.measures
     if not measures:
         raise OmrProcessingError("Audiveris did not recognize any measures")
+    if warnings is not None:
+        if axis.missing:
+            parts = ", ".join(f"{part}: {count}마디" for part, count in axis.missing)
+            warnings.append(
+                f"인식에서 빠진 마디가 있습니다({parts}). 악보 번호로 위치를 맞췄으며 해당 파트의 빈 마디는 무음입니다."
+            )
+        elif axis.ambiguous:
+            warnings.append(
+                "파트마다 마디 수가 다르고 악보 번호가 모호합니다. 첫 파트의 위치를 기준으로 초안을 만들었습니다."
+            )
 
     page = 1
     system = 0
@@ -169,13 +202,23 @@ class AudiverisProcessor:
         if not candidates:
             raise OmrProcessingError("Audiveris did not export MusicXML")
 
-        layouts = _measure_layouts(_read_musicxml(candidates[0]))
+        xml = _read_musicxml(candidates[0])
+        root = _read_score_root(xml)
+        warnings = ["OMR은 보조용 초안입니다. 저장하기 전에 음높이와 마디 위치를 확인하세요."]
+        layouts = _measure_layouts(root, warnings)
+        notes = _accompaniment_xml(root) if len(xml) <= MAX_ACCOMPANIMENT_BYTES else None
+        books = list(output_dir.rglob("*.omr"))
+        regions = read_book_regions(books[0], layouts) if len(books) == 1 and len(candidates) == 1 else None
+        if regions is None:
+            warnings.append("단·페이지 구분은 Audiveris 결과이며 마디 사각형 좌표는 정규화된 추정값입니다.")
+        if len(candidates) > 1:
+            warnings.append(
+                "여러 악장이 인식되어 첫 악장만 표시합니다. 악장별로 나눈 PDF로 나머지 악장을 등록할 수 있습니다."
+            )
+        if notes is None:
+            warnings.append("음표 결과가 8 MiB를 넘어 마디 영역만 보관합니다.")
         return OmrDraftResult(
-            regions=_regions_from_layouts(layouts),
-            warnings=[
-                "OMR은 보조용 초안입니다. 저장하기 전에 모든 마디를 확인하세요.",
-                "단·페이지 구분은 Audiveris 결과이며 마디 사각형 좌표는 정규화된 추정값입니다.",
-            ],
+            regions=regions or _regions_from_layouts(layouts), warnings=warnings, music_xml=notes
         )
 
 
@@ -334,9 +377,28 @@ class OmrDraftManager:
             return
 
         with self.database.session_factory() as db:
+            # Use the same parent lock as approval and deletion when replacing the review candidate.
+            score = db.scalar(
+                select(Score)
+                .join(OmrDraftJob, OmrDraftJob.score_id == Score.id)
+                .where(OmrDraftJob.id == job_id)
+                .with_for_update(of=Score)
+            )
+            if score is None or score.upload_status != "ready":
+                return
             job = db.get(OmrDraftJob, job_id)
             if job is None:
                 return
+            if result.music_xml and len(result.music_xml) <= MAX_ACCOMPANIMENT_BYTES:
+                asset = db.get(ScoreAccompaniment, job.score_id)
+                previous = db.get(OmrDraftJob, asset.draft_job_id) if asset else None
+                if previous is None or (previous.created_at, previous.id) <= (job.created_at, job.id):
+                    data = gzip.compress(result.music_xml, compresslevel=3, mtime=0)
+                    if asset is None:
+                        db.add(ScoreAccompaniment(score_id=job.score_id, draft_job_id=job.id, draft_xml=data))
+                    else:
+                        asset.draft_job_id = job.id
+                        asset.draft_xml = data
             job.status = "succeeded"
             job.regions = result.regions
             job.warnings = result.warnings

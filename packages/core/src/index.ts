@@ -28,6 +28,7 @@ export { TempoMapValidationError, TimelineExpansionError } from './errors.js';
 
 export {
   buildCountIn,
+  createScoreMeasureClock,
   expandTimeline,
   locate,
   seekPoint,

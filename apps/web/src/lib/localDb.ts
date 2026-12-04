@@ -1,4 +1,13 @@
 import type { TempoMap } from '@feelmyrythm/core';
+import {
+  restoreScore,
+  restoreVersion,
+  storeCompanion,
+  storeScore,
+  writeScoreFiles,
+  type StoredScore,
+  type StoredPracticeVersion,
+} from './scoreFileStorage';
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 
 export interface RemoteCacheScope {
@@ -14,10 +23,12 @@ export interface LocalScore {
   mimeType: string;
   blob: Blob;
   tempoMapId?: string;
+  accompaniment?: { name: string; xml: Blob };
   updatedAt: string;
 }
 
 export interface LocalMeasureMap {
+  remoteId?: string;
   scoreId: string;
   measureNumberOffset: number;
   regions: Array<{
@@ -25,8 +36,31 @@ export interface LocalMeasureMap {
     page: number;
     measureNumber: number;
     rect: { x: number; y: number; w: number; h: number };
+    noteColumns?: Array<{ quarters: number; x: number }>;
   }>;
   updatedAt: string;
+}
+
+export interface PracticeVersionSummary {
+  id: string;
+  scoreId: string;
+  name: string;
+  group: string;
+  tags: string[];
+  instrument?: string;
+  kind?: LocalScore['kind'];
+  partNames?: string[];
+  createdAt: string;
+}
+
+export interface PracticeVersion extends PracticeVersionSummary {
+  tempoMap: TempoMap;
+  measureMap?: LocalMeasureMap;
+  accompaniment?: LocalScore['accompaniment'];
+  selectedPartIds: string[];
+  startMeasure: number;
+  withCountIn: boolean;
+  practiceSpeedPercent?: number;
 }
 
 export interface LocalAnnotation {
@@ -76,7 +110,7 @@ export interface CachedPracticeLog {
 }
 
 type RemoteTempoMap = TempoMap & { cacheOwnerId: string; updatedAt?: string };
-type RemoteScore = LocalScore & { cacheOwnerId: string };
+type RemoteScore = StoredScore & { cacheOwnerId: string };
 type RemoteMeasureMap = LocalMeasureMap & { cacheOwnerId: string };
 type RemoteAnnotation = LocalAnnotation & { cacheOwnerId: string };
 type RemoteCacheStoreName =
@@ -102,7 +136,7 @@ interface FmrDb extends DBSchema {
   };
   scores: {
     key: string;
-    value: LocalScore;
+    value: StoredScore;
     indexes: { repertoireItemId: string };
   };
   measureMaps: {
@@ -123,6 +157,12 @@ interface FmrDb extends DBSchema {
     value: DeviceCalibration;
     indexes: { deviceFingerprint: string };
   };
+  practiceVersionSummaries: {
+    key: string;
+    value: PracticeVersionSummary;
+    indexes: { scoreId: string };
+  };
+  practiceVersions: { key: string; value: StoredPracticeVersion };
   remoteTempoMaps: {
     key: [string, string];
     value: RemoteTempoMap;
@@ -160,7 +200,26 @@ let databasePromise: Promise<IDBPDatabase<FmrDb>> | null = null;
 
 function database(): Promise<IDBPDatabase<FmrDb>> {
   if (databasePromise) return databasePromise;
-  const opening = openDB<FmrDb>('feelmyrythm', 3, {
+  let reportBlocked: (error: Error) => void;
+  const blocked = new Promise<never>((_resolve, reject) => {
+    reportBlocked = reject;
+  });
+  function forgetConnection() {
+    if (databasePromise === ready || databasePromise === opening) databasePromise = null;
+  }
+  const opening = openDB<FmrDb>('feelmyrythm', 4, {
+    blocked() {
+      reportBlocked(
+        new Error(
+          '이전 버전의 앱이 저장소를 사용 중입니다. 다른 탭이나 앱 창을 닫은 뒤 다시 시도하세요.',
+        ),
+      );
+    },
+    blocking(_currentVersion, _nextVersion, event) {
+      (event.target as IDBDatabase).close();
+      forgetConnection();
+    },
+    terminated: forgetConnection,
     upgrade(db, oldVersion, _newVersion, transaction) {
       if (oldVersion < 1) {
         const tempoMaps = db.createObjectStore('tempoMaps', { keyPath: 'id' });
@@ -175,6 +234,13 @@ function database(): Promise<IDBPDatabase<FmrDb>> {
       }
       if (oldVersion < 2) {
         db.createObjectStore('practiceLogs', { keyPath: 'repertoireItemId' });
+      }
+      if (oldVersion < 4) {
+        db.createObjectStore('practiceVersionSummaries', { keyPath: 'id' }).createIndex(
+          'scoreId',
+          'scoreId',
+        );
+        db.createObjectStore('practiceVersions', { keyPath: 'id' });
       }
       if (oldVersion < 3) {
         const remoteTempoMaps = db.createObjectStore('remoteTempoMaps', {
@@ -258,11 +324,13 @@ function database(): Promise<IDBPDatabase<FmrDb>> {
       }
     },
   });
-  databasePromise = opening;
-  void opening.catch(() => {
-    if (databasePromise === opening) databasePromise = null;
-  });
-  return opening;
+  const ready = Promise.race([opening, blocked]);
+  databasePromise = ready;
+  // A blocked upgrade resumes once the old tab closes. Retain that one request for retries.
+  void opening.then(() => {
+    if (databasePromise === ready) databasePromise = opening;
+  }, forgetConnection);
+  return ready;
 }
 
 function cacheOwner(scope: RemoteCacheScope): string {
@@ -361,23 +429,137 @@ export const localDb = {
       const rows = await (
         await database()
       ).getAllFromIndex('remoteScores', 'ownerRepertoire', [cacheOwner(scope), repertoireItemId]);
-      return rows.map((row) => withoutCacheOwner<LocalScore>(row));
+      return rows.map((row) => restoreScore(withoutCacheOwner<StoredScore>(row)));
     }
-    return (await database()).getAllFromIndex('scores', 'repertoireItemId', repertoireItemId);
+    const rows = await (
+      await database()
+    ).getAllFromIndex('scores', 'repertoireItemId', repertoireItemId);
+    return rows.map(restoreScore);
   },
   async putScore(score: LocalScore, scope?: RemoteCacheScope): Promise<void> {
-    if (scope) {
-      await (await database()).put('remoteScores', { ...score, cacheOwnerId: cacheOwner(scope) });
-      return;
-    }
-    await (await database()).put('scores', score);
+    const db = await database();
+    await writeScoreFiles(async (bytes) => {
+      const record = await storeScore(score, bytes);
+      if (scope) await db.put('remoteScores', { ...record, cacheOwnerId: cacheOwner(scope) });
+      else await db.put('scores', record);
+    });
+  },
+  async importLocalScore(score: LocalScore, map?: TempoMap): Promise<void> {
+    const db = await database();
+    await writeScoreFiles(async (bytes) => {
+      const record = await storeScore(score, bytes);
+      const tx = db.transaction(['scores', 'tempoMaps'], 'readwrite');
+      await Promise.all([
+        tx.objectStore('scores').add(record),
+        ...(map ? [tx.objectStore('tempoMaps').add({ ...map, updatedAt: score.updatedAt })] : []),
+        tx.done,
+      ]);
+    });
+  },
+  async listPracticeVersions(): Promise<PracticeVersionSummary[]> {
+    // Browsing a library must not read the MusicXML/measure-map attachment for every version.
+    return (await (await database()).getAll('practiceVersionSummaries')).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    );
+  },
+  async getPracticeVersion(id: string): Promise<PracticeVersion | undefined> {
+    const row = await (await database()).get('practiceVersions', id);
+    return row && restoreVersion(row);
+  },
+  async createPracticeVersion(version: PracticeVersion): Promise<void> {
+    const db = await database();
+    await writeScoreFiles(async (bytes) => {
+      const { accompaniment, ...metadata } = version;
+      const record: StoredPracticeVersion = {
+        ...metadata,
+        ...(accompaniment ? { accompaniment: await storeCompanion(accompaniment, bytes) } : {}),
+      };
+      const tx = db.transaction(
+        ['scores', 'practiceVersionSummaries', 'practiceVersions'],
+        'readwrite',
+      );
+      if (!(await tx.objectStore('scores').getKey(version.scoreId)))
+        throw new Error('저장할 악보를 찾지 못했습니다.');
+      const { id, scoreId, name, group, tags, partNames, instrument, kind, createdAt } = version;
+      await Promise.all([
+        tx.objectStore('practiceVersions').add(record),
+        tx.objectStore('practiceVersionSummaries').add({
+          id,
+          scoreId,
+          name,
+          group,
+          tags,
+          createdAt,
+          ...(instrument !== undefined ? { instrument } : {}),
+          ...(kind ? { kind } : {}),
+          ...(partNames ? { partNames } : {}),
+        }),
+        tx.done,
+      ]);
+    });
+  },
+  async organizePracticeVersion(
+    id: string,
+    labels: Pick<PracticeVersionSummary, 'name' | 'group' | 'tags'>,
+  ): Promise<void> {
+    const tx = (await database()).transaction(
+      ['practiceVersionSummaries', 'practiceVersions'],
+      'readwrite',
+    );
+    const summaryStore = tx.objectStore('practiceVersionSummaries');
+    const versionStore = tx.objectStore('practiceVersions');
+    const [summary, version] = await Promise.all([summaryStore.get(id), versionStore.get(id)]);
+    if (!summary || !version) throw new Error('정리할 연습 버전을 찾지 못했습니다.');
+    await Promise.all([
+      summaryStore.put({ ...summary, ...labels }),
+      versionStore.put({ ...version, ...labels }),
+      tx.done,
+    ]);
+  },
+  async deletePracticeVersion(id: string): Promise<void> {
+    const tx = (await database()).transaction(
+      ['practiceVersions', 'practiceVersionSummaries'],
+      'readwrite',
+    );
+    await Promise.all([
+      tx.objectStore('practiceVersions').delete(id),
+      tx.objectStore('practiceVersionSummaries').delete(id),
+      tx.done,
+    ]);
+  },
+  async setLocalScoreAccompaniment(
+    scoreId: string,
+    source: LocalScore['accompaniment'],
+    suggestedMap?: TempoMap,
+  ): Promise<LocalScore> {
+    const db = await database();
+    return writeScoreFiles(async (bytes) => {
+      const companion = source && (await storeCompanion(source, bytes));
+      const tx = db.transaction(['scores', 'tempoMaps'], 'readwrite');
+      const scores = tx.objectStore('scores');
+      const score = await scores.get(scoreId);
+      if (!score) throw new Error('연결할 악보를 찾지 못했습니다.');
+      if (companion) score.accompaniment = companion;
+      else delete score.accompaniment;
+      score.updatedAt = new Date().toISOString();
+      // Keep a previously edited or linked practice map. On first attachment save both sides together.
+      const map = suggestedMap && source && !score.tempoMapId ? suggestedMap : undefined;
+      if (map) score.tempoMapId = map.id;
+      await Promise.all([
+        scores.put(score),
+        tx.done,
+        ...(map ? [tx.objectStore('tempoMaps').put({ ...map, updatedAt: score.updatedAt })] : []),
+      ]);
+      return restoreScore(score);
+    });
   },
   async getScore(id: string, scope?: RemoteCacheScope): Promise<LocalScore | undefined> {
     if (scope) {
       const row = await (await database()).get('remoteScores', [cacheOwner(scope), id]);
-      return row ? withoutCacheOwner<LocalScore>(row) : undefined;
+      return row && restoreScore(withoutCacheOwner<StoredScore>(row));
     }
-    return (await database()).get('scores', id);
+    const row = await (await database()).get('scores', id);
+    return row && restoreScore(row);
   },
   async deleteScore(id: string, scope?: RemoteCacheScope): Promise<void> {
     const db = await database();
@@ -401,7 +583,20 @@ export const localDb = {
       await transaction.done;
       return;
     }
-    const transaction = db.transaction(['scores', 'measureMaps', 'annotations'], 'readwrite');
+    const transaction = db.transaction(
+      ['scores', 'measureMaps', 'annotations', 'practiceVersions', 'practiceVersionSummaries'],
+      'readwrite',
+    );
+    const versionIds = await transaction
+      .objectStore('practiceVersionSummaries')
+      .index('scoreId')
+      .getAllKeys(id);
+    await Promise.all(
+      versionIds.flatMap((key) => [
+        transaction.objectStore('practiceVersions').delete(key),
+        transaction.objectStore('practiceVersionSummaries').delete(key),
+      ]),
+    );
     const annotationKeys = await transaction
       .objectStore('annotations')
       .index('scoreId')

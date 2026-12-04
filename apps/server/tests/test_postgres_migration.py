@@ -305,14 +305,28 @@ def test_pre_alembic_production_schema_is_migrated_without_losing_rows(
         monkeypatch.chdir(server_root)
         monkeypatch.setenv("FMR_ENVIRONMENT", "test")
         monkeypatch.setenv("FMR_DATABASE_URL", legacy_url)
-        command.upgrade(Config(str(server_root / "alembic.ini")), "head")
+        configuration = Config(str(server_root / "alembic.ini"))
+        command.upgrade(configuration, "b718c2d90ea4")
 
         engine = create_engine(legacy_url)
         try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO shared_practice_versions "
+                        "(id, score_id, name, tempo_map_revision, start_measure, with_count_in, "
+                        "selected_part_ids, created_at) "
+                        "SELECT 'previous-version', id, 'Old practice', 1, 3, false, '[]', now() FROM scores"
+                    )
+                )
+            command.upgrade(configuration, "head")
             database_inspector = inspect(engine)
             assert set(Base.metadata.tables) <= set(database_inspector.get_table_names())
             assert "fmr_legacy" not in database_inspector.get_schema_names()
             with engine.connect() as connection:
+                assert connection.execute(
+                    text("SELECT name, start_measure, practice_speed_percent FROM shared_practice_versions")
+                ).one() == ("Old practice", 3, 100)
                 assert connection.scalar(text("SELECT COUNT(*) FROM users")) == 1
                 assert connection.scalar(text("SELECT COUNT(*) FROM groups")) == 1
                 assert connection.scalar(text("SELECT COUNT(*) FROM group_members")) == 1

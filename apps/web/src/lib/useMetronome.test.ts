@@ -13,13 +13,17 @@ import type {
   TimelineTransition,
 } from '@feelmyrythm/audio';
 import type * as FeelMyRythmAudio from '@feelmyrythm/audio';
+import { parseMusicXmlAccompaniment } from './musicxml-accompaniment';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const powerMocks = vi.hoisted(() => ({
+  native: false,
+  foregroundStart: vi.fn(async () => undefined),
+  foregroundDispose: vi.fn(async () => undefined),
   schedulers: [] as Array<{ onEnded: (() => void) | null }>,
   queues: [] as BeatQueue[],
   starts: [] as SchedulerStartOptions[],
-  scheduledAudioTime: 2,
+  scheduledAudioTime: 2 as number | undefined,
   queueTimelineTransition: vi.fn<(timeline: PerformanceTimelineLike) => TimelineTransition>(),
   acquireWakeLock: vi.fn(async () => undefined),
   releaseWakeLock: vi.fn(async () => undefined),
@@ -42,11 +46,6 @@ const powerMocks = vi.hoisted(() => ({
 
 vi.mock('@feelmyrythm/audio', async (importOriginal) => {
   const actual = await importOriginal<typeof FeelMyRythmAudio>();
-  class MockAudioPerformanceMapper {
-    clear() {}
-    sampleNow() {}
-  }
-
   class MockBrowserWakeLockAdapter {
     acquire() {
       return powerMocks.acquireWakeLock();
@@ -59,11 +58,12 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
     }
   }
 
-  class MockOffsetServerPerformanceMapper {}
-
-  class MockServerAudioMapper {
-    serverToScheduledAudio() {
-      return powerMocks.scheduledAudioTime;
+  class MockServerAudioMapper extends actual.ServerAudioMapper {
+    override serverToScheduledAudio(serverTimeMs: number, calibrationOffsetSec?: number) {
+      return (
+        powerMocks.scheduledAudioTime ??
+        super.serverToScheduledAudio(serverTimeMs, calibrationOffsetSec)
+      );
     }
   }
 
@@ -78,7 +78,7 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
       powerMocks.queues.push(this.beatQueue);
     }
 
-    async start(options: SchedulerStartOptions) {
+    startPrepared(options: SchedulerStartOptions) {
       this.options = options;
       powerMocks.starts.push(options);
       this.isPlaying = true;
@@ -86,6 +86,10 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
 
     stop() {
       this.isPlaying = false;
+    }
+
+    now() {
+      return this.engine.now();
     }
 
     position() {
@@ -100,7 +104,8 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
   }
 
   class MockWebAudioEngine {
-    async start() {}
+    start = powerMocks.foregroundStart;
+    scheduleTone() {}
     now() {
       return 1;
     }
@@ -109,13 +114,13 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
     }
     stop() {}
     setVolume() {}
-    async dispose() {}
+    dispose = powerMocks.foregroundDispose;
   }
 
   return {
-    AudioPerformanceMapper: MockAudioPerformanceMapper,
+    ...actual,
     BrowserWakeLockAdapter: MockBrowserWakeLockAdapter,
-    OffsetServerPerformanceMapper: MockOffsetServerPerformanceMapper,
+    OffsetServerPerformanceMapper: actual.OffsetServerPerformanceMapper,
     ServerAudioMapper: MockServerAudioMapper,
     TimelineTransport: MockTimelineTransport,
     WebAudioEngine: MockWebAudioEngine,
@@ -124,6 +129,9 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
 
 vi.mock('@feelmyrythm/mobile', () => ({
   nativeBridge: {
+    get native() {
+      return powerMocks.native;
+    },
     beatHaptic: vi.fn(async () => undefined),
     keepAwake: powerMocks.keepAwake,
     allowSleep: powerMocks.allowSleep,
@@ -187,6 +195,9 @@ beforeEach(() => {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
   });
+  powerMocks.native = false;
+  powerMocks.foregroundStart.mockReset().mockResolvedValue(undefined);
+  powerMocks.foregroundDispose.mockReset().mockResolvedValue(undefined);
   powerMocks.schedulers.length = 0;
   powerMocks.queues.length = 0;
   powerMocks.starts.length = 0;
@@ -664,6 +675,57 @@ describe('scheduled playback display phase', () => {
     expect(result.current.frameSource().isWaiting).not.toBe(true);
   });
 
+  it.each([
+    { saved: null, timed: true, expected: 5.81 },
+    { saved: null, timed: 'warmup', expected: 5.81 },
+    { saved: '   ', timed: true, expected: 5.81 },
+    { saved: 'Infinity', timed: true, expected: 5.81 },
+    { saved: null, timed: false, expected: 5.93 },
+    { saved: '0', timed: true, expected: 5.93 },
+    { saved: '20', timed: true, expected: 5.91 },
+  ])(
+    'schedules a room click with calibration $saved and output timing $timed',
+    async ({ saved, timed, expected }) => {
+      if (saved !== null) localStorage.setItem('fmr.calibrationOffsetMs', saved);
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+      try {
+        const stamp = { audioTimeSec: 4.8, performanceTimeMs: 990 };
+        const waitForOutputTimestamp = vi.fn(async () => stamp);
+        const engine = {
+          onStopped: null,
+          start: vi.fn(async () => undefined),
+          now: () => 5,
+          outputLatency: () => 0.07,
+          ...(timed
+            ? {
+                outputTimestamp: () => (timed === 'warmup' ? undefined : stamp),
+                waitForOutputTimestamp,
+              }
+            : {}),
+          stop: vi.fn(),
+          setVolume: vi.fn(),
+          dispose: vi.fn(async () => undefined),
+        };
+        powerMocks.createAudioEngine.mockReturnValue(engine);
+        powerMocks.scheduledAudioTime = undefined;
+        const { result } = renderHook(() => useMetronome(map));
+        await act(async () =>
+          result.current.startSynchronized({
+            measure: 1,
+            pass: 1,
+            serverStartTimeMs: 2_100,
+            serverOffsetMs: 100,
+            withCountIn: false,
+          }),
+        );
+        expect(powerMocks.starts.at(-1)?.anchorAudioTime).toBeCloseTo(expected, 9);
+        expect(waitForOutputTimestamp).toHaveBeenCalledTimes(timed === 'warmup' ? 1 : 0);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
   it('waits for a future synchronized start even when visual calibration looks ahead', async () => {
     localStorage.setItem('fmr.visualOffsetMs', '100');
     const advanceAudio = controllableEngine();
@@ -789,9 +851,132 @@ describe('audio preparation', () => {
       outputLatency: vi.fn(() => 0),
       stop: vi.fn(),
       setVolume: vi.fn(),
-      dispose: vi.fn(async () => undefined),
+      dispose: vi.fn<() => Promise<void>>(async () => undefined),
     };
   }
+
+  function pianoPart() {
+    const { parts } = parseMusicXmlAccompaniment(
+      '<score-partwise><part-list><score-part id="p"><part-name>Piano</part-name></score-part></part-list>' +
+        '<part id="p"><measure><attributes><divisions>1</divisions></attributes>' +
+        '<note><pitch><step>A</step><octave>4</octave></pitch><duration>1</duration></note></measure></part></score-partwise>',
+    );
+    return { parts, measureNumberOffset: 0 };
+  }
+
+  it('plays the selected part with score count-in on native and returns click-only playback to the native queue', async () => {
+    powerMocks.native = true;
+    localStorage.setItem('fmr.countInMeasures', '2');
+    const native = createEngine();
+    powerMocks.createAudioEngine.mockReturnValue(native);
+    const { result, unmount } = renderHook(() => useMetronome(map, 'score'));
+    await act(async () => result.current.start(1, 1, true, pianoPart()));
+
+    expect(powerMocks.foregroundStart).toHaveBeenCalledOnce();
+    expect(native.start).not.toHaveBeenCalled();
+    const first = powerMocks.starts[0]!;
+    expect(first.countIn).toHaveLength(4);
+    expect(first.countIn![0]!.timeSec).toBe(-2);
+    expect(first.timeline.tones).toEqual([{ timeSec: 0, durationSec: 0.5, midi: 69 }]);
+
+    act(() => result.current.stop());
+    await act(async () => result.current.start(1, 1, false));
+    expect(powerMocks.foregroundDispose).toHaveBeenCalledOnce();
+    expect(native.start).toHaveBeenCalledOnce();
+    expect(powerMocks.starts[1]!.timeline.tones).toBeUndefined();
+    expect(powerMocks.starts[1]!.countIn).toEqual([]);
+    unmount();
+    expect(native.dispose).toHaveBeenCalledOnce();
+
+    const home = renderHook(() => useMetronome(map));
+    await act(async () => home.result.current.start());
+    expect(powerMocks.starts[2]!.countIn).toHaveLength(8);
+    home.unmount();
+  });
+
+  it('waits for outgoing native playback to release its audio session before starting a score part', async () => {
+    powerMocks.native = true;
+    const native = createEngine();
+    let finishClose: () => void = () => {
+      throw new Error('Native disposal has not started');
+    };
+    native.dispose.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishClose = resolve;
+        }),
+    );
+    powerMocks.createAudioEngine.mockReturnValue(native);
+    const { result, unmount } = renderHook(() => useMetronome(map, 'score'));
+    await act(async () => result.current.start(1, 1, false));
+
+    const startPart = result.current.start(1, 1, false, pianoPart());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(native.dispose).toHaveBeenCalledOnce();
+    expect(powerMocks.foregroundStart).not.toHaveBeenCalled();
+    await act(async () => {
+      finishClose();
+      await startPart;
+    });
+
+    expect(powerMocks.foregroundStart).toHaveBeenCalledOnce();
+    expect(result.current.playing).toBe(true);
+    unmount();
+    expect(powerMocks.foregroundDispose).toHaveBeenCalledOnce();
+  });
+
+  it.each(['stop', 'unmount'] as const)(
+    'does not start foreground sound after %s during an engine switch',
+    async (cancel) => {
+      powerMocks.native = true;
+      const native = createEngine();
+      let finishClose: () => void = () => {
+        throw new Error('Native disposal has not started');
+      };
+      native.dispose.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishClose = resolve;
+          }),
+      );
+      powerMocks.createAudioEngine.mockReturnValue(native);
+      const { result, unmount } = renderHook(() => useMetronome(map, 'score'));
+      await act(async () => result.current.start(1, 1, false));
+      const pending = result.current.start(1, 1, false, pianoPart());
+      if (cancel === 'unmount') unmount();
+      else act(() => result.current.stop());
+      await act(async () => {
+        finishClose();
+        await pending;
+      });
+      expect(powerMocks.foregroundStart).not.toHaveBeenCalled();
+      expect(powerMocks.starts).toHaveLength(1);
+      if (cancel === 'stop') unmount();
+      expect(powerMocks.foregroundDispose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('reports a native session release error without starting both engines and allows another play attempt', async () => {
+    powerMocks.native = true;
+    const native = createEngine();
+    native.dispose.mockRejectedValueOnce(new Error('Native output busy'));
+    powerMocks.createAudioEngine.mockReturnValue(native);
+    const { result, unmount } = renderHook(() => useMetronome(map, 'score'));
+    await act(async () => result.current.start(1, 1, false));
+    await act(async () => {
+      await expect(result.current.start(1, 1, false, pianoPart())).rejects.toThrow(
+        'Native output busy',
+      );
+    });
+    expect(result.current.playing).toBe(false);
+    expect(powerMocks.foregroundStart).not.toHaveBeenCalled();
+    await act(async () => result.current.start(1, 1, false, pianoPart()));
+    expect(powerMocks.foregroundStart).toHaveBeenCalledOnce();
+    expect(result.current.playing).toBe(true);
+    unmount();
+  });
 
   it('prepares one engine for concurrent clicks without starting playback or wake controls', async () => {
     const engine = createEngine();
@@ -881,6 +1066,46 @@ describe('audio preparation', () => {
     expect(engine.stop).not.toHaveBeenCalled();
     expect(result.current.playing).toBe(true);
   });
+
+  it.each(['stop', 'unmount', 'replace'] as const)(
+    'abandons an output frame wait on %s without starting stale playback',
+    async (action) => {
+      let finish: (() => void) | undefined;
+      const waitForOutputTimestamp = vi.fn(
+        (_target: number, _isCurrent: () => boolean) =>
+          new Promise<undefined>((resolve) => {
+            finish = () => resolve(undefined);
+          }),
+      );
+      const engine = { ...createEngine(), waitForOutputTimestamp };
+      powerMocks.createAudioEngine.mockReturnValue(engine);
+      const { result, unmount } = renderHook(() => useMetronome(map));
+      const first = result.current.startSynchronized({
+        measure: 1,
+        pass: 1,
+        serverStartTimeMs: performance.now() + 3_000,
+        serverOffsetMs: 0,
+        withCountIn: false,
+      });
+      await vi.waitFor(() => expect(waitForOutputTimestamp).toHaveBeenCalledOnce());
+      const isCurrent = waitForOutputTimestamp.mock.calls[0]![1];
+      expect(isCurrent()).toBe(true);
+      expect(powerMocks.starts).toHaveLength(0);
+      if (action === 'unmount') unmount();
+      else if (action === 'replace') await act(async () => result.current.start(1, 1, false));
+      else act(() => result.current.stop());
+      expect(isCurrent()).toBe(false);
+      await act(async () => {
+        finish?.();
+        await first;
+      });
+      expect(powerMocks.starts).toHaveLength(action === 'replace' ? 1 : 0);
+      if (action === 'replace') {
+        expect(result.current.playing).toBe(true);
+        expect(engine.stop).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it('propagates preparation failures and permits retry on the next click', async () => {
     const engine = createEngine(

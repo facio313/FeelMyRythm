@@ -1,6 +1,8 @@
 export * from './clockMapping.js';
 export * from './engine.js';
+export * from './ensembleClock.js';
 export * from './errors.js';
+export * from './referenceTone.js';
 export * from './scheduler.js';
 export { LookaheadScheduler as TimelineScheduler } from './scheduler.js';
 export * from './transport.js';

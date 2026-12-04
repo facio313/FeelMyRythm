@@ -47,14 +47,26 @@ export class TimelineTransport {
     return this.scheduler.isRunning;
   }
 
+  /** Time in the same coordinates as this transport's anchors and queued beats. */
+  now(): number {
+    return this.engine.now();
+  }
+
   async start(options: SchedulerStartOptions): Promise<void> {
     this.scheduler.stop();
     this.binding = null;
     this.pendingBinding = null;
     await this.engine.start();
+    this.startPrepared(options);
+  }
+
+  /** Bind a schedule to an engine already running on the sampled audio clock. */
+  startPrepared(options: SchedulerStartOptions): void {
     try {
       this.scheduler.start(options);
     } catch (error) {
+      this.binding = null;
+      this.pendingBinding = null;
       this.engine.stop();
       throw error;
     }

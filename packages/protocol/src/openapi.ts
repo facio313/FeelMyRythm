@@ -621,6 +621,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/repertoire/{repertoire_id}/tempomap/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tempo Map History */
+        get: operations["tempo_map_history_api_repertoire__repertoire_id__tempomap_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/repertoire/{repertoire_id}/tempomap/revisions": {
         parameters: {
             query?: never;
@@ -726,6 +743,41 @@ export interface paths {
         patch: operations["update_score_api_scores__score_id__patch"];
         trace?: never;
     };
+    "/api/scores/{score_id}/accompaniment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Score Accompaniment */
+        get: operations["get_score_accompaniment_api_scores__score_id__accompaniment_get"];
+        /** Approve Score Accompaniment */
+        put: operations["approve_score_accompaniment_api_scores__score_id__accompaniment_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/scores/{score_id}/accompaniment/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Accompaniment Status */
+        get: operations["accompaniment_status_api_scores__score_id__accompaniment_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scores/{score_id}/annotations": {
         parameters: {
             query?: never;
@@ -809,6 +861,42 @@ export interface paths {
         /** Create Omr Draft */
         post: operations["create_omr_draft_api_scores__score_id__omr_drafts_post"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/scores/{score_id}/practice-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Versions */
+        get: operations["list_versions_api_scores__score_id__practice_versions_get"];
+        put?: never;
+        /** Create Version */
+        post: operations["create_version_api_scores__score_id__practice_versions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/scores/{score_id}/practice-versions/{version_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Version */
+        get: operations["read_version_api_scores__score_id__practice_versions__version_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Version */
+        delete: operations["delete_version_api_scores__score_id__practice_versions__version_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -908,6 +996,33 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AccompanimentApproval */
+        AccompanimentApproval: {
+            /** Draftjobid */
+            draftJobId: string | null;
+            /** Expectedapprovedjobid */
+            expectedApprovedJobId: string | null;
+            /** Trimmeasureoverruns */
+            trimMeasureOverruns?: boolean;
+        };
+        /** AccompanimentOut */
+        AccompanimentOut: {
+            /** Jobid */
+            jobId: string;
+            /** Musicxml */
+            musicXml: string;
+            /** Reviewmessages */
+            reviewMessages?: string[];
+            /** Trimmeasureoverruns */
+            trimMeasureOverruns?: boolean;
+        };
+        /** AccompanimentStatus */
+        AccompanimentStatus: {
+            /** Approvedjobid */
+            approvedJobId: string | null;
+            /** Draftjobid */
+            draftJobId: string | null;
+        };
         /** Anchor */
         Anchor: {
             /** Measure */
@@ -1230,6 +1345,15 @@ export interface components {
              */
             type: "ERROR";
         };
+        /** FourTimestampPongPayload */
+        FourTimestampPongPayload: {
+            /** Serverreceivetimens */
+            serverReceiveTimeNs: number;
+            /** Serversendtimens */
+            serverSendTimeNs: number;
+            /** T0 */
+            t0: number;
+        };
         /** GoogleLoginIn */
         GoogleLoginIn: {
             /** Idtoken */
@@ -1483,6 +1607,8 @@ export interface components {
         MeasureRegion: {
             /** Measurenumber */
             measureNumber: number;
+            /** Notecolumns */
+            noteColumns?: components["schemas"]["ScoreNoteColumn"][];
             /** Page */
             page: number;
             rect: components["schemas"]["MeasureRect"];
@@ -1614,7 +1740,8 @@ export interface components {
         };
         /** PongServerMessage */
         PongServerMessage: {
-            payload: components["schemas"]["PongPayload"];
+            /** Payload */
+            payload: components["schemas"]["PongPayload"] | components["schemas"]["FourTimestampPongPayload"];
             /**
              * Requestid
              * @default null
@@ -1893,6 +2020,8 @@ export interface components {
         RoomCreate: {
             /** Repertoireid */
             repertoireId: string;
+            /** Tempomaprevision */
+            tempoMapRevision?: number | null;
         };
         /** RoomOut */
         RoomOut: {
@@ -1956,6 +2085,13 @@ export interface components {
         ScoreCompleteIn: {
             /** Sizebytes */
             sizeBytes: number;
+        };
+        /** ScoreNoteColumn */
+        ScoreNoteColumn: {
+            /** Quarters */
+            quarters: number;
+            /** X */
+            x: number;
         };
         /** ScoreOut */
         ScoreOut: {
@@ -2085,6 +2221,80 @@ export interface components {
              * @enum {string}
              */
             type: "JOINED" | "PONG" | "TRANSPORT" | "ROOM_ROSTER" | "TEMPOMAP_UPDATED" | "ANNOTATION_JOINED" | "ANNOTATION_SNAPSHOT" | "ANNOTATION_EVENT" | "ANNOTATION_PONG" | "ERROR";
+        };
+        /** SharedPracticeVersionCreate */
+        SharedPracticeVersionCreate: {
+            /** Approvedjobid */
+            approvedJobId?: string | null;
+            /** Expectedmeasuremapid */
+            expectedMeasureMapId: string | null;
+            /** Expectedmeasuremaprevision */
+            expectedMeasureMapRevision: number;
+            /** Name */
+            name: string;
+            /**
+             * Practicespeedpercent
+             * @default 100
+             */
+            practiceSpeedPercent: number;
+            /** Selectedpartids */
+            selectedPartIds: string[];
+            /** Startmeasure */
+            startMeasure: number;
+            /** Tempomaprevision */
+            tempoMapRevision: number;
+            /** Withcountin */
+            withCountIn: boolean;
+        };
+        /** SharedPracticeVersionOut */
+        SharedPracticeVersionOut: {
+            accompaniment: components["schemas"]["AccompanimentOut"] | null;
+            /** Approvedjobid */
+            approvedJobId: string | null;
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Id */
+            id: string;
+            measureMap: components["schemas"]["MeasureMapOut"] | null;
+            /** Name */
+            name: string;
+            /** Practicespeedpercent */
+            practiceSpeedPercent: number;
+            /** Scoreid */
+            scoreId: string;
+            /** Selectedpartids */
+            selectedPartIds: string[];
+            /** Startmeasure */
+            startMeasure: number;
+            /** Tempomaprevision */
+            tempoMapRevision: number;
+            /** Withcountin */
+            withCountIn: boolean;
+        };
+        /** SharedPracticeVersionSummary */
+        SharedPracticeVersionSummary: {
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Practicespeedpercent */
+            practiceSpeedPercent: number;
+            /** Scoreid */
+            scoreId: string;
+            /** Startmeasure */
+            startMeasure: number;
+            /** Tempomaprevision */
+            tempoMapRevision: number;
+            /** Withcountin */
+            withCountIn: boolean;
         };
         /** StampAnnotationData */
         StampAnnotationData: {
@@ -2287,6 +2497,16 @@ export interface components {
              * @enum {string}
              */
             type: "repeat";
+        };
+        /** TempoMapRevisionSummary */
+        TempoMapRevisionSummary: {
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
+            /** Revision */
+            revision: number;
         };
         /** TempoMapSection */
         TempoMapSection: {
@@ -4258,6 +4478,37 @@ export interface operations {
             };
         };
     };
+    tempo_map_history_api_repertoire__repertoire_id__tempomap_history_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                repertoire_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TempoMapRevisionSummary"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_tempo_map_revisions_api_repertoire__repertoire_id__tempomap_revisions_get: {
         parameters: {
             query?: never;
@@ -4546,6 +4797,104 @@ export interface operations {
             };
         };
     };
+    get_score_accompaniment_api_scores__score_id__accompaniment_get: {
+        parameters: {
+            query?: {
+                draftJobId?: string | null;
+                trimMeasureOverruns?: boolean;
+            };
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccompanimentOut"] | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_score_accompaniment_api_scores__score_id__accompaniment_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccompanimentApproval"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    accompaniment_status_api_scores__score_id__accompaniment_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccompanimentStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_annotations_api_scores__score_id__annotations_get: {
         parameters: {
             query?: never;
@@ -4796,6 +5145,134 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["OmrDraftOut"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_versions_api_scores__score_id__practice_versions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedPracticeVersionSummary"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_version_api_scores__score_id__practice_versions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedPracticeVersionCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedPracticeVersionSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_version_api_scores__score_id__practice_versions__version_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedPracticeVersionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_version_api_scores__score_id__practice_versions__version_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

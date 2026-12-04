@@ -46,11 +46,7 @@ interface MeasureMapRecord {
   id: string;
   scoreId: string;
   revision: number;
-  regions: Array<{
-    page: number;
-    measureNumber: number;
-    rect: { x: number; y: number; w: number; h: number };
-  }>;
+  regions: Array<Omit<LocalMeasureMap['regions'][number], 'id'>>;
   measureNumberOffset: number;
   updatedAt: string;
 }
@@ -102,11 +98,7 @@ export interface OmrDraft {
   requestedById: string;
   expectedMeasureMapRevision: number;
   status: 'pending' | 'running' | 'succeeded' | 'failed';
-  regions: Array<{
-    page: number;
-    measureNumber: number;
-    rect: { x: number; y: number; w: number; h: number };
-  }>;
+  regions: Array<Omit<LocalMeasureMap['regions'][number], 'id'>>;
   warnings: string[];
   error: string | null;
   createdAt: string;
@@ -214,6 +206,15 @@ export async function updateScoreMetadata(
   return client.patch<ScoreRecord>(`/scores/${segment(scoreId)}`, update);
 }
 
+function serializeMeasureRegion({
+  page,
+  measureNumber,
+  rect,
+  noteColumns,
+}: LocalMeasureMap['regions'][number]) {
+  return { page, measureNumber, rect, ...(noteColumns?.length ? { noteColumns } : {}) };
+}
+
 export async function updateScoreSettings(
   client: ApiClient,
   scoreId: string,
@@ -228,11 +229,7 @@ export async function updateScoreSettings(
     kind: update.kind,
     instrument: update.instrument,
     expectedMeasureMapRevision: update.expectedMeasureMapRevision,
-    regions: update.measureMap.regions.map(({ page, measureNumber, rect }) => ({
-      page,
-      measureNumber,
-      rect,
-    })),
+    regions: update.measureMap.regions.map(serializeMeasureRegion),
     measureNumberOffset: update.measureMap.measureNumberOffset,
   });
   return { score: record.score, measureMap: measureMapFromRecord(record.measureMap) };
@@ -312,10 +309,11 @@ export async function getMeasureMap(
   }
 }
 
-function measureMapFromRecord(record: MeasureMapRecord): VersionedMeasureMap {
+export function measureMapFromRecord(record: MeasureMapRecord): VersionedMeasureMap {
   return {
     revision: record.revision,
     map: {
+      remoteId: record.id,
       scoreId: record.scoreId,
       measureNumberOffset: record.measureNumberOffset,
       regions: record.regions.map((region, index) => ({
@@ -334,10 +332,54 @@ export async function putMeasureMap(
 ): Promise<VersionedMeasureMap> {
   const record = await client.put<MeasureMapRecord>(`/scores/${segment(map.scoreId)}/measure-map`, {
     expectedRevision,
-    regions: map.regions.map(({ page, measureNumber, rect }) => ({ page, measureNumber, rect })),
+    regions: map.regions.map(serializeMeasureRegion),
     measureNumberOffset: map.measureNumberOffset,
   });
   return measureMapFromRecord(record);
+}
+
+export interface RecognizedNotes {
+  jobId: string;
+  musicXml: string;
+  trimMeasureOverruns?: boolean;
+  reviewMessages?: string[];
+}
+
+export function getRecognizedNotesStatus(
+  client: ApiClient,
+  scoreId: string,
+): Promise<{ draftJobId: string | null; approvedJobId: string | null }> {
+  return client.get(`/scores/${segment(scoreId)}/accompaniment/status`);
+}
+
+export function getRecognizedNotes(
+  client: ApiClient,
+  scoreId: string,
+  draftId?: string,
+  trimMeasureOverruns = false,
+): Promise<RecognizedNotes | null> {
+  const query = new URLSearchParams();
+  if (draftId) {
+    query.set('draftJobId', draftId);
+    if (trimMeasureOverruns) query.set('trimMeasureOverruns', 'true');
+  }
+  return client.get(
+    `/scores/${segment(scoreId)}/accompaniment${query.size ? '?' + query.toString() : ''}`,
+  );
+}
+
+export function approveRecognizedNotes(
+  client: ApiClient,
+  scoreId: string,
+  draftJobId: string | null,
+  expectedApprovedJobId: string | null,
+  trimMeasureOverruns = false,
+): Promise<void> {
+  return client.put(`/scores/${segment(scoreId)}/accompaniment`, {
+    draftJobId,
+    expectedApprovedJobId,
+    ...(trimMeasureOverruns ? { trimMeasureOverruns } : {}),
+  });
 }
 
 export async function createOmrDraft(

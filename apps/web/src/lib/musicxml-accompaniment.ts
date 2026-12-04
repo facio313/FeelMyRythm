@@ -1,0 +1,291 @@
+import {
+  alignPartwiseMeasures,
+  maxMusicXmlParts,
+  maxMusicXmlMeasureSlots,
+} from './musicxml-measure-alignment';
+import { children, childText, firstChild, parseScoreDocument } from './musicxml-elements';
+
+export interface MusicXmlNote {
+  /** Sounding MIDI pitch, including the active transposition. */
+  midi: number;
+  /** Quarter notes from the actual beginning of this visit to the written measure. */
+  onsetQuarters: number;
+  durationQuarters: number;
+  voice: string;
+  staff: string;
+  tieStart: boolean;
+  tieStop: boolean;
+}
+export interface MusicXmlMeasure {
+  notes: MusicXmlNote[];
+  /** Maximum extent of written notes, rests and forwards (no full-bar padding). */
+  durationQuarters: number;
+}
+export interface MusicXmlPart {
+  id: string;
+  name: string;
+  measures: MusicXmlMeasure[];
+}
+export interface MusicXmlAccompaniment {
+  parts: MusicXmlPart[];
+  warnings: string[];
+}
+
+const maxXmlCharacters = 8 * 1024 * 1024;
+const maxMarkupTokens = 400_000;
+const maxNotes = 100_000;
+const maxMeasureQuarters = 1024;
+const epsilon = 1e-9;
+const semitones = new Map(Object.entries({ C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }));
+
+interface PartState {
+  divisions: number | undefined;
+  transpose: number;
+  staffTranspose: Map<string, number>;
+}
+
+function numeric(text: string | undefined): number {
+  return text && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN;
+}
+
+function updateAttributes(attributes: Element, state: PartState, warnings: Set<string>) {
+  for (const transpose of children(attributes, 'transpose')) {
+    const offset =
+      numeric(childText(transpose, 'chromatic')) +
+      12 * numeric(childText(transpose, 'octave-change') ?? '0');
+    if (!Number.isFinite(offset)) throw new Error('MusicXML 조옮김 값을 확인해 주세요.');
+    const staff = transpose.getAttribute('number');
+    if (staff) state.staffTranspose.set(staff, offset);
+    else {
+      state.transpose = offset;
+      state.staffTranspose.clear();
+    }
+    if (firstChild(transpose, 'double')) warnings.add('옥타브 중복 연주는 기본 음으로 재생합니다.');
+  }
+}
+
+function pitchOf(note: Element, transpose: number, warnings: Set<string>): number | undefined {
+  if (firstChild(note, 'rest')) return undefined;
+  if (firstChild(note, 'cue')) {
+    warnings.add('다른 파트의 진입을 알려 주는 큐 음표는 반주에서 생략합니다.');
+    return undefined;
+  }
+  const pitch = firstChild(note, 'pitch');
+  if (!pitch) {
+    warnings.add('음높이가 정해지지 않은 타악기 소리는 반주에서 생략합니다.');
+    return undefined;
+  }
+  const step = semitones.get(childText(pitch, 'step') ?? '');
+  const octave = numeric(childText(pitch, 'octave'));
+  const alter = numeric(childText(pitch, 'alter') ?? '0');
+  const midi = (octave + 1) * 12 + (step ?? NaN) + alter + transpose;
+  if (!Number.isInteger(octave) || !Number.isInteger(midi) || midi < 0 || midi > 127) {
+    warnings.add('반음보다 작은 음정이나 지원 음역 밖의 음은 반주에서 생략합니다.');
+    return undefined;
+  }
+  return midi;
+}
+
+/** Walk MusicXML's single document cursor, including writes by parallel voices. */
+export function scanMeasureRhythm(
+  measure: Element,
+  state: { divisions: number | undefined },
+  onEvent?: (element: Element, onset: number, duration: number) => void,
+): number {
+  let cursor = 0;
+  let furthest = 0;
+  let chordBase: { onset: number; duration: number } | undefined;
+  for (const event of children(measure)) {
+    const kind = event.localName;
+    if (kind === 'attributes') {
+      const divisions = childText(event, 'divisions');
+      if (divisions !== undefined) {
+        const value = numeric(divisions);
+        if (!Number.isFinite(value) || value <= 0)
+          throw new Error('MusicXML divisions 값을 확인해 주세요.');
+        state.divisions = value;
+      }
+      onEvent?.(event, cursor, 0);
+      continue;
+    }
+    if (kind !== 'note' && kind !== 'forward' && kind !== 'backup') continue;
+    if (kind === 'note' && firstChild(event, 'grace')) {
+      chordBase = undefined;
+      onEvent?.(event, cursor, 0);
+      continue;
+    }
+    const duration = numeric(childText(event, 'duration')) / (state.divisions ?? NaN);
+    if (!Number.isFinite(duration) || duration <= 0 || duration > maxMeasureQuarters) {
+      throw new Error('악보의 divisions와 음표·쉼표 길이를 확인해 주세요.');
+    }
+    if (kind === 'backup' || kind === 'forward') {
+      cursor += kind === 'backup' ? -duration : duration;
+      if (cursor < -epsilon) throw new Error('성부의 시작이 마디 경계보다 앞섭니다.');
+      cursor = Math.max(0, cursor);
+      chordBase = undefined;
+    } else if (firstChild(event, 'chord')) {
+      if (!chordBase || duration > chordBase.duration + epsilon) {
+        throw new Error('화음의 기준 음과 길이를 확인해 주세요.');
+      }
+      onEvent?.(event, chordBase.onset, duration);
+    } else {
+      chordBase = { onset: cursor, duration };
+      onEvent?.(event, cursor, duration);
+      cursor += duration;
+    }
+    furthest = Math.max(furthest, cursor);
+    if (furthest > maxMeasureQuarters)
+      throw new Error('한 마디의 길이가 반주 지원 범위를 초과했습니다.');
+  }
+  return furthest;
+}
+
+interface ParseBudget {
+  measureCount: number;
+  noteCount: number;
+}
+
+function parseMeasure(
+  measure: Element | undefined,
+  state: PartState,
+  budget: ParseBudget,
+  warnings: Set<string>,
+  useOmrReleases: boolean,
+): MusicXmlMeasure {
+  if (++budget.measureCount > maxMusicXmlMeasureSlots)
+    throw new Error('반주로 읽을 수 있는 전체 마디 수를 초과했습니다.');
+  const notes: MusicXmlNote[] = [];
+  if (!measure) return { notes, durationQuarters: 0 };
+  const furthest = scanMeasureRhythm(measure, state, (event, onset, duration) => {
+    if (event.localName === 'attributes') {
+      updateAttributes(event, state, warnings);
+      return;
+    }
+    if (++budget.noteCount > maxNotes)
+      throw new Error('반주로 읽을 수 있는 전체 음표 수를 초과했습니다.');
+    if (duration === 0) {
+      warnings.add('길이가 지정되지 않은 꾸밈음은 반주에서 생략합니다.');
+      return;
+    }
+    const voice = childText(event, 'voice') ?? '1';
+    const staff = childText(event, 'staff') ?? '1';
+    const midi = pitchOf(event, state.staffTranspose.get(staff) ?? state.transpose, warnings);
+    if (midi === undefined) return;
+    let tieStart = false;
+    let tieStop = false;
+    for (const tie of children(event, 'tie')) {
+      if (tie.hasAttribute('time-only')) {
+        warnings.add('특정 반복 회차에만 적용되는 붙임줄은 음을 나누어 재생합니다.');
+        continue;
+      }
+      if (tie.getAttribute('type') === 'start') tieStart = true;
+      if (tie.getAttribute('type') === 'stop') tieStop = true;
+    }
+    let soundingDuration = duration;
+    if (useOmrReleases && event.hasAttribute('release')) {
+      const release = numeric(event.getAttribute('release') ?? undefined);
+      soundingDuration += release / (state.divisions ?? NaN);
+      if (tieStart || !Number.isFinite(soundingDuration) || soundingDuration <= 0)
+        throw new Error('인식 반주의 음 종료 시점과 붙임줄을 확인해 주세요.');
+    }
+    notes.push({
+      midi,
+      onsetQuarters: onset,
+      durationQuarters: soundingDuration,
+      voice,
+      staff,
+      tieStart,
+      tieStop,
+    });
+  });
+  // Voice 2 may appear last in the XML even when its first note starts at time zero.
+  notes.sort((a, b) => a.onsetQuarters - b.onsetQuarters);
+  return { notes, durationQuarters: furthest };
+}
+
+function partId(element: Element): string {
+  const id = element.getAttribute('id')?.trim();
+  if (!id) throw new Error('파트 식별자가 없는 MusicXML 악보입니다.');
+  return id;
+}
+
+/** readMusicXml normalizes MXL to the same score string used for uncompressed input. */
+export function parseMusicXmlAccompaniment(
+  xml: string,
+  { useOmrReleases = false }: { useOmrReleases?: boolean } = {},
+): MusicXmlAccompaniment {
+  if (xml.length > maxXmlCharacters)
+    throw new Error('MusicXML 반주 분석 크기 제한을 초과했습니다.');
+  let tokens = 0;
+  for (let at = xml.indexOf('<'); at !== -1; at = xml.indexOf('<', at + 1)) {
+    if (++tokens > maxMarkupTokens)
+      throw new Error('MusicXML 반주 분석 복잡도 제한을 초과했습니다.');
+  }
+  const root = parseScoreDocument(xml);
+  const warnings = new Set<string>();
+  alignPartwiseMeasures(root, (message) => warnings.add(message));
+  const parts = new Map<string, MusicXmlPart>();
+  const states = new Map<string, PartState>();
+  const budget = { measureCount: 0, noteCount: 0 };
+  const list = firstChild(root, 'part-list');
+  function addPart(id: string, name: string) {
+    if (parts.has(id)) throw new Error('MusicXML 파트 식별자가 중복되었습니다.');
+    if (parts.size >= maxMusicXmlParts)
+      throw new Error('반주로 읽을 수 있는 파트 수를 초과했습니다.');
+    parts.set(id, { id, name, measures: [] });
+    states.set(id, { divisions: undefined, transpose: 0, staffTranspose: new Map() });
+  }
+  if (list) {
+    for (const entry of children(list, 'score-part')) {
+      const id = partId(entry);
+      addPart(id, childText(entry, 'part-name') || id);
+    }
+  }
+  if (root.localName === 'score-timewise') {
+    if (!parts.size) throw new Error('마디별 MusicXML에 파트 목록이 필요합니다.');
+    for (const measure of children(root, 'measure')) {
+      const atMeasure = new Map<string, Element>();
+      for (const content of children(measure, 'part')) {
+        const id = partId(content);
+        if (!parts.has(id) || atMeasure.has(id))
+          throw new Error('마디 안의 파트 식별자를 확인해 주세요.');
+        atMeasure.set(id, content);
+      }
+      for (const part of parts.values()) {
+        const content = atMeasure.get(part.id);
+        if (!content) warnings.add('일부 마디에 없는 파트는 해당 마디에서 쉽니다.');
+        part.measures.push(
+          parseMeasure(content, states.get(part.id)!, budget, warnings, useOmrReleases),
+        );
+      }
+    }
+  } else {
+    const seen = new Set<string>();
+    let expectedMeasures: number | undefined;
+    for (const content of children(root, 'part')) {
+      const id = partId(content);
+      if (seen.has(id)) throw new Error('MusicXML 파트 식별자가 중복되었습니다.');
+      seen.add(id);
+      if (!parts.has(id)) addPart(id, id);
+      const part = parts.get(id)!;
+      for (const measure of children(content, 'measure')) {
+        part.measures.push(
+          parseMeasure(measure, states.get(id)!, budget, warnings, useOmrReleases),
+        );
+      }
+      expectedMeasures ??= part.measures.length;
+      if (part.measures.length !== expectedMeasures) {
+        warnings.add('첫 파트와 마디 수가 다른 파트는 위치를 맞출 수 없어 반주에서 제외했습니다.');
+        parts.delete(id);
+      }
+    }
+    for (const id of parts.keys()) {
+      if (!seen.has(id)) {
+        warnings.add('악보 내용이 없는 파트는 반주에서 제외했습니다.');
+        parts.delete(id);
+      }
+    }
+  }
+  if (!budget.measureCount) throw new Error('MusicXML 반주에서 마디를 찾지 못했습니다.');
+  return { parts: [...parts.values()], warnings: [...warnings] };
+}

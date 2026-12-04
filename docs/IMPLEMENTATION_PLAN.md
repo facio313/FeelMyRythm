@@ -99,9 +99,9 @@ graph LR
 
 | 작업 | 내용 |
 |---|---|
-| 서버 WS | FastAPI WebSocket 엔드포인트: Redis 공유 방 상태·presence TTL·분산 lock·pub/sub fan-out, `TransportState`, PING/PONG 권위 상태 복구 — uvloop, 수신 즉시 타임스탬프 기록 (§6.2–6.3) |
-| core: 시계동기 | min-RTT 필터 offset 추정기 + 드리프트 평활 — **순수 함수로 작성, 시뮬레이션 단위 테스트** (지연 분포를 주입해 오차 검증) |
-| 클라: 변환 체인 | serverTime → performance.now() → audioCtx time 매핑 유지 |
+| 서버 WS | FastAPI WebSocket 엔드포인트: Redis 공유 방 상태·presence TTL·분산 lock·pub/sub fan-out, `TransportState`, PING/PONG 권위 상태 복구. `?clock=4` 연결에는 서버 수신·송신 시각을 제공하고 기존 연결에는 수신 시각만 제공 (§6.2–6.3) |
+| core: 시계동기 | 서버 처리 시간을 제외한 최소 RTT 표본으로 초기화하고 이후 10초씩 재측정. 최근 유효 RTT 8개로 회선 변화를 반영하고 시계 차이를 평활. 대칭·비대칭 경로와 서버 지연을 주입해 계산 검증 |
+| 클라: 변환 체인 | 서버 시각을 단조 시각으로 바꾼다. 수동 보정이 없는 웹 기기는 최근 출력 프레임의 대응 시각을 쓰고, 저장한 보정값이나 출력 프레임을 지원하지 않는 환경은 엔진의 지연 추정으로 예약한다. |
 | 세션 UX | 방 개설/입장, 참가자별 준비/대기·준비 인원수, 리더 재생 설정. 사용자 준비/시작 클릭에서 `prepareAudio()`를 기다린 뒤 명령을 보냄. 작은 화면은 박·준비·시작/정지를 일반 흐름에 먼저 두고 목록은 sheet, RTT·revision은 접는 정보로 제공. ready/start/stop은 acknowledgment/5초 timeout 전까지 잠그며 초대는 공개 URL과 clipboard fallback 제공 (§6.4) |
 | 캘리브레이션 | 탭 기반 기기 오프셋 측정 화면 + 기기·출력장치별 저장 (§6.5), 블루투스 경고 |
 | 복원력 | 늦은 합류·재접속 시 다음 마디 경계 합류, WS 재연결. 미준비 참가자는 `소리 켜고 합류`로 오디오를 준비. 미준비 상태는 합류 대기, 예약 뒤 첫 오디오 전은 시작 대기로 표시 |
@@ -145,7 +145,7 @@ graph LR
 | 작업 | 내용 |
 |---|---|
 | 검출 | AudioWorklet + MPM/YIN (§10), 안정화 필터 |
-| UI | 음이름 + 센트 바늘, A4 기준음 프리셋 (440/442/443/415) |
+| UI | 자동 음이름 또는 고정한 개방현·A4, 조정 방향과 센트 바늘, A4 기준음 프리셋 (415/430/440/442/443). 무음에는 바늘을 숨김 |
 
 **DoD**: 기준 사인파 220–1760Hz에서 ±2센트 내 표시, 실악기(현·관) 청감 검증.
 
@@ -187,6 +187,10 @@ graph LR
 | 런타임 이미지 | tag+digest로 고정한 base로 ARM64 image를 빌드한 뒤 exact publish tag의 server default CMD/Alembic/health/non-root/read-only 경계와 nginx config/SPA/header/API proxy를 실제 container로 smoke |
 | SSO·provider 운영 계약 | SSO session 재사용·거부 후 재교환·오류 차단 UI와 local form 비노출을 단위 테스트한다. preflight는 인증, SMTP, storage, mobile association을 독립 조건으로 판정하고 runtime image의 현재 운영 안내 문구를 확인한다. |
 
+### 2026-12-03 연습 기능 진행
+
+단독 악보의 파트 반주와 박 안내, 로컬 PDF·MusicXML 연결, 이름 붙인 연습 버전, 원격 템포맵 비교·선택 합주를 개발했다. OMR을 켠 로컬 서버에서 리더가 인식 음표를 승인한 뒤 멤버가 원본 PDF에서 재생하는 흐름을 확인했다. 실제 기기의 조율·소리 지연 평가는 별도 단계다. [진행 및 재개 지점](ai/CURRENT.md)
+
 ## 5. 리스크 관리 (검증 시점을 앞당긴 것들)
 
 | 리스크 | 영향 | 대응·검증 시점 |
@@ -200,3 +204,7 @@ graph LR
 ### 패드·데스크톱 전용 배치
 
 메트로놈의 재생 카드와 상시 설정 패널, 글자 재생 버튼·미세 템포 조절, 넓은 연습 작성란/기록 두 열, 설정의 두 열과 적정 폭 입력을 구현한다. 폰 배치 보존과 폭·높이 경계, 설정 창을 연 채 resize한 뒤 초점 복귀, 재생 중 시작 마디 잠금, 가로 넘침·44/48px 대상·테마·글자 확대를 검증 완료 조건으로 둔다. 관련 코드는 `MetronomePage`, `PracticePage`, `SettingsPage`, `AppShell`, `index.css`이고 회귀는 `MetronomePage.test.tsx`와 `responsive.spec.ts`에 둔다.
+
+프로젝트 악보별 공유 연습 버전과 독립 악보의 25~100% 속도를 추가했다. 개인·그룹 버전에 선택한 속도를 보존한다. 리더의 저장·삭제, 구성원의 정확한 템포 버전 재열기, 마디 맵 복사, 승인 반주 보존·해제 계약과 검증 위치는 [기능 목록](FEATURES.md)과 [통합 검사](../apps/server/tests/test_shared_practice_versions.py)에 기록한다.
+
+개인·프로젝트 PDF에 저장한 앱 필기를 외부에서 열 수 있는 PDF 사본으로 내보내는 기능을 추가했다. 회전과 잘라낸 영역이 다른 여러 페이지의 색상·좌표·비공개 범위를 [브라우저 회귀 검사](../e2e/annotated-pdf.spec.ts)로 검증한다.

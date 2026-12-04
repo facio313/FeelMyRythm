@@ -96,6 +96,13 @@ describe('PDF document lifetime', () => {
     });
     await waitFor(() => expect(page.render).toHaveBeenCalledTimes(4));
     expect(view.container.querySelector('canvas')?.width).toBe(400);
+    act(() => {
+      width = 2400;
+      resize();
+    });
+    await waitFor(() => expect(view.container.querySelector('canvas')?.style.width).toBe('2400px'));
+    expect(view.container.querySelector('canvas')?.style.height).toBe('3200px');
+    expect(view.container.querySelector('canvas')?.width).toBe(1500);
     expect(file.read).toHaveBeenCalledTimes(1);
     expect(getDocument).toHaveBeenCalledTimes(1);
     expect(destroy).not.toHaveBeenCalled();

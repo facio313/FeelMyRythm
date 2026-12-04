@@ -1,5 +1,8 @@
 import { AudioEnvironmentError, assertFiniteNumber } from './errors.js';
-import { createBrowserAudioContext } from './webAudioEngine.js';
+import { closeBrowserAudioContext, createBrowserAudioContext } from './webAudioEngine.js';
+
+const DEFAULT_YIN_THRESHOLD = 0.15;
+const SEMITONE_RATIO = 2 ** (1 / 12);
 
 export const TUNER_MIN_WINDOW_SIZE = 2048;
 export const TUNER_MAX_WINDOW_SIZE = 4096;
@@ -41,12 +44,12 @@ export function detectPitch(
   assertFiniteNumber(sampleRate, 'sampleRate');
   if (sampleRate <= 0) throw new RangeError('sampleRate must be greater than zero');
 
-  const minFrequency = positive(options.minFrequency ?? 50, 'minFrequency');
+  const minFrequency = positive(options.minFrequency ?? 27, 'minFrequency');
   const maxFrequency = positive(options.maxFrequency ?? 2_000, 'maxFrequency');
   if (maxFrequency <= minFrequency) {
     throw new RangeError('maxFrequency must be greater than minFrequency');
   }
-  const threshold = inOpenUnitInterval(options.threshold ?? 0.15, 'threshold');
+  const threshold = inOpenUnitInterval(options.threshold ?? DEFAULT_YIN_THRESHOLD, 'threshold');
   const silenceRms = nonNegative(options.silenceRms ?? 0.01, 'silenceRms');
 
   let sumSquares = 0;
@@ -54,56 +57,37 @@ export function detectPitch(
   const rms = Math.sqrt(sumSquares / samples.length);
   if (rms < silenceRms) return null;
 
-  const minimumTau = Math.max(2, Math.floor(sampleRate / maxFrequency));
-  const maximumTau = Math.min(
-    Math.floor(sampleRate / minFrequency),
-    Math.floor(samples.length / 2),
-  );
-  if (minimumTau >= maximumTau) return null;
-
+  // Use the same number of sample pairs at every lag. Keep one neighbor on
+  // either side of a candidate so an unfinished trough cannot become a pitch.
+  const comparisonLength = Math.floor(samples.length / 2);
+  const maximumTau = Math.min(Math.ceil(sampleRate / minFrequency) + 1, comparisonLength);
   const difference = new Float64Array(maximumTau + 1);
+  const normalized = new Float64Array(maximumTau + 1);
+  normalized[0] = 1;
+  let runningSum = 0;
+  let selectedTau = -1;
   for (let tau = 1; tau <= maximumTau; tau += 1) {
     let total = 0;
-    const limit = samples.length - tau;
-    for (let index = 0; index < limit; index += 1) {
+    for (let index = 0; index < comparisonLength; index += 1) {
       const delta = samples[index]! - samples[index + tau]!;
       total += delta * delta;
     }
     difference[tau] = total;
-  }
+    runningSum += total;
+    normalized[tau] = runningSum === 0 ? 1 : (total * tau) / runningSum;
 
-  const normalized = new Float64Array(maximumTau + 1);
-  normalized[0] = 1;
-  let runningSum = 0;
-  for (let tau = 1; tau <= maximumTau; tau += 1) {
-    runningSum += difference[tau]!;
-    normalized[tau] = runningSum === 0 ? 1 : (difference[tau]! * tau) / runningSum;
+    const candidate = tau - 1;
+    if (candidate < 2) continue;
+    const value = normalized[candidate]!;
+    if (value >= normalized[candidate - 1]! || value > normalized[tau]!) continue;
+    if (selectedTau < 0 || value < normalized[selectedTau]!) selectedTau = candidate;
+    if (value < threshold) break;
   }
+  if (selectedTau < 0 || normalized[selectedTau]! > Math.max(0.25, threshold * 1.5)) return null;
 
-  let selectedTau = -1;
-  for (let tau = minimumTau; tau <= maximumTau; tau += 1) {
-    if (normalized[tau]! >= threshold) continue;
-    selectedTau = tau;
-    while (
-      selectedTau + 1 <= maximumTau &&
-      normalized[selectedTau + 1]! < normalized[selectedTau]!
-    ) {
-      selectedTau += 1;
-    }
-    break;
-  }
-  if (selectedTau < 0) {
-    let bestValue = Number.POSITIVE_INFINITY;
-    for (let tau = minimumTau; tau <= maximumTau; tau += 1) {
-      if (normalized[tau]! < bestValue) {
-        bestValue = normalized[tau]!;
-        selectedTau = tau;
-      }
-    }
-    if (bestValue > Math.max(0.25, threshold * 1.5)) return null;
-  }
-
-  const periodSamples = interpolateMinimum(normalized, selectedTau);
+  // The YIN normalized curve selects the period. Refine it on the unnormalized
+  // difference curve to avoid biasing short periods toward higher pitches.
+  const periodSamples = interpolateMinimum(difference, selectedTau);
   const frequency = sampleRate / periodSamples;
   if (frequency < minFrequency || frequency > maxFrequency) return null;
   return {
@@ -198,6 +182,8 @@ export class TunerEngine {
   private a4: number;
   private lastReading: TunerReading | null = null;
   private consecutiveMisses = 0;
+  private inputPaused = false;
+  private candidate: { frequency: number; frames: number; weak: boolean } | null = null;
 
   constructor(options: TunerEngineOptions = {}) {
     this.windowSize = options.windowSize ?? 4096;
@@ -234,19 +220,37 @@ export class TunerEngine {
   setA4(a4: number): void {
     this.a4 = validateA4(a4);
     this.stabilizer.clear();
+    this.candidate = null;
     this.lastReading = null;
   }
 
+  /** Keep a user-authorized stream while preventing the reference speaker tone from being measured. */
+  setInputPaused(paused: boolean): void {
+    if (this.inputPaused === paused) return;
+    this.inputPaused = paused;
+    for (const track of this.stream?.getTracks() ?? []) track.enabled = !paused;
+    this.stabilizer.clear();
+    this.candidate = null;
+    this.lastReading = null;
+    this.consecutiveMisses = 0;
+    this.onReading?.(null);
+  }
+
   processFrame(samples: Float32Array, sampleRate: number): TunerReading | null {
+    if (this.inputPaused) return null;
     const detected = detectPitch(samples, sampleRate, this.detectionOptions);
     if (detected === null) {
       this.consecutiveMisses += 1;
+      this.candidate = null;
       if (this.consecutiveMisses >= 3) this.stabilizer.clear();
+    } else {
+      this.consecutiveMisses = 0;
+    }
+    if (!detected || !this.confirmPitch(detected)) {
       this.lastReading = null;
       this.onReading?.(null);
       return null;
     }
-    this.consecutiveMisses = 0;
     const stabilizedFrequency = this.stabilizer.push(detected.frequency);
     const note = frequencyToNote(stabilizedFrequency, this.a4);
     const reading: TunerReading = {
@@ -259,6 +263,28 @@ export class TunerEngine {
     this.lastReading = reading;
     this.onReading?.(reading);
     return reading;
+  }
+
+  private confirmPitch(reading: PitchDetectionResult): boolean {
+    const previous = this.stabilizer.value();
+    const weak = 1 - reading.clarity > (this.detectionOptions.threshold ?? DEFAULT_YIN_THRESHOLD);
+    if (previous === null ? !weak : withinSemitone(previous, reading.frequency)) {
+      this.candidate = null;
+      return true;
+    }
+
+    // Bow attacks and string decay can briefly move YIN to another harmonic.
+    // Mixing different registers into a median can also display a note never played.
+    if (!this.candidate || !withinSemitone(this.candidate.frequency, reading.frequency)) {
+      this.candidate = { frequency: reading.frequency, frames: 0, weak: false };
+    }
+    this.candidate.frames += 1;
+    this.candidate.weak ||= weak;
+    const required = previous === null ? 2 : this.candidate.weak ? 4 : 3;
+    if (this.candidate.frames < required) return false;
+    this.candidate = null;
+    this.stabilizer.clear();
+    return true;
   }
 
   start(): Promise<void> {
@@ -289,8 +315,7 @@ export class TunerEngine {
     const context = this.context ?? this.contextFactory();
     this.context = context;
     if (context.audioWorklet === undefined) {
-      if (this.ownsContext && context.state !== 'closed')
-        void context.close().catch(() => undefined);
+      if (this.ownsContext) void closeBrowserAudioContext(context).catch(() => undefined);
       if (this.ownsContext) this.context = null;
       throw new AudioEnvironmentError(
         'tuner-unsupported',
@@ -314,10 +339,15 @@ export class TunerEngine {
         return;
       }
       this.stream = stream;
+      if (this.inputPaused) for (const track of stream.getTracks()) track.enabled = false;
 
+      // Keep the analysis window long enough for open bass strings, including
+      // capture devices running at 88.2, 96, or 192 kHz.
+      const stride = Math.max(1, Math.ceil(context.sampleRate / 48_000));
+      const analysisRate = context.sampleRate / stride;
       const processorName = `feelmyrythm-tuner-${++tunerProcessorSequence}`;
       const sourceUrl = URL.createObjectURL(
-        new Blob([workletSource(processorName, this.windowSize, this.hopSize)], {
+        new Blob([workletSource(processorName, this.windowSize, this.hopSize, stride)], {
           type: 'application/javascript',
         }),
       );
@@ -339,7 +369,7 @@ export class TunerEngine {
       worklet.port.onmessage = (event: MessageEvent<Float32Array | ArrayBuffer>) => {
         const frame =
           event.data instanceof Float32Array ? event.data : new Float32Array(event.data);
-        this.processFrame(frame, context.sampleRate);
+        this.processFrame(frame, analysisRate);
       };
       source.connect(worklet);
       worklet.connect(silentGain);
@@ -362,11 +392,13 @@ export class TunerEngine {
 
   stop(): void {
     this.lifecycleGeneration += 1;
+    this.startPromise = null;
     this.releaseResources();
   }
 
   private releaseResources(): void {
     disconnect(this.source);
+    if (this.worklet) this.worklet.port.onmessage = null;
     disconnect(this.worklet);
     disconnect(this.silentGain);
     this.source = null;
@@ -377,14 +409,18 @@ export class TunerEngine {
     this.running = false;
     this.consecutiveMisses = 0;
     this.stabilizer.clear();
+    this.candidate = null;
     this.lastReading = null;
     const context = this.context;
     if (this.ownsContext) {
       this.context = null;
-      if (context !== null && context.state !== 'closed')
-        void context.close().catch(() => undefined);
+      if (context !== null) void closeBrowserAudioContext(context).catch(() => undefined);
     }
   }
+}
+
+function withinSemitone(left: number, right: number): boolean {
+  return Math.max(left, right) <= Math.min(left, right) * SEMITONE_RATIO;
 }
 
 function interpolateMinimum(values: Float64Array, index: number): number {
@@ -426,8 +462,59 @@ function pickDetectionOptions(options: TunerEngineOptions): PitchDetectionOption
   return result;
 }
 
-function workletSource(processorName: string, windowSize: number, hopSize: number): string {
-  return `class FrameCollector extends AudioWorkletProcessor{constructor(){super();this.ring=new Float32Array(${windowSize});this.write=0;this.filled=0;this.since=0;}process(inputs,outputs){const input=inputs[0]&&inputs[0][0];const output=outputs[0]&&outputs[0][0];if(output)output.fill(0);if(!input)return true;for(let i=0;i<input.length;i++){this.ring[this.write]=input[i];this.write=(this.write+1)%${windowSize};this.filled=Math.min(${windowSize},this.filled+1);this.since++;if(this.filled===${windowSize}&&this.since>=${hopSize}){const frame=new Float32Array(${windowSize});for(let j=0;j<${windowSize};j++)frame[j]=this.ring[(this.write+j)%${windowSize}];this.port.postMessage(frame,[frame.buffer]);this.since=0;}}return true;}}registerProcessor(${JSON.stringify(processorName)},FrameCollector);`;
+function workletSource(
+  processorName: string,
+  windowSize: number,
+  hopSize: number,
+  stride: number,
+): string {
+  return `
+    class FrameCollector extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.ring = new Float32Array(${windowSize});
+        this.write = 0;
+        this.filled = 0;
+        this.since = 0;
+        this.recent = new Float32Array(${stride});
+        this.phase = 0;
+        this.sum = 0;
+        this.blockSum = 0;
+      }
+      process(inputs, outputs) {
+        const input = inputs[0]?.[0];
+        outputs[0]?.[0]?.fill(0);
+        if (!input) return true;
+        for (let i = 0; i < input.length; i++) {
+          let sample = input[i];
+          if (${stride} > 1) {
+            // Two cascaded moving averages suppress frequencies folding back
+            // near the pitch range when retaining every Nth sample.
+            this.sum += sample - this.recent[this.phase];
+            this.recent[this.phase] = sample;
+            this.blockSum += this.sum;
+            if (++this.phase < ${stride}) continue;
+            sample = this.blockSum / ${stride * stride};
+            this.phase = 0;
+            this.blockSum = 0;
+          }
+          this.ring[this.write] = sample;
+          this.write = (this.write + 1) % this.ring.length;
+          this.filled = Math.min(this.ring.length, this.filled + 1);
+          this.since++;
+          if (this.filled === this.ring.length && this.since >= ${hopSize}) {
+            const frame = new Float32Array(this.ring.length);
+            frame.set(this.ring.subarray(this.write));
+            frame.set(this.ring.subarray(0, this.write), this.ring.length - this.write);
+            this.port.postMessage(frame, [frame.buffer]);
+            this.since = 0;
+          }
+        }
+        return true;
+      }
+    }
+    registerProcessor(${JSON.stringify(processorName)}, FrameCollector);
+  `;
 }
 
 function disconnect(node: AudioNode | null): void {

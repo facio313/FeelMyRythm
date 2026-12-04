@@ -3,8 +3,11 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
+
+from app.rooms import Participant, Room
 
 from .conftest import auth, tempo_map
 
@@ -39,7 +42,7 @@ def _join(
 
 
 def test_websocket_clock_transport_permissions_roster_revision_and_late_join(
-    client: TestClient, ensemble: dict[str, Any]
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repertoire_id = ensemble["repertoire"]["id"]
     leader_token = ensemble["leader"]["accessToken"]
@@ -58,7 +61,7 @@ def test_websocket_clock_transport_permissions_roster_revision_and_late_join(
     assert room_response.status_code == 201, room_response.text
     room_id = room_response.json()["roomId"]
 
-    with client.websocket_connect(f"/ws/rooms/{room_id}") as member_ws:
+    with client.websocket_connect(f"/ws/rooms/{room_id}?clock=4") as member_ws:
         member_transport = _join(member_ws, room_id, member_token, bluetooth=True)
         assert member_transport["payload"]["tempoMapRevision"] == 1
         assert member_transport["payload"]["status"] == "idle"
@@ -72,12 +75,31 @@ def test_websocket_clock_transport_permissions_roster_revision_and_late_join(
                 "Member",
             }
 
-            before_ping = time.time_ns()
-            member_ws.send_json({"type": "PING", "requestId": "ping-1", "payload": {"t0": 123456}})
-            pong = _recv_until(member_ws, "PONG")
+            room_manager = client.app.state.rooms
+            synchronize = room_manager.synchronize_participant
+            checks: list[int] = []
+
+            async def record_membership_check(room: Room, participant: Participant) -> None:
+                checks.append(time.time_ns())
+                await synchronize(room, participant)
+                checks.append(time.time_ns())
+
+            with monkeypatch.context() as patch:
+                patch.setattr(room_manager, "synchronize_participant", record_membership_check)
+                before_ping = time.time_ns()
+                member_ws.send_json({"type": "PING", "requestId": "ping-1", "payload": {"t0": 123456}})
+                pong = _recv_until(member_ws, "PONG")
             assert pong["requestId"] == "ping-1"
             assert pong["payload"]["t0"] == 123456
-            assert pong["payload"]["serverReceiveTimeNs"] >= before_ping
+            check_start, check_end = checks
+            assert before_ping <= pong["payload"]["serverReceiveTimeNs"] <= check_start
+            assert check_start < check_end <= pong["payload"]["serverSendTimeNs"] <= time.time_ns()
+
+            leader_ws.send_json({"type": "PING", "payload": {"t0": 20}})
+            legacy_pong = _recv_until(leader_ws, "PONG")["payload"]
+            assert set(legacy_pong) == {"t0", "serverReceiveTimeNs"}
+            assert legacy_pong["t0"] == 20
+            _recv_until(leader_ws, "TRANSPORT")
 
             member_ws.send_json({"type": "READY", "payload": {"ready": True}, "requestId": "ready-1"})
             roster = _recv_until(member_ws, "ROOM_ROSTER")
@@ -208,8 +230,9 @@ def test_websocket_rejects_nonmember_and_room_ttl_expires(
     assert client.get(f"/api/rooms/{room_id}", headers=leader_headers).status_code == 404
 
 
+@pytest.mark.parametrize(("message_type", "payload"), [("READY", {"ready": True}), ("PING", {"t0": 42})])
 def test_websocket_rechecks_transport_role_after_demotion(
-    client: TestClient, ensemble: dict[str, Any]
+    client: TestClient, ensemble: dict[str, Any], message_type: str, payload: dict[str, Any]
 ) -> None:
     repertoire_id = ensemble["repertoire"]["id"]
     leader = ensemble["leader"]
@@ -229,7 +252,7 @@ def test_websocket_rechecks_transport_role_after_demotion(
         json={"repertoireId": repertoire_id},
     ).json()["roomId"]
 
-    with client.websocket_connect(f"/ws/rooms/{room_id}") as socket:
+    with client.websocket_connect(f"/ws/rooms/{room_id}?clock=4") as socket:
         _join(socket, room_id, leader["accessToken"])
         demoted = client.patch(
             f"/api/groups/{group_id}/members/{leader['user']['id']}",
@@ -255,7 +278,8 @@ def test_websocket_rechecks_transport_role_after_demotion(
             headers=auth(owner["accessToken"]),
         )
         assert removed.status_code == 204
-        socket.send_json({"type": "READY", "requestId": "removed-member", "payload": {"ready": True}})
-        unauthorized = _recv_until(socket, "ERROR")
+        socket.send_json({"type": message_type, "requestId": "removed-member", "payload": payload})
+        unauthorized = socket.receive_json()
+        assert unauthorized["type"] == "ERROR"
         assert unauthorized["requestId"] == "removed-member"
         assert unauthorized["payload"]["code"] == "UNAUTHORIZED"

@@ -1654,6 +1654,18 @@ button.temporary-operations-trigger {
   stroke: var(--accent);
   stroke-width: 0.003;
 }
+.measure-region[data-browsed='true'] {
+  stroke: #145b82;
+  stroke-dasharray: 5px 3px;
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+}
+.score-beat-guide {
+  stroke: #145b82;
+  stroke-width: 4px;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
 .measure-region--omr-draft {
   fill: rgb(106 165 221 / 16%);
   stroke: var(--info);
@@ -2024,6 +2036,13 @@ button.temporary-operations-trigger {
   min-height: var(--fmr-touch-target, 44px);
   padding-block: 12px;
 }
+.session-score-actions {
+  grid-column: 1 / -1;
+  text-align: center;
+}
+.session-score-actions:empty {
+  display: none;
+}
 .session-page--score .session-visualizer {
   height: 80px;
 }
@@ -2106,6 +2125,76 @@ button.temporary-operations-trigger {
 .score-playback__visualizer canvas {
   height: 100%;
   min-height: 0;
+}
+.score-accompaniment {
+  min-width: 0;
+}
+.score-accompaniment summary {
+  cursor: pointer;
+  min-height: var(--fmr-touch-target, 44px);
+  align-content: center;
+}
+.score-accompaniment fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  min-width: 0;
+}
+.score-accompaniment label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: var(--fmr-touch-target, 44px);
+  overflow-wrap: anywhere;
+}
+.practice-library__form,
+.practice-library__filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 12px;
+  align-items: end;
+  margin-block: 12px;
+}
+.practice-library .fmr-field {
+  display: grid;
+  align-items: start;
+}
+.practice-library__check {
+  align-self: center;
+}
+.practice-library__versions {
+  list-style: none;
+  padding: 0;
+}
+.practice-library__versions li,
+.practice-library__active {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+}
+.practice-library__versions li > div {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.practice-library__versions li span {
+  display: block;
+}
+.score-accompaniment fieldset p {
+  flex-basis: 100%;
+}
+
+.score-practice-speed > div,
+.score-practice-speed label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.score-practice-speed input {
+  max-width: 100%;
+  min-height: var(--fmr-touch-target, 44px);
 }
 .score-tempo-link summary {
   cursor: pointer;
@@ -2678,8 +2767,8 @@ button.temporary-operations-trigger {
   width: 2px;
   height: 78px;
   background: var(--accent);
-  transform-origin: bottom center;
-  transition: transform 80ms linear;
+  transform: translateX(-50%);
+  transition: left 80ms linear;
 }
 .tuner-needle--in-tune {
   background: var(--success);
@@ -2698,6 +2787,41 @@ button.temporary-operations-trigger {
 }
 .tuner-mic-button {
   min-width: 180px;
+}
+.tuner-target-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 16px;
+}
+.tuner-target-card label {
+  font-weight: 600;
+}
+.tuner-target-card select {
+  width: auto;
+  max-width: 100%;
+}
+.tuner-reference-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.tuner-reference-control small {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.tuner-signal {
+  margin-top: 16px;
+  color: var(--text-secondary);
+}
+.tuner-signal summary {
+  width: fit-content;
+  min-height: var(--fmr-touch-target, 44px);
+  align-content: center;
+  cursor: pointer;
 }
 .concert-a-card {
   display: flex;
@@ -3149,6 +3273,10 @@ input[type='range']::-webkit-slider-thumb {
 
   .score-layout {
     position: relative;
+  }
+
+  .score-page:not(.score-page--embedded) .score-layout {
+    padding-bottom: calc(var(--fmr-touch-target, 44px) + 2rem + 8px);
   }
 
   .score-toolbar {
@@ -5784,4 +5912,16 @@ input[type='range']::-webkit-slider-thumb {
 
 .metronome-title:focus {
   outline: none;
+}
+
+.score-measure-index form,
+.score-measure-index form label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.score-measure-index input {
+  width: 6em;
+  min-height: var(--fmr-touch-target, 44px);
 }

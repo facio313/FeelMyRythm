@@ -4,10 +4,14 @@ import io
 import math
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass, replace
 from typing import Any
 
 from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
+
+from .musicxml_alignment import written_measure_axis
 
 DEFAULT_QUARTER_BPM = 100.0
 MAX_REPEAT_TIMES = 1_000
@@ -138,27 +142,49 @@ def _warn(warnings: list[str], message: str) -> None:
         warnings.append(message)
 
 
+def _read_mxl_entry(archive: zipfile.ZipFile, entry: zipfile.ZipInfo, limit: int) -> bytes:
+    if entry.file_size > limit or (entry.compress_size == 0 and entry.file_size > 0):
+        raise ValueError("unsafe MXL entry")
+    if entry.compress_size and entry.file_size / entry.compress_size > 100:
+        raise ValueError("MXL compression ratio is too high")
+    return archive.read(entry)
+
+
 def _extract_xml(content: bytes, filename: str, max_bytes: int) -> bytes:
     if len(content) > max_bytes:
         raise ValueError("MusicXML file exceeds upload limit")
-    if filename.casefold().endswith(".mxl"):
+    name = filename.casefold()
+    if not (name.endswith(".mxl") or (name.endswith(".musicmxl") and content.startswith(b"PK\x03\x04"))):
+        return content
+
+    try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            candidates = [
-                item
-                for item in archive.infolist()
-                if not item.is_dir()
-                and not item.filename.startswith("META-INF/")
-                and item.filename.casefold().endswith((".xml", ".musicxml"))
-            ]
-            if not candidates:
-                raise ValueError("MXL archive does not contain MusicXML")
-            entry = candidates[0]
-            if entry.file_size > max_bytes or (entry.compress_size == 0 and entry.file_size > 0):
-                raise ValueError("unsafe MXL entry")
-            if entry.compress_size and entry.file_size / entry.compress_size > 100:
-                raise ValueError("MXL compression ratio is too high")
-            return archive.read(entry)
-    return content
+            names = archive.namelist()
+            if len(names) > 2048 or len(names) != len(set(names)):
+                raise ValueError("too many or duplicate MXL entries")
+            if "META-INF/container.xml" in names:
+                manifest = _read_mxl_entry(archive, archive.getinfo("META-INF/container.xml"), 64 * 1024)
+                try:
+                    root = DefusedET.fromstring(manifest)
+                except (DefusedET.ParseError, DefusedXmlException, LookupError) as exc:
+                    raise ValueError("invalid MXL container") from exc
+                rootfiles = _elements(root, "rootfile")
+                target = rootfiles[0].get("full-path") if rootfiles else None
+            else:
+                target = next(
+                    (
+                        path
+                        for path in names
+                        if not path.casefold().startswith("meta-inf/")
+                        and path.casefold().endswith((".xml", ".musicxml"))
+                    ),
+                    None,
+                )
+            if not target or target.casefold().startswith("meta-inf/") or target not in names:
+                raise ValueError("MXL archive does not contain its score")
+            return _read_mxl_entry(archive, archive.getinfo(target), max_bytes)
+    except (zipfile.BadZipFile, RuntimeError, zlib.error) as exc:
+        raise ValueError("invalid MXL archive") from exc
 
 
 def _measure_views(root: Any, warnings: list[str]) -> list[MeasureView]:
@@ -166,11 +192,12 @@ def _measure_views(root: Any, warnings: list[str]) -> list[MeasureView]:
         parts = _direct(root, "part")
         if not parts:
             raise ValueError("MusicXML document has no part")
-        measures = [child for child in list(parts[0]) if _local(child.tag) == "measure"]
-        counts = [len(_direct(part, "measure")) for part in parts]
-        if any(count != len(measures) for count in counts[1:]):
+        axis = written_measure_axis(root)
+        if axis.ambiguous:
             _warn(warnings, "parts contain different measure counts; the first part was used")
-        return [MeasureView(measure, measure) for measure in measures]
+        elif axis.missing:
+            _warn(warnings, "parts contain missing measures; aligned by their written measure numbers")
+        return [MeasureView(measure, measure) for measure in axis.measures]
 
     measures = _direct(root, "measure")
     if not measures:
@@ -516,31 +543,24 @@ def _repeat_times(element: Any, number: int, warnings: list[str]) -> int | None:
 
 
 def _ending_numbers(raw: str, number: int, warnings: list[str]) -> tuple[int, ...] | None:
-    result: list[int] = []
+    result: dict[int, None] = {}
     for token in raw.split(","):
-        cleaned = token.strip().rstrip(".")
-        range_match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", cleaned)
-        if range_match:
-            start, end = (int(value) for value in range_match.groups())
-            if start < 1 or end < start:
-                _warn(warnings, f"measure {number}: invalid volta ending number {raw!r}")
-                return None
-            result.extend(range(start, end + 1))
-            continue
-        try:
-            value = int(cleaned)
-        except ValueError:
+        match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", token.strip().rstrip("."))
+        if match is None:
             _warn(warnings, f"measure {number}: invalid volta ending number {raw!r}")
             return None
-        if value < 1:
-            _warn(warnings, f"measure {number}: invalid volta ending number {raw!r}")
+        first, last = match.group(1), match.group(2) or match.group(1)
+        # Enforce the repeat contract before converting or expanding a written range.
+        bounds = [digits.lstrip("0") or "0" for digits in (first, last)]
+        if any(len(digits) > len(str(MAX_REPEAT_TIMES)) for digits in bounds):
+            _warn(warnings, f"measure {number}: volta ending exceeds supported repeat count")
             return None
-        result.append(value)
-    unique = tuple(dict.fromkeys(result))
-    if not unique:
-        _warn(warnings, f"measure {number}: empty volta ending ignored")
-        return None
-    return unique
+        start, end = map(int, bounds)
+        if start < 1 or end < start or end > MAX_REPEAT_TIMES:
+            _warn(warnings, f"measure {number}: invalid or unsupported volta ending range")
+            return None
+        result.update(dict.fromkeys(range(start, end + 1)))
+    return tuple(result)
 
 
 def _collect_repeats_and_voltas(
@@ -580,7 +600,7 @@ def _collect_repeats_and_voltas(
                 continue
             times = _repeat_times(repeat, number, warnings)
             start = repeat_stack.pop() if repeat_stack else 1
-            if str(repeat.attrib.get("after-jump", "no")).casefold() == "yes":
+            if "after-jump" in repeat.attrib:
                 _warn(
                     warnings,
                     f"measure {number}: conditional after-jump repeat approximated as unconditional",
@@ -713,23 +733,36 @@ def _collect_navigation(
     to_codas: list[Marker] = []
     codas: list[Marker] = []
     for number, measure in enumerate(measures, start=1):
-        for direction in _direct(measure.content, "direction"):
+        for direction in measure.content:
+            element_name = _local(direction.tag)
+            if element_name not in {"direction", "sound", "barline"}:
+                continue
+            sounds = [direction] if element_name == "barline" else _elements(direction, "sound")
             canonical = _canonical_words(direction)
             al_fine = "alfine" in canonical
             al_coda = "alcoda" in canonical
             semantic_command_seen = False
             semantic_marker_seen = False
+            conditional_marker = False
             sound_segno_names = [
-                _marker_name(str(sound.attrib["segno"]))
-                for sound in _elements(direction, "sound")
-                if "segno" in sound.attrib
+                _marker_name(str(sound.attrib["segno"])) for sound in sounds if "segno" in sound.attrib
             ]
             sound_coda_names = [
-                _marker_name(str(sound.attrib["coda"]))
-                for sound in _elements(direction, "sound")
-                if "coda" in sound.attrib
+                _marker_name(str(sound.attrib["coda"])) for sound in sounds if "coda" in sound.attrib
             ]
-            for sound in _elements(direction, "sound"):
+            for sound in sounds:
+                has_dc = str(sound.attrib.get("dacapo", "no")).casefold() == "yes"
+                has_ds = "dalsegno" in sound.attrib
+                has_marker = bool(sound.attrib.keys() & {"segno", "fine", "coda", "tocoda"})
+                if sound.attrib.get("time-only") is not None and (has_dc or has_ds or has_marker):
+                    semantic_command_seen |= has_dc or has_ds
+                    semantic_marker_seen |= has_marker
+                    conditional_marker |= has_marker
+                    _warn(
+                        warnings,
+                        f"measure {number}: pass-conditional navigation is unsupported and ignored",
+                    )
+                    continue
                 if "segno" in sound.attrib:
                     semantic_marker_seen = True
                     _add_marker(segnos, Marker(_marker_name(str(sound.attrib["segno"])), number))
@@ -747,8 +780,6 @@ def _collect_navigation(
                     semantic_marker_seen = True
                     _add_marker(codas, Marker(_marker_name(str(sound.attrib["coda"])), number))
 
-                has_dc = str(sound.attrib.get("dacapo", "no")).casefold() == "yes"
-                has_ds = "dalsegno" in sound.attrib
                 if not has_dc and not has_ds:
                     if str(sound.attrib.get("forward-repeat", "no")).casefold() == "yes":
                         _warn(
@@ -759,12 +790,6 @@ def _collect_navigation(
                 semantic_command_seen = True
                 if has_dc and has_ds:
                     _warn(warnings, f"measure {number}: simultaneous D.C. and D.S. ignored")
-                    continue
-                if sound.attrib.get("time-only") is not None:
-                    _warn(
-                        warnings,
-                        f"measure {number}: pass-conditional navigation is unsupported and ignored",
-                    )
                     continue
                 if has_dc:
                     _add_command(commands, NavigationCommand("dc", number, None, al_fine, al_coda))
@@ -781,6 +806,8 @@ def _collect_navigation(
                     )
 
             for element in _elements(direction, "segno"):
+                if conditional_marker:
+                    continue
                 semantic_marker_seen = True
                 name = _marker_name(
                     str(element.attrib.get("id", ""))
@@ -788,6 +815,8 @@ def _collect_navigation(
                 )
                 _add_marker(segnos, Marker(name, number))
             for element in _elements(direction, "coda"):
+                if conditional_marker:
+                    continue
                 semantic_marker_seen = True
                 name = _marker_name(
                     str(element.attrib.get("id", ""))
@@ -796,11 +825,9 @@ def _collect_navigation(
                 _add_marker(codas, Marker(name, number))
 
             if not semantic_command_seen:
-                is_dc = canonical.startswith("dc") or canonical.startswith("dacapo")
-                is_ds = canonical.startswith("ds") or canonical.startswith("dalsegno")
-                if is_dc and is_ds:
-                    _warn(warnings, f"measure {number}: ambiguous navigation words ignored")
-                elif is_dc:
+                is_dc = re.fullmatch(r"(dc|dacapo)(alfine|alcoda)?", canonical)
+                is_ds = re.fullmatch(r"(ds|dalsegno)(alfine|alcoda)?", canonical)
+                if is_dc:
                     _add_command(commands, NavigationCommand("dc", number, None, al_fine, al_coda))
                 elif is_ds:
                     _add_command(commands, NavigationCommand("ds", number, None, al_fine, al_coda))
@@ -812,9 +839,7 @@ def _collect_navigation(
                     _add_marker(codas, Marker("default", number))
                 elif not semantic_marker_seen and canonical == "segno":
                     _add_marker(segnos, Marker("default", number))
-                elif not semantic_marker_seen and any(
-                    token in canonical for token in ("dacapo", "dalsegno", "tocoda")
-                ):
+                elif not semantic_marker_seen and re.search(r"dacapo|dalsegno|tocoda|^(dc|ds)", canonical):
                     _warn(warnings, f"measure {number}: unsupported navigation words ignored")
     return commands, segnos, fines, to_codas, codas
 
@@ -866,7 +891,13 @@ def _navigation_jumps(measures: list[MeasureView], warnings: list[str]) -> list[
     jumps: list[dict[str, Any]] = []
     emitted_fine = False
     emitted_coda = False
+    kinds: dict[int, set[str]] = {}
     for command in commands:
+        kinds.setdefault(command.at_measure, set()).add(command.kind)
+    for command in commands:
+        if len(kinds[command.at_measure]) > 1:
+            _warn(warnings, f"measure {command.at_measure}: simultaneous D.C. and D.S. ignored")
+            continue
         wants_fine = command.al_fine
         wants_coda = command.al_coda
         if not wants_fine and not wants_coda and len(commands) == 1:

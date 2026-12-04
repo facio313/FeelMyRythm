@@ -96,6 +96,23 @@ describe('YIN pitch detection', () => {
     expect(result!.clarity).toBeGreaterThan(0.8);
   });
 
+  it.each([44_100, 48_000])('reads low open strings and high notes at %d Hz', (rate) => {
+    for (const frequency of [30.87, 41.2, 55, 65.41, 1_975.53]) {
+      const samples = sine(frequency, rate).map(
+        (sample, index) => 0.7 * sample + 0.3 * Math.sin((4 * Math.PI * frequency * index) / rate),
+      );
+      const result = detectPitch(samples, rate);
+      expect(result, String(frequency)).not.toBeNull();
+      expect(Math.abs(1_200 * Math.log2(result!.frequency / frequency))).toBeLessThan(2);
+    }
+  });
+
+  it('rejects pitches beyond the search range instead of reporting the boundary or a subharmonic', () => {
+    expect(detectPitch(sine(49), 48_000, { minFrequency: 50 })).toBeNull();
+    expect(detectPitch(sine(2010), 48_000, { maxFrequency: 2_000 })).toBeNull();
+    expect(detectPitch(sine(40, 96_000), 96_000)).toBeNull();
+  });
+
   it('rejects silence and frame sizes outside 2048-4096', () => {
     expect(detectPitch(new Float32Array(2048), 48_000)).toBeNull();
     expect(() => detectPitch(sine(440, 48_000, 1024), 48_000)).toThrow(RangeError);
@@ -111,6 +128,37 @@ describe('YIN pitch detection', () => {
     const median = new MedianStabilizer(5);
     [440, 440.2, 900, 439.9, 440.1].forEach((value) => median.push(value));
     expect(median.value()).toBeCloseTo(440.1, 8);
+  });
+
+  it('withholds brief harmonic jumps during an attack and accepts a sustained new string', () => {
+    const tuner = new TunerEngine();
+    expect(tuner.processFrame(sine(220), 48_000)?.midi).toBe(57);
+    expect(tuner.processFrame(sine(440), 48_000)).toBeNull();
+    expect(tuner.processFrame(sine(440), 48_000)).toBeNull();
+    expect(tuner.processFrame(sine(220), 48_000)?.midi).toBe(57);
+
+    expect(tuner.processFrame(sine(110), 48_000)).toBeNull();
+    expect(tuner.processFrame(sine(110), 48_000)).toBeNull();
+    expect(tuner.processFrame(sine(110), 48_000)?.midi).toBe(45);
+  });
+
+  it('confirms weaker periodic estimates at acquisition and when changing strings', () => {
+    let seed = 1;
+    const noisyBass = sine(110).map((sample) => {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      return sample + 0.5 * (2 * (seed / 2 ** 32) - 1);
+    });
+    expect(detectPitch(noisyBass, 48_000)!.clarity).toBeLessThan(0.85);
+    const tuner = new TunerEngine();
+    expect(tuner.processFrame(noisyBass, 48_000)).toBeNull();
+    expect(tuner.processFrame(noisyBass, 48_000)?.midi).toBe(45);
+    tuner.stop();
+
+    expect(tuner.processFrame(sine(220), 48_000)?.midi).toBe(57);
+    for (let frame = 0; frame < 3; frame += 1) {
+      expect(tuner.processFrame(noisyBass, 48_000)).toBeNull();
+    }
+    expect(tuner.processFrame(noisyBass, 48_000)?.midi).toBe(45);
   });
 
   it('reports a typed safe error when browser tuner APIs are unavailable', async () => {
@@ -164,6 +212,38 @@ describe('YIN pitch detection', () => {
     expect(audio.createMediaStreamSource).not.toHaveBeenCalled();
     expect(audio.close).toHaveBeenCalledTimes(1);
     expect(tuner.isRunning).toBe(false);
+  });
+
+  it('can start a fresh input after cancellation while the old permission request is still pending', async () => {
+    const firstPermission = deferred<MediaStream>();
+    const oldStream = mediaStreamHarness();
+    const currentStream = mediaStreamHarness();
+    const getUserMedia = vi
+      .fn<() => Promise<MediaStream>>()
+      .mockReturnValueOnce(firstPermission.promise)
+      .mockResolvedValueOnce(currentStream.stream);
+    const tuner = new TunerEngine({
+      contextFactory: () => audioContextHarness(async () => undefined).context,
+      mediaDevices: { getUserMedia },
+    });
+    const first = tuner.start();
+    tuner.stop();
+    await tuner.start();
+    firstPermission.resolve(oldStream.stream);
+    await first;
+    expect(oldStream.stopTrack).toHaveBeenCalledOnce();
+    expect(currentStream.stopTrack).not.toHaveBeenCalled();
+    expect(tuner.isRunning).toBe(true);
+    tuner.stop();
+  });
+
+  it('drops paused frames and clears the previous pitch before microphone analysis resumes', () => {
+    const tuner = new TunerEngine();
+    expect(tuner.processFrame(sine(220), 48_000)?.midi).toBe(57);
+    tuner.setInputPaused(true);
+    expect(tuner.processFrame(sine(440), 48_000)).toBeNull();
+    tuner.setInputPaused(false);
+    expect(tuner.processFrame(sine(330), 48_000)?.midi).toBe(64);
   });
 
   it('does not build a graph after stop while the worklet module is loading', async () => {

@@ -1,0 +1,21 @@
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Voice</part-name></score-part>
+    <score-part id="P2"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>2</beats><beat-type>4</beat-type></time></attributes>
+      <sound tempo="120"/><note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration></note>
+    </measure>
+    <measure number="3"><print new-system="yes"/><sound tempo="96"/><note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration></note></measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>2</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration></note>
+    </measure>
+    <measure number="2"><print new-page="yes"/><sound tempo="72"/><note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration></note></measure>
+    <measure number="3"><sound tempo="80"/><note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration></note></measure>
+  </part>
+</score-partwise>

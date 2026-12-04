@@ -4,6 +4,7 @@ import {
   ClockMapper,
   ClockSyncEstimator,
   estimateClockOffset,
+  estimateClockSample,
   type ClockSyncSample,
 } from '../src/index.js';
 
@@ -16,6 +17,53 @@ function symmetricSample(t0: number, rttMs: number, offsetMs: number): ClockSync
 }
 
 describe('clock offset estimation', () => {
+  it.each([
+    { forward: 8, processing: 40, back: 8, expectedError: 0 },
+    { forward: 18, processing: 40, back: 6, expectedError: 6 },
+    { forward: 3, processing: 0, back: 9, expectedError: -3 },
+  ])('removes server processing time for $forward ms up and $back ms down', (path) => {
+    const offset = 1_700_000_000_000;
+    const send = 123.25;
+    const serverReceive = offset + send + path.forward;
+    const estimate = estimateClockSample({
+      clientSendTimeMs: send,
+      serverTimeMs: serverReceive,
+      serverSendTimeMs: serverReceive + path.processing,
+      clientReceiveTimeMs: send + path.forward + path.processing + path.back,
+    });
+
+    expect(estimate.rttMs).toBe(path.forward + path.back);
+    expect(estimate.offsetMs - offset).toBe(path.expectedError);
+  });
+
+  it('ranks four-timestamp samples by network round trip alongside legacy samples', () => {
+    const best = {
+      clientSendTimeMs: 0,
+      serverTimeMs: 1_003,
+      serverSendTimeMs: 1_043,
+      clientReceiveTimeMs: 46,
+    };
+    const result = estimateClockOffset([symmetricSample(100, 10, 1_002), best]);
+    expect(result).toMatchObject({ offsetMs: 1_000, rttMs: 6, sample: best });
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, 1_007, 1_016.001])(
+    'rejects unmeasurable server intervals without changing the filter (%s)',
+    (serverSendTimeMs) => {
+      const estimator = new ClockSyncEstimator({ initialBurstSize: 1 });
+      const before = estimator.initialize([symmetricSample(0, 16, 1_000)]);
+      expect(() =>
+        estimator.observe({
+          clientSendTimeMs: 100,
+          clientReceiveTimeMs: 108,
+          serverTimeMs: 1_008,
+          serverSendTimeMs,
+        }),
+      ).toThrow(RangeError);
+      expect(estimator.state).toEqual(before);
+    },
+  );
+
   it('selects the minimum-RTT offset from a burst', () => {
     const samples = [
       symmetricSample(0, 40, 1_002),
@@ -68,6 +116,21 @@ describe('clock offset estimation', () => {
     expect(rejected.state.offsetMs).toBeCloseTo(1_002, 12);
     expect(rejected.state.observedSamples).toBe(5);
     expect(rejected.state.acceptedSamples).toBe(2);
+  });
+
+  it('rejects isolated delay spikes and recovers after a sustained switch to a slower link', () => {
+    const estimator = new ClockSyncEstimator({ initialBurstSize: 1 });
+    estimator.initialize([symmetricSample(0, 4, 1_000)]);
+    expect(estimator.observe(symmetricSample(100, 130, 4_000)).accepted).toBe(false);
+    expect(estimator.observe(symmetricSample(200, 5, 1_000)).state.offsetMs).toBe(1_000);
+
+    const slowerLink = Array.from({ length: 8 }, (_, i) =>
+      estimator.observe(symmetricSample(1_000 + 1_000 * i, 80, 1_002)),
+    );
+    expect(slowerLink[0]?.accepted).toBe(false);
+    expect(slowerLink.at(-1)).toMatchObject({ accepted: true, state: { minRttMs: 80 } });
+    expect(estimator.state.offsetMs).toBeGreaterThan(1_000);
+    expect(estimator.observe(symmetricSample(10_000, 400, 6_000)).accepted).toBe(false);
   });
 });
 
