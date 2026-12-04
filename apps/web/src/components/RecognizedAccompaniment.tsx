@@ -1,3 +1,4 @@
+import { expandTimeline, seekPoint, type PracticeLoop, type TempoMap } from '@feelmyrythm/core';
 import { Button } from '@feelmyrythm/ui';
 import { useEffect, useId, useMemo, useRef, useState, type Ref } from 'react';
 import { ApiError, type ApiClient } from '../lib/api';
@@ -13,11 +14,33 @@ import {
 import { useAsync } from '../lib/useAsync';
 import type { OmrReviewLocation, ReviewRegion } from './OmrMeasureReview';
 import { ScoreAccompanimentControls } from './ScoreAccompanimentControls';
+import { buildAccompanimentTones } from '../lib/scoreAccompaniment';
 
 const noRegions: readonly ReviewRegion[] = [];
+const noParts: MusicXmlPart[] = [];
+
+function playbackIssue(
+  map: TempoMap | undefined,
+  parts: MusicXmlPart[],
+  offset: number,
+  startMeasure = 1,
+  loop?: PracticeLoop,
+): string | undefined {
+  if (!map || !parts.length) return;
+  try {
+    const timeline = loop ? expandTimeline(map, { practiceLoop: loop }) : expandTimeline(map);
+    const from = loop || startMeasure === 1 ? 0 : seekPoint(timeline, startMeasure, 1);
+    buildAccompanimentTones(map, timeline, { parts, measureNumberOffset: offset }, from);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
 
 interface Props {
   reviewLocation?: OmrReviewLocation;
+  startMeasure?: number;
+  practiceLoop?: PracticeLoop;
+  tempoMapUnconfirmed?: boolean;
   panelRef?: Ref<HTMLDetailsElement>;
   client: ApiClient;
   scoreId: string;
@@ -88,6 +111,9 @@ export function RecognizedAccompaniment({
   scoreId,
   scoreName,
   reviewLocation,
+  startMeasure = 1,
+  practiceLoop,
+  tempoMapUnconfirmed = false,
   draftId,
   canManage,
   playing,
@@ -183,8 +209,18 @@ export function RecognizedAccompaniment({
     onChange(approvedOrDraftBlob, pending.parts, pending.id, true);
   }, [approvedId, approvedOrDraftBlob, source, reviewing, localFile, onChange]);
 
-  const selectedParts = blob && selection?.blob === blob ? selection.parts : [];
+  const selectedParts = blob && selection?.blob === blob ? selection.parts : noParts;
+  const map = reviewLocation?.map;
+  const offset = reviewLocation?.offset ?? 0;
+  const previewing = Boolean(reviewing || localFile);
+  // Members choose their own starting point. Publishing checks the entire score.
+  const shareIssue = useMemo(
+    () => (previewing ? playbackIssue(map, selectedParts, offset) : undefined),
+    [previewing, map, selectedParts, offset],
+  );
+  const cannotShare = tempoMapUnconfirmed || Boolean(shareIssue);
   async function save(id: string | null) {
+    if (id && cannotShare) return;
     setSaving(true);
     setNotice('');
     try {
@@ -227,7 +263,7 @@ export function RecognizedAccompaniment({
     }
   }
   async function shareFile() {
-    if (!localFile || !selectedParts.length || playing || saving) return;
+    if (!localFile || !selectedParts.length || cannotShare || playing || saving) return;
     setSaving(true);
     setNotice('');
     try {
@@ -388,12 +424,36 @@ export function RecognizedAccompaniment({
           useOmrReleases={Boolean(source?.trimMeasureOverruns)}
           playing={playing || saving}
           onChange={(parts) => {
+            if (!previewing && parts.length > selectedParts.length) {
+              const issue = playbackIssue(map, parts, offset, startMeasure, practiceLoop);
+              if (issue) {
+                setNotice(
+                  `이 파트를 추가할 수 없습니다. ${issue} 기존 선택으로 계속 연습할 수 있습니다.`,
+                );
+                return;
+              }
+            }
+            setNotice('');
             if (localFile) onChange(blob, parts, undefined, false);
             else if (source)
               onChange(blob, parts, source.jobId, !reviewing && approvedId === source.jobId);
           }}
         />
       ) : null}
+      {previewing && selectedParts.length > 0 && tempoMapUnconfirmed && (
+        <p role="status">
+          공유하기 전에 이 곡의 템포맵 상태를 확인해야 합니다. 악보 화면에서 템포맵을 다시
+          불러오세요.
+        </p>
+      )}
+      {shareIssue && (
+        <p role="status">
+          선택한 반주를 이 템포맵으로 재생할 수 없습니다. {shareIssue}{' '}
+          {originalDraft
+            ? '마디 끝 교정을 검토하거나 해당 파트를 해제하세요.'
+            : '파일이나 템포맵을 확인하거나 해당 파트를 해제하세요.'}
+        </p>
+      )}
       {canManage && blob ? (
         <Button disabled={playing || saving} onClick={() => void reviewTempo(blob)}>
           {localFile || source?.sourceKind === 'file'
@@ -404,7 +464,7 @@ export function RecognizedAccompaniment({
       {localFile && (
         <div className="inline-actions">
           <Button
-            disabled={playing || saving || !selectedParts.length}
+            disabled={playing || saving || !selectedParts.length || cannotShare}
             onClick={() => void shareFile()}
           >
             이 파일을 그룹에 공유
@@ -433,7 +493,10 @@ export function RecognizedAccompaniment({
       ) : null}
       {reviewing ? (
         <>
-          <p>듣고 싶은 파트를 골라 재생한 뒤 음표와 마디가 원본과 맞는지 확인하세요.</p>
+          <p>
+            들을 파트를 골라 원본과 대조하세요. 공유하면 단원은 승인된 악보의 모든 파트 중에서 직접
+            선택합니다.
+          </p>
           {reviewing === approvedId ? (
             <p>
               이미 승인된 결과입니다. 미리듣기 방식을 바꿔 공유하려면 공유 중인 반주로 돌아가 기존
@@ -443,6 +506,7 @@ export function RecognizedAccompaniment({
           <Button
             disabled={
               !selectedParts.length ||
+              cannotShare ||
               playing ||
               saving ||
               source?.jobId !== reviewing ||

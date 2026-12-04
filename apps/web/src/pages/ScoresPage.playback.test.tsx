@@ -1,8 +1,10 @@
+import { Blob as NodeBlob } from 'node:buffer';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TempoMap } from '@feelmyrythm/core';
 import type * as FeelMyRythmUi from '@feelmyrythm/ui';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../lib/api';
 import type { LocalScore } from '../lib/localDb';
 import type * as PracticeApi from '../lib/practiceApi';
 import type * as ScoreApi from '../lib/scoreApi';
@@ -21,6 +23,7 @@ const database = vi.hoisted(() => ({
   replaceAnnotations: vi.fn(),
   listTempoMaps: vi.fn(),
   getTempoMap: vi.fn(),
+  getTempoMapForRepertoire: vi.fn(),
   putTempoMap: vi.fn(),
 }));
 const remoteScores = vi.hoisted(() => ({
@@ -29,10 +32,11 @@ const remoteScores = vi.hoisted(() => ({
   getMeasureMap: vi.fn(),
   downloadScore: vi.fn(),
   listRepertoireAnnotations: vi.fn(),
+  createMusicXmlDraft: vi.fn(),
 }));
 const authState = vi.hoisted(() => ({
   user: null as { id: string } | null,
-  client: { get: vi.fn() },
+  client: { get: vi.fn(), put: vi.fn() },
 }));
 const notify = vi.hoisted(() => vi.fn());
 const useMetronome = vi.hoisted(() => vi.fn());
@@ -273,6 +277,224 @@ describe('score playback ownership and tempo map connections', () => {
     expect(controller.start).not.toHaveBeenCalled();
     expect(controller.stop).not.toHaveBeenCalled();
   });
+
+  const sharedSong = 'shared-song';
+  const emptyMessage = /아직 저장된 템포맵이 없습니다/;
+  const tempoUrl = '/repertoire/' + sharedSong + '/tempomap';
+
+  function openRemote(
+    role: 'leader' | 'member',
+    options: {
+      latestError?: Error;
+      readLatest?: () => unknown;
+      candidate?: boolean;
+      history?: unknown;
+      readHistory?: () => unknown;
+      historyError?: Error;
+    } = {},
+  ) {
+    authState.user = { id: 'viewer' };
+    const score: ScoreApi.ScoreRecord = {
+      id: 'score-1',
+      repertoireId: sharedSong,
+      kind: 'full',
+      instrument: '',
+      filename: '원본.png',
+      contentType: 'image/png',
+      sizeBytes: 5,
+      uploadStatus: 'ready',
+      createdAt: '2026-09-28T00:00:00Z',
+      updatedAt: '2026-09-28T00:00:00Z',
+    };
+    remoteScores.listScores.mockResolvedValue([score]);
+    remoteScores.getScore.mockResolvedValue(score);
+    authState.client.get.mockImplementation(async (url: string) => {
+      if (url.endsWith('/access')) return { role };
+      if (url === tempoUrl) {
+        if (options.readLatest) return options.readLatest();
+        throw options.latestError ?? new ApiError(404, { detail: 'Tempo map not found' });
+      }
+      if (url === tempoUrl + '/history') {
+        if (options.historyError) throw options.historyError;
+        return options.readHistory ? options.readHistory() : (options.history ?? []);
+      }
+      if (url.endsWith('/accompaniment/status'))
+        return { draftJobId: options.candidate ? 'new-omr' : null, approvedJobId: 'approved-omr' };
+      if (url.endsWith('/accompaniment?draftJobId=new-omr'))
+        return {
+          jobId: 'new-omr',
+          musicXml:
+            '<score-partwise><part-list><score-part id="P"><part-name>Piano</part-name></score-part></part-list><part id="P"><measure number="1"><attributes><divisions>1</divisions></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration></note></measure></part></score-partwise>',
+        };
+      if (url.endsWith('/accompaniment'))
+        return {
+          jobId: 'approved-omr',
+          musicXml: '<score-partwise><part id="P"><measure number="1"/></part></score-partwise>',
+        };
+      if (url.endsWith('/omr-drafts/latest')) return null;
+      return [];
+    });
+    render(scoreView({ repertoireItemId: sharedSong }));
+  }
+
+  it('enables playback of the acknowledged first revision and clears its empty notice after saving an OMR MusicXML draft', async () => {
+    remoteScores.createMusicXmlDraft.mockResolvedValue({
+      title: '인식한 음악',
+      totalMeasures: map.totalMeasures,
+      sections: map.sections,
+      jumps: [],
+      countIn: map.countIn,
+      warnings: [],
+    });
+    let acknowledge: (() => void) | undefined;
+    authState.client.put.mockImplementation(
+      (_url: string, request: { data: TempoMap }) =>
+        new Promise((resolve) => {
+          acknowledge = () => resolve({ revision: 1, data: { ...request.data, revision: 1 } });
+        }),
+    );
+    let finishEarlierRead: (() => void) | undefined;
+    let delayHistory = false;
+    openRemote('leader', {
+      readHistory: () =>
+        delayHistory
+          ? new Promise<unknown[]>((resolve) => {
+              finishEarlierRead = () => resolve([]);
+            })
+          : [],
+    });
+    const initial = await screen.findByText(emptyMessage);
+    expect(initial.closest('[role="alert"]')).toBeNull();
+    const play = screen.getByRole('button', { name: '이 마디부터 재생' });
+    expect(play).toBeDisabled();
+    expect(screen.getByRole('button', { name: '마디 구간 편집' })).toBeEnabled();
+    expect(authState.client.get).toHaveBeenCalledWith(tempoUrl + '/history');
+    fireEvent.click(screen.getByText('그룹 반주'));
+    fireEvent.click(await screen.findByRole('button', { name: '인식한 박자와 마디 검토' }));
+    const save = await screen.findByRole('button', { name: '템포맵으로 저장' });
+    expect(remoteScores.createMusicXmlDraft).toHaveBeenCalledWith(
+      authState.client,
+      sharedSong,
+      expect.any(File),
+    );
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(authState.client.put).toHaveBeenCalledWith(tempoUrl, {
+        expectedRevision: 0,
+        data: expect.objectContaining({ repertoireItemId: sharedSong, totalMeasures: 8 }),
+      }),
+    );
+    expect(play).toBeDisabled();
+    delayHistory = true;
+    fireEvent.click(screen.getByRole('button', { name: '템포맵 다시 불러오기' }));
+    await waitFor(() => expect(finishEarlierRead).toBeDefined());
+    await act(async () => acknowledge?.());
+    await waitFor(() => expect(play).toBeEnabled());
+    await act(async () => finishEarlierRead?.());
+    expect(play).toBeEnabled();
+    expect(screen.queryByText(emptyMessage)).toBeNull();
+    expect(screen.queryByText('Tempo map not found')).toBeNull();
+    expect(useMetronome).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        revision: 1,
+        repertoireItemId: sharedSong,
+        sections: map.sections,
+      }),
+      'score',
+    );
+    fireEvent.click(play);
+    expect(controller.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('explains the confirmed empty project to a member without allowing playback or edits', async () => {
+    openRemote('member');
+    await screen.findByText(emptyMessage);
+    expect(await screen.findByText(/프로젝트 리더에게/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '이 마디부터 재생' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '마디 구간 편집' })).toBeDisabled();
+    expect(authState.client.put).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['forbidden latest', { latestError: new ApiError(403, { detail: '권한 없음' }) }, false],
+    ['failed latest', { latestError: new ApiError(500, { detail: '서버 오류' }) }, false],
+    ['forbidden history', { historyError: new ApiError(403, { detail: '목록 권한 없음' }) }, true],
+    ['failed history', { historyError: new ApiError(500, { detail: '목록 서버 오류' }) }, true],
+    ['history network failure', { historyError: new TypeError('Failed to fetch') }, true],
+    ['ill-formed history', { history: {} }, true],
+    ['history contains a revision', { history: [{ revision: 1 }] }, true],
+  ] as const)(
+    'retains an error for %s without claiming an empty map or taking an offline fallback',
+    async (_name, options, shouldReadHistory) => {
+      openRemote('leader', options);
+      const failure = await screen.findByText('재생 템포맵을 준비하지 못했습니다.');
+      expect(failure.closest('[role="alert"]')).not.toBeNull();
+      expect(screen.queryByText(emptyMessage)).toBeNull();
+      expect(screen.getByRole('button', { name: '이 마디부터 재생' })).toBeDisabled();
+      expect(authState.client.get.mock.calls.some(([url]) => url === tempoUrl + '/history')).toBe(
+        shouldReadHistory,
+      );
+      expect(database.getTempoMapForRepertoire).not.toHaveBeenCalled();
+    },
+  );
+
+  it('uses the signed-in viewer’s snapshot only when the tempo request fails on the network', async () => {
+    const cached = { ...map, id: 'previous', repertoireItemId: sharedSong, revision: 7 };
+    database.getTempoMapForRepertoire.mockResolvedValue(cached);
+    openRemote('member', { latestError: new TypeError('Failed to fetch') });
+    expect(await screen.findByText(/저장된 템포맵으로 재생합니다/)).toBeInTheDocument();
+    expect(database.getTempoMapForRepertoire).toHaveBeenCalledWith(sharedSong, {
+      userId: 'viewer',
+    });
+    expect(screen.queryByText(emptyMessage)).toBeNull();
+    expect(screen.getByRole('button', { name: '이 마디부터 재생' })).toBeEnabled();
+    expect(useMetronome).toHaveBeenLastCalledWith(cached, 'score');
+  });
+
+  it.each(['latest', 'empty'] as const)(
+    'keeps cached practice and the original download while approval waits for a confirmed %s response',
+    async (recovery) => {
+      vi.stubGlobal('Blob', NodeBlob);
+      const cached = { ...map, repertoireItemId: sharedSong, revision: 3 };
+      database.getTempoMapForRepertoire.mockResolvedValue(cached);
+      let online = false;
+      openRemote('leader', {
+        candidate: true,
+        readLatest: () => {
+          if (!online) throw new TypeError('Failed to fetch');
+          if (recovery === 'empty') throw new ApiError(404, { detail: 'tempo map not found' });
+          return { data: { ...cached, revision: 4 }, revision: 4 };
+        },
+      });
+      expect(await screen.findByText('저장된 템포맵을 사용합니다.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '이 마디부터 재생' })).toBeEnabled();
+      fireEvent.click(screen.getByText('그룹 반주'));
+      fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
+      expect(await screen.findByRole('link', { name: '원본 MusicXML 다운로드' })).toHaveAttribute(
+        'href',
+      );
+      fireEvent.click(screen.getByText(/^반주 파트 ·/));
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'Piano' }));
+      const share = screen.getByRole('button', { name: '검토한 반주 공유' });
+      expect(share).toBeDisabled();
+      fireEvent.click(share);
+      expect(authState.client.put).not.toHaveBeenCalled();
+      online = true;
+      fireEvent.click(screen.getByRole('button', { name: '템포맵 다시 불러오기' }));
+      await waitFor(() => expect(screen.queryByText('저장된 템포맵을 사용합니다.')).toBeNull());
+      if (recovery === 'empty') await screen.findByText(emptyMessage);
+      else
+        await waitFor(() =>
+          expect(useMetronome).toHaveBeenLastCalledWith({ ...cached, revision: 4 }, 'score'),
+        );
+      const piano = await screen.findByRole('checkbox', { name: 'Piano' });
+      if (!(piano as HTMLInputElement).checked) fireEvent.click(piano);
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: '검토한 반주 공유' })).toBeEnabled(),
+      );
+      expect(authState.client.put).not.toHaveBeenCalled();
+    },
+  );
 
   it('saves a new local map and its score connection before opening the editor', async () => {
     let finishSave: (() => void) | undefined;

@@ -33,3 +33,13 @@ export function recordTempoTap(previous: readonly number[], now: number, mode: T
   const bpm = mode === 'classic' ? rawBpm : Math.round(rawBpm);
   return { taps, bpm: bpm >= 20 && bpm <= 400 ? bpm : null };
 }
+
+export function recordSectionTempoTap(previous: readonly number[], now: number, mode: TapMode) {
+  if (mode !== 'classic') return recordTempoTap(previous, now, mode);
+  // Older editor versions used the mean interval and clamped the result to the supported range.
+  const last = previous.at(-1);
+  if (last === undefined || now <= last || now - last > 2000) return { taps: [now], bpm: null };
+  const taps = [...previous.slice(-7), now];
+  const mean = (now - taps[0]!) / (taps.length - 1);
+  return { taps, bpm: Math.max(20, Math.min(400, Math.round(60_000 / mean))) };
+}

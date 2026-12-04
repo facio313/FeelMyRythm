@@ -52,6 +52,7 @@ import {
   type BlockerFunction,
 } from 'react-router-dom';
 import { TempoMapHistory } from '../components/TempoMapHistory';
+import { readTapMode, recordSectionTempoTap } from '../lib/tapTempo';
 import { NOTE_VALUE_LABELS, tempoMapFromServer } from '../lib/tempoMapRevision';
 import { PageHeader } from '../components/PageHeader';
 import { ApiError } from '../lib/api';
@@ -411,20 +412,45 @@ function deleteTempoSection(map: TempoMap, id: string): { map: TempoMap; selecte
   };
 }
 
-/** Return a rounded BPM from the most recent uninterrupted tap series. */
-function calculateTapTempo(timestampsMs: readonly number[]): number | null {
-  if (timestampsMs.length < 2) return null;
-  const recent = timestampsMs.slice(-8);
-  let start = 0;
-  for (let index = 1; index < recent.length; index += 1) {
-    const interval = (recent[index] ?? 0) - (recent[index - 1] ?? 0);
-    if (interval > 2_000 || interval <= 0) start = index;
-  }
-  const series = recent.slice(start);
-  if (series.length < 2) return null;
-  const intervals = series.slice(1).map((time, index) => time - (series[index] ?? time));
-  const average = intervals.reduce((total, interval) => total + interval, 0) / intervals.length;
-  return Math.max(20, Math.min(400, Math.round(60_000 / average)));
+function SectionTapTempo({ onTempo }: { onTempo: (bpm: number) => void }) {
+  const taps = useRef<number[]>([]);
+  const pressedAt = useRef<number | undefined>(undefined);
+  const [status, setStatus] = useState('두 번 이상 일정하게 두드리세요.');
+  return (
+    <div className="tap-tempo-field">
+      <span className="fmr-field__label">탭 템포</span>
+      <Button
+        onPointerDown={(event) => {
+          if (event.isPrimary && event.button === 0) pressedAt.current = performance.now();
+        }}
+        onPointerCancel={() => {
+          pressedAt.current = undefined;
+        }}
+        onClick={(event) => {
+          const mode = readTapMode();
+          const activatedAt = performance.now();
+          const when =
+            mode === 'full-range' && event.detail > 0
+              ? (pressedAt.current ?? activatedAt)
+              : activatedAt;
+          pressedAt.current = undefined;
+          const { taps: series, bpm } = recordSectionTempoTap(taps.current, when, mode);
+          taps.current = series;
+          if (bpm === null) {
+            setStatus(
+              series.length === 1 ? '한 번 더 두드리세요.' : '20–400 BPM 범위에서 두드리세요.',
+            );
+            return;
+          }
+          onTempo(bpm);
+          setStatus(`${mode === 'classic' ? '탭 평균' : '탭 측정'} ${bpm} BPM`);
+        }}
+      >
+        탭 템포
+      </Button>
+      <small aria-live="polite">{status}</small>
+    </div>
+  );
 }
 
 function isNetworkFailure(error: unknown): error is TypeError {
@@ -1132,8 +1158,6 @@ export function EditorPage() {
   const [undoDelete, setUndoDelete] = useState<UndoDelete>();
   const [newJumpType, setNewJumpType] = useState<JumpType>('repeat');
   const [newExpressionMeasure, setNewExpressionMeasure] = useState(1);
-  const [tapStatus, setTapStatus] = useState('두 번 이상 일정하게 두드리세요.');
-  const tapTimesRef = useRef<number[]>([]);
   const importRef = useRef<HTMLInputElement>(null);
   const remoteCacheScope = useMemo(
     () => (user && !localSource ? { userId: user.id } : undefined),
@@ -1573,29 +1597,6 @@ export function EditorPage() {
     const result = deleteTempoSection(map, selected.id);
     editMap(result.map);
     setSelectedId(result.selectedId);
-  };
-
-  const tapTempo = () => {
-    const now = performance.now();
-    const previous = tapTimesRef.current.at(-1);
-    tapTimesRef.current =
-      previous !== undefined && now - previous <= 2_000
-        ? [...tapTimesRef.current.slice(-7), now]
-        : [now];
-    const bpm = calculateTapTempo(tapTimesRef.current);
-    if (!bpm || !selected) {
-      setTapStatus('한 번 더 두드리세요.');
-      return;
-    }
-    editMap((current) =>
-      updateSection(current, selected.id, {
-        bpm,
-        ...(selected.tempoChange?.type === 'aTempo'
-          ? { tempoChange: { type: 'aTempo', targetBpm: bpm } }
-          : {}),
-      }),
-    );
-    setTapStatus(`탭 평균 ${bpm} BPM`);
   };
 
   const exportJson = () => {
@@ -2148,11 +2149,19 @@ export function EditorPage() {
                         )
                       }
                     />
-                    <div className="tap-tempo-field">
-                      <span className="fmr-field__label">탭 템포</span>
-                      <Button onClick={tapTempo}>탭 템포</Button>
-                      <small aria-live="polite">{tapStatus}</small>
-                    </div>
+                    <SectionTapTempo
+                      key={JSON.stringify([map.id, selected.id])}
+                      onTempo={(bpm) =>
+                        editMap((current) =>
+                          updateSection(current, selected.id, {
+                            bpm,
+                            ...(selected.tempoChange?.type === 'aTempo'
+                              ? { tempoChange: { type: 'aTempo', targetBpm: bpm } }
+                              : {}),
+                          }),
+                        )
+                      }
+                    />
                     <EditorField
                       label="시작 마디"
                       type="number"

@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createDefaultTempoMap } from '../lib/defaultTempoMap';
 import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
 import { OmrMeasureReview } from './OmrMeasureReview';
 
@@ -43,4 +44,32 @@ it('paginates per part, uses the saved rectangle over a draft, and offers physic
   expect(screen.getByText('악보 1마디')).toBeDefined();
   expect(screen.getByText('원본 위치 미지정')).toBeDefined();
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('shows missing practice ranges once per part even when all its source bars are healthy full rests', () => {
+  const map = createDefaultTempoMap();
+  const rest = { notes: [], durationQuarters: 4, notation: { kind: 'fullRest' as const } };
+  const parts = [
+    { id: 'a', name: '바이올린', measures: [rest, rest] },
+    { id: 'b', name: '피아노', measures: Array.from({ length: map.totalMeasures }, () => rest) },
+  ];
+  const options = {
+    savedRegions: [],
+    draftRegions: [],
+    regionStatus: 'ready' as const,
+    offset: 0,
+    onInspect: vi.fn(),
+  };
+  const view = render(
+    <OmrMeasureReview parts={parts} options={{ ...options, map }} disabled={false} />,
+  );
+  expect(screen.getByText(/악보 1–2마디 · 연습 1–2마디 \(전체 64마디\)/)).toBeInTheDocument();
+  expect(screen.getByText(/연습 3–64마디는 파일 범위 밖/)).toHaveTextContent('발췌 악보');
+  expect(screen.queryAllByRole('listitem')).toHaveLength(0);
+  fireEvent.change(screen.getByLabelText('검토할 파트'), { target: { value: 'b' } });
+  expect(screen.getByText(/연습 1–64마디 \(전체 64마디\)/)).toBeInTheDocument();
+  expect(screen.queryByText(/파트의 반주가 없습니다/)).toBeNull();
+  view.rerender(<OmrMeasureReview parts={parts} options={options} disabled={false} />);
+  expect(screen.getByText(/연결한 템포맵이 없어/)).toBeInTheDocument();
+  expect(screen.queryByText(/전체 64마디/)).toBeNull();
 });

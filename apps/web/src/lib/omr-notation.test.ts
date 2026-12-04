@@ -1,7 +1,7 @@
 import { type TempoMap } from '@feelmyrythm/core';
 import { describe, expect, it } from 'vitest';
 import { parseMusicXmlAccompaniment } from './musicxml-accompaniment';
-import { findOmrMeasureIssues } from './omr-notation';
+import { findOmrMeasureIssues, omrPartCoverage } from './omr-notation';
 
 const divisions = '<attributes><divisions>1</divisions></attributes>';
 const rest = (length: number, full = false) =>
@@ -82,13 +82,22 @@ describe('OMR notation review', () => {
     expect([...findOmrMeasureIssues(parsed, 2, map)]).toEqual([
       [
         'p',
-        [{ scoreMeasure: 2, canonical: 4, written: 0, reason: 'empty', basis: 'map', expected: 4 }],
+        [
+          {
+            scoreMeasure: 2,
+            canonical: 4,
+            written: 0,
+            reason: 'alignmentGap',
+            basis: 'map',
+            expected: 4,
+          },
+        ],
       ],
     ]);
     expect(findOmrMeasureIssues(parsed, -2, map).get('p')?.[0]).toEqual({
       scoreMeasure: 2,
       written: 0,
-      reason: 'empty',
+      reason: 'alignmentGap',
     });
   });
   it('uses explicit inherited additive meter, not the displayed measure number, document cursor sum, implicit pickup, cues, grace or unmapped percussion silence', () => {
@@ -118,7 +127,7 @@ describe('OMR notation review', () => {
       { scoreMeasure: 5, canonical: 5, written: 2, reason: 'short', basis: 'xml', expected: 3 },
     ]);
   });
-  it('skips explicitly notated multiple rests and detects a missing part in timewise scores', () => {
+  it('counts an explicit multiple rest through its entire span in a timewise part, then ends its coverage', () => {
     const xml =
       '<score-timewise><part-list><score-part id="a"/><score-part id="b"/></part-list>' +
       bar(
@@ -133,8 +142,104 @@ describe('OMR notation review', () => {
       bar('b', row('b', note(4))) +
       bar('c', row('b', note(4))) +
       '</score-timewise>';
-    expect([...findOmrMeasureIssues(parts(xml), 0)]).toEqual([
-      ['a', [{ scoreMeasure: 3, canonical: 3, reason: 'empty', written: 0 }]],
-    ]);
+    const result = parts(xml);
+    expect([...findOmrMeasureIssues(result, 0)]).toEqual([]);
+    expect(omrPartCoverage(result[0]!, 0, 3)).toEqual({
+      source: { first: 1, last: 2 },
+      practice: {
+        total: 3,
+        overlap: { first: 1, last: 2 },
+        uncovered: [{ first: 3, last: 3 }],
+        outsideMap: [],
+      },
+    });
+    expect(omrPartCoverage(result[1]!, 0, 3).practice?.uncovered).toEqual([]);
+  });
+});
+
+it('keeps real empty measures and full rests inside a sparse part even at the edges and applies the score offset once', () => {
+  const short = row('p', bar('B', divisions) + bar('D', rest(4, true)));
+  const complete = row(
+    'q',
+    ['A', 'B', 'C', 'D', 'E']
+      .map((id, i) => bar(id, (i === 0 ? divisions : '') + note(4)))
+      .join(''),
+  );
+  const xml = '<score-partwise>' + short + complete + '</score-partwise>';
+  const [p, q] = parts(xml);
+  expect(p!.measures.map((m) => !!m.notation?.alignmentGap)).toEqual([
+    true,
+    false,
+    true,
+    false,
+    true,
+  ]);
+  expect(
+    parseMusicXmlAccompaniment(xml).parts[0]!.measures.every((m) => m.notation === undefined),
+  ).toBe(true);
+  expect(p!.measures.map((m) => m.notes)).toEqual(
+    parseMusicXmlAccompaniment(xml).parts[0]!.measures.map((m) => m.notes),
+  );
+  expect(
+    findOmrMeasureIssues([p!], 1)
+      .get('p')
+      ?.map((i) => i.scoreMeasure),
+  ).toEqual([2, 3]);
+  expect(omrPartCoverage(p!, 1, 7)).toEqual({
+    source: { first: 2, last: 4 },
+    practice: {
+      total: 7,
+      overlap: { first: 3, last: 5 },
+      uncovered: [
+        { first: 1, last: 2 },
+        { first: 6, last: 7 },
+      ],
+      outsideMap: [],
+    },
+  });
+  expect(omrPartCoverage(q!, 0, 5).practice?.uncovered).toEqual([]);
+  expect(omrPartCoverage(p!, 1)).toEqual({ source: { first: 2, last: 4 } });
+  expect(omrPartCoverage(q!, -2, 2).practice).toEqual({
+    total: 2,
+    overlap: { first: 1, last: 2 },
+    uncovered: [],
+    outsideMap: [
+      { first: 1, last: 2 },
+      { first: 5, last: 5 },
+    ],
+  });
+  for (const offset of [-20, 20]) {
+    expect(omrPartCoverage(p!, offset, 10000).practice?.uncovered).toEqual(
+      offset === -20
+        ? [{ first: 1, last: 10000 }]
+        : [
+            { first: 1, last: 21 },
+            { first: 25, last: 10000 },
+          ],
+    );
+    expect(omrPartCoverage(p!, offset, 2).practice).toEqual({
+      total: 2,
+      overlap: undefined,
+      uncovered: [{ first: 1, last: 2 }],
+      outsideMap: [{ first: 2, last: 4 }],
+    });
+  }
+});
+it('includes the physical pickup once and makes a declared timewise part with no source bars explicit', () => {
+  const xml =
+    '<score-timewise><part-list><score-part id="a"/><score-part id="b"/></part-list>' +
+    '<measure number="0" implicit="yes">' +
+    row('a', divisions + note(1)) +
+    '</measure>' +
+    bar('1', row('a', rest(4, true))) +
+    '</score-timewise>';
+  const [a, b] = parts(xml);
+  expect(omrPartCoverage(a!, 0, map.totalMeasures).practice?.uncovered).toEqual([
+    { first: 3, last: 5 },
+  ]);
+  expect(findOmrMeasureIssues([a!], 0, map).size).toBe(0);
+  expect(omrPartCoverage(b!, 0, 5)).toEqual({
+    source: undefined,
+    practice: { total: 5, overlap: undefined, uncovered: [{ first: 1, last: 5 }], outsideMap: [] },
   });
 });

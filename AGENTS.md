@@ -197,9 +197,12 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - **악보 목록** — IndexedDB v5는 개인 악보와 사용자별 원격 악보 캐시에서 곡·ID·파일명·종류·MIME·수정일과 선택 악기명을 인덱스 키로 조회한다. 원본 PDF·MusicXML·반주 첨부는 선택한 악보를 열 때 복원하고, 원격 목록 정리는 사용자·곡별 캐시 키만 조회한다. 기존 v3/v4 행과 악기명 미지정 악보도 색인한다.
 - **연습 버전** — 로컬 IndexedDB는 v4부터 버전명·그룹·태그·악기·반주 파트명 색인과 개별 연습 사본을 별도 store에 원자적으로 보관한다. 이름·그룹·태그를 정리할 때 두 store를 함께 갱신하고 저장된 연주 설정을 유지한다. 기존 v3의 계정별 원격 캐시를 보존한다. 이전 앱 창이 저장소 이행을 막으면 다른 창을 닫으라는 안내를 표시하고, 닫은 뒤 재시도하면 같은 이행 요청으로 이어간다. 사본에는 마디 매핑·오프셋, 템포맵, 반주 파일과 파트, 시작 마디·예비박 설정이 포함된다. 원격 템포맵 복원은 기존 revision을 보존하고 합주방은 생성 요청에서 지정한 곡의 revision을 고정한다.
 
+- 그룹 반주 검토에서 리더는 연결된 템포맵 전체로 선택 파트의 재생 가능 여부를 확인한다. 맵이 없는 곡은 최신본 404와 빈 이력으로 확인하고, 조회가 실패하면 다시 불러온다. 단원은 현재 시작 마디·연습 범위에서 재생할 수 있는 파트를 추가하고 기존 선택을 유지할 수 있다. 인식 파일의 파트별 범위 앞뒤로 비는 연습 마디는 발췌 여부와 함께 안내하며 인식 오류 개수에서 제외한다.
+
 ### Application UX and install surface
 
 - **패드·데스크톱 메트로놈** — 폭 600px·높이 600px 이상 또는 폭 840px 이상은 `.metronome-page--workspace`를 쓴다. 폰 레이아웃은 폭 599px 이하 또는 600–839px·높이 599px 이하로 한정한다. 작업 공간은 최대 1280px이며 1000px부터 재생 카드/280px 설정 패널을 나눈다. 박자·시작 마디·강세·볼륨·예비박을 항상 표시하고 48px 텍스트 재생 버튼과 ±1/±5·직접 탭 조작을 제공한다. 일반 작업 공간 배경은 고정하며 fullscreen의 기존 반응은 유지한다. 1000px 이상 연습일지는 작성/기록 두 열, 설정은 테마·저장 공간/메트로놈 기본값 두 열을 쓴다. 폰 메트로놈의 크기·밝기·탭·집중·진행 배경은 유지한다. 탭 템포의 기본 입력은 20–400 BPM의 눌림 간격을 쓰고, 설정에서 예전 클릭 시각·2초 재시작 방식으로 복귀할 수 있다.
+- 구간 편집기의 탭은 맵 또는 구간을 바꾸면 새 측정을 시작한다. 기본값은 포인터를 누른 간격 또는 키보드 활성화 간격의 중앙값이다. 기존 방식을 선택하면 편집기에서는 클릭 간격 평균과 2초 재시작을 유지한다.
 - 시작·쉼표 뒤 재진입 예비박은 같은 오디오 frame/rAF를 따르는 비모달 팝업 카드로 표시한다. `예비박` 라벨, 기존 `--count-in` 색, 큰 카운트다운과 진입할 마디 문구를 박 시각화 영역 위에 두며 정지·메뉴 조작을 덮거나 focus를 이동하지 않는다. 본박 시작·정지 즉시 제거하고 해당 예비박이 꺼져 있으면 표시하지 않는다. 모바일 일반·집중, desktop/fullscreen, 세션·단독 악보에 같은 규칙을 적용하며 embedded score에는 세션 표시만 한 번 둔다. 모바일 팝업은 큰 숫자 영역에만 두고 하단 원형 영역의 중복 countdown과 배경 progress를 끈다. 짧은 악보 바는 높이에 맞춘 가로형 카드를 사용하고 reduced motion에서는 숫자만 바꾼다. 공용 `BeatVisualizer`의 기본 inline 표시 계약은 호환 유지한다. 예비박 팝업과 앱의 상태 문구는 4/4 한 마디에서 `3 → 2 → 1 → 0`으로 표시하며, 마지막 `0`의 한 박이 끝나면 본박으로 들어간다.
 - AppShell의 본문 scroller는 history entry별 위치를 보존해 POP 탐색에서 복원하고, 새 탐색은 맨 위에서 시작한다. 페이지 전환 후 기본 초점은 `h1`으로 한 번 이동한다. 화면이 준비되기 전에 사용자가 선택한 조작의 초점을 보존하고 browser POP은 모바일 더보기 overlay를 닫는다.
 - 폭 839px 이하 AppShell은 topbar를 제거하고 하단 `더보기`에 Bonifacio 복귀·테마·설정·계정/로그인·managed SSO 운영 안내를 제공한다. 840px 이상은 topbar를 유지한다. 모바일 본문에는 `env(safe-area-inset-top)`을 보존하고 하단 내비게이션은 별도 grid row를 유지한다. Bonifacio 복귀는 브라우저 전용이며 Capacitor에서는 숨긴다.
@@ -207,7 +210,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - 대규모 workspace는 root `/groups`를 권위 요청으로 두고 members·projects·repertoire leaf 요청을 최대 6개로 제한한다. leaf 일부가 실패해도 성공한 그룹·곡은 계속 노출하고 누락 영역과 재시도를 별도로 표시한다.
 - 그룹 연습 버전 검색은 멤버십·ready 악보 범위에서 `GET /groups/{id}/practice-versions`로 조회한다. Dashboard 첫 로드에는 호출하지 않고 그룹 검색의 각 페이지·조건 변경은 요약 목록 요청 하나를 쓴다. 생성 시각과 ID 기준 최근순 25개이며 마디 매핑·악보 원본·승인 XML은 개별 버전을 열 때만 읽는다.
 - 공유 버전의 분류 태그는 최대 8개, 각 32자다. 앞뒤 공백·빈 항목·중복을 정리해 입력 순서대로 저장한다. 리더 이상이 생성하거나 `PUT /scores/{scoreId}/practice-versions/{versionId}/tags`에서 `expectedTagRevision`으로 태그만 수정한다. 동시 변경은 409다. 그룹 구성원은 부분 검색과 정확한 태그 필터를 함께 쓰며 그룹 전체 ready 악보에서 많이 쓰는 태그 24개를 받는다. 태그 수정은 생성 순서와 재생 설정을 보존한다.
-- 세션의 ready/start/stop은 서버 roster/transport acknowledgment 또는 5초 timeout 전까지 pending으로 잠가 중복 전송을 막는다. Clipboard API가 없거나 거부되면 선택 가능한 read-only 초대 URL과 재시도를 제공한다.
+- Android 네이티브 `stopped` 이벤트의 `audioFocusLoss`는 합주에서 해당 기기의 재합류로 처리하고 `naturalEnd`·`mediaControl`의 정지 처리를 유지한다. 세션의 ready/start/stop은 서버 roster/transport acknowledgment 또는 5초 timeout 전까지 pending으로 잠가 중복 전송을 막는다. Clipboard API가 없거나 거부되면 선택 가능한 read-only 초대 URL과 재시도를 제공한다.
 - 세션은 참가자별 준비 상태와 준비 인원수를 표시한다. 작은 화면은 박자·현재 마디·준비·리더 시작/정지를 먼저 두고 참가자 목록은 sheet, 시작 마디·pass·예비박은 `재생 설정`, RTT·revision은 접는 연결 정보로 분리한다. 핵심 조작은 stage 안의 일반 문서 흐름에 두며 하단 고정 overlay로 겹치지 않게 한다.
 - 합주 연결 정보의 시계 차이 범위는 최신 채택 표본의 중간값에서 네트워크 왕복 지연의 절반(±RTT/2)이다. 가입 확인, 시계 표본의 통신 불확실성, 기기 간 음향 지연을 구분한다. 첫 유효 표본과 재접속 측정 전에는 범위를 표시하지 않는다. 새 소켓의 초기 시계 차이는 미확정이며, 유효한 측정값 0 ms와 구분해 진행 중인 출력 보정을 보류한다.
 - 악보 파트 선택은 `tablist`/`tab`/`tabpanel`과 roving tab index·화살표/Home/End를 사용하고, Editor의 표 모드는 native `table`/column header/row header를 사용한다. 악보 표면의 필기·매핑은 pointer capture와 현재 `pointerId`만 처리해 stylus 입력에 다른 pointer가 섞이지 않게 한다.

@@ -32,7 +32,7 @@ function pluginFixture() {
     setVolume,
     stop,
     removeListener,
-    emitStopped: () => stoppedListener?.({ reason: 'mediaControl' }),
+    emitStopped: (reason = 'mediaControl') => stoppedListener?.({ reason }),
   };
 }
 
@@ -86,6 +86,34 @@ describe('NativeAudioEngine', () => {
     });
     expect(() => engine.scheduleClick(1, 'beat')).toThrow(/start/);
     expect(() => engine.setVolume(2)).toThrow(/between 0 and 1/);
+  });
+
+  it('treats Android focus loss as local rejoin while a room is listening for interruptions', async () => {
+    const fixture = pluginFixture();
+    const engine = new NativeAudioEngine({ plugin: fixture.plugin });
+    const onInterrupted = vi.fn();
+    const onStopped = vi.fn();
+    engine.onInterrupted = onInterrupted;
+    engine.onStopped = onStopped;
+    await engine.start();
+    fixture.emitStopped('audioFocusLoss');
+    fixture.emitStopped('audioFocusLoss');
+    expect(onInterrupted).toHaveBeenCalledTimes(1);
+    expect(onStopped).not.toHaveBeenCalled();
+    expect(engine.now()).toBe(0);
+
+    await engine.start();
+    fixture.emitStopped('naturalEnd');
+    await engine.start();
+    fixture.emitStopped('mediaControl');
+    expect(onInterrupted).toHaveBeenCalledTimes(1);
+    expect(onStopped).toHaveBeenCalledTimes(2);
+
+    engine.onInterrupted = null;
+    await engine.start();
+    fixture.emitStopped('audioFocusLoss');
+    expect(onStopped).toHaveBeenCalledTimes(3);
+    await engine.dispose();
   });
 
   it('surfaces native media-control and natural stops to the owner', async () => {

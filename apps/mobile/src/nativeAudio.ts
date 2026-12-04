@@ -36,6 +36,7 @@ const NativeAudio = registerPlugin<NativeAudioPluginContract>('NativeAudio');
 export class NativeAudioEngine implements CancellableAudioEngine {
   readonly schedulingStrategy = 'entireTimeline' as const;
   onStopped: (() => void) | null = null;
+  onInterrupted: (() => void) | null = null;
 
   private readonly plugin: NativeAudioPluginContract;
   private readonly performanceNow: () => number;
@@ -53,10 +54,11 @@ export class NativeAudioEngine implements CancellableAudioEngine {
     this.performanceNow = options.performanceNow ?? (() => performance.now());
     this.volume = normalizeVolume(options.volume ?? 0.8);
     this.listenerHandle =
-      this.plugin.addListener?.('stopped', () => {
+      this.plugin.addListener?.('stopped', ({ reason }) => {
         if (!this.started) return;
         this.started = false;
-        this.onStopped?.();
+        if (reason === 'audioFocusLoss' && this.onInterrupted) this.onInterrupted();
+        else this.onStopped?.();
       }) ?? Promise.resolve(null);
   }
 
@@ -122,6 +124,7 @@ export class NativeAudioEngine implements CancellableAudioEngine {
     await this.operations;
     await (await this.listenerHandle)?.remove();
     this.onStopped = null;
+    this.onInterrupted = null;
     this.throwAsynchronousError();
   }
 

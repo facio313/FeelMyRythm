@@ -2,7 +2,7 @@ import type { TempoMap } from '@feelmyrythm/core';
 import { Button } from '@feelmyrythm/ui';
 import { useMemo, useState } from 'react';
 import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
-import { findOmrMeasureIssues, type MeasureToReview } from '../lib/omr-notation';
+import { findOmrMeasureIssues, omrPartCoverage, type MeasureToReview } from '../lib/omr-notation';
 import type { OmrDraft } from '../lib/scoreApi';
 
 export type ReviewRegion = OmrDraft['regions'][number];
@@ -22,6 +22,8 @@ export interface OmrReviewOptions extends OmrReviewLocation {
 
 const number = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 3 });
 function description(issue: MeasureToReview) {
+  if (issue.reason === 'alignmentGap')
+    return '다른 파트와 번호를 맞춘 자리입니다. 이 파트에는 해당 마디가 기록되지 않았습니다.';
   if (issue.reason === 'empty') return '기보한 음표와 쉼표가 없습니다.';
   if (issue.reason === 'restsOnly') return '쉼표만 있습니다. 기준 마디 길이를 확인할 수 없습니다.';
   const basis = issue.basis === 'map' ? '연결한 템포맵' : '인식한 박자표';
@@ -34,6 +36,48 @@ function description(issue: MeasureToReview) {
     number.format(issue.expected!) +
     '개보다 ' +
     (issue.reason === 'short' ? '짧습니다.' : '깁니다.')
+  );
+}
+
+function barText(range: { first: number; last: number }) {
+  return (
+    (range.first === range.last ? String(range.first) : range.first + '–' + range.last) + '마디'
+  );
+}
+
+function Coverage({ range }: { range: ReturnType<typeof omrPartCoverage> }) {
+  const practice = range.practice;
+  return (
+    <div>
+      <p>
+        {range.source
+          ? '이 파트의 파일 범위 · 악보 ' + barText(range.source)
+          : '인식한 파일에 이 파트의 기보 마디가 없습니다.'}
+        {practice &&
+          (practice.overlap
+            ? ' · 연습 ' + barText(practice.overlap) + ' (전체 ' + practice.total + '마디)'
+            : ' · 연결한 연습 ' +
+              barText({ first: 1, last: practice.total }) +
+              '와 겹치는 구간이 없습니다.')}
+      </p>
+      {practice ? (
+        <>
+          {practice.uncovered.length > 0 && (
+            <p>
+              연습 {practice.uncovered.map(barText).join(', ')}는 파일 범위 밖이어서 이 파트의
+              반주가 없습니다. 발췌 악보라면 의도한 범위인지 확인하세요.
+            </p>
+          )}
+          {practice.outsideMap.length > 0 && (
+            <p>
+              악보 {practice.outsideMap.map(barText).join(', ')}는 연결한 연습 범위 밖에 있습니다.
+            </p>
+          )}
+        </>
+      ) : (
+        <p>연결한 템포맵이 없어 연습 마디와 파일 범위를 대조할 수 없습니다.</p>
+      )}
+    </div>
   );
 }
 
@@ -65,18 +109,33 @@ export function OmrMeasureReview({
   }, [options.savedRegions, options.draftRegions]);
   const [selection, setSelection] = useState('');
   const [start, setStart] = useState(0);
-  const active = issues.has(selection) ? selection : issues.keys().next().value;
-  const rows = active ? issues.get(active)! : [];
+  const totalMeasures = options.map?.totalMeasures;
+  const coverages = useMemo(
+    () =>
+      new Map(parts.map((part) => [part.id, omrPartCoverage(part, options.offset, totalMeasures)])),
+    [parts, options.offset, totalMeasures],
+  );
+  const active = coverages.has(selection)
+    ? selection
+    : (parts.find(
+        (part) => issues.has(part.id) || coverages.get(part.id)?.practice?.uncovered.length,
+      )?.id ?? parts[0]?.id);
+  const coverage = active ? coverages.get(active) : undefined;
+  const rows = (active ? issues.get(active) : undefined) ?? [];
   const total = [...issues.values()].reduce((count, partRows) => count + partRows.length, 0);
   const first = Math.min(start, Math.max(0, Math.floor((rows.length - 1) / pageSize) * pageSize));
-  if (!total) return <p>마디 검토에서 빈 기보나 확인할 길이 차이를 찾지 못했습니다.</p>;
+  if (!parts.length) return <p>검토할 파트를 확인하지 못했습니다.</p>;
   return (
     <details open>
-      <summary>원본과 대조할 마디 · 파트별 {total}건</summary>
-      <p className="subtle">
-        표시한 마디를 원본 악보와 대조해 주세요. 음높이와 쉼표를 포함한 전체 인식 정확도는 따로
-        확인해야 합니다.
-      </p>
+      <summary>
+        {total ? '원본과 대조할 마디 · 파트별 ' + total + '건' : '인식한 마디 범위'}
+      </summary>
+      {total > 0 && (
+        <p className="subtle">
+          표시한 마디를 원본 악보와 대조해 주세요. 음높이와 쉼표를 포함한 전체 인식 정확도는 따로
+          확인해야 합니다.
+        </p>
+      )}
       <label>
         검토할 파트
         <select
@@ -86,15 +145,17 @@ export function OmrMeasureReview({
             setStart(0);
           }}
         >
-          {parts
-            .filter((part) => issues.has(part.id))
-            .map((part) => (
-              <option key={part.id} value={part.id}>
-                {part.name} ({part.id}) · {issues.get(part.id)!.length}건
-              </option>
-            ))}
+          {parts.map((part) => (
+            <option key={part.id} value={part.id}>
+              {part.name} ({part.id}) · {issues.get(part.id)?.length ?? 0}건
+            </option>
+          ))}
         </select>
       </label>
+      {coverage && <Coverage range={coverage} />}
+      {coverage?.source && !rows.length && (
+        <p>이 파트의 기보 범위에서 빈 기보나 확인할 길이 차이를 찾지 못했습니다.</p>
+      )}
       <ul>
         {rows.slice(first, first + pageSize).map((issue) => {
           const match = regions.get(issue.scoreMeasure);

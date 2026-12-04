@@ -588,5 +588,60 @@ test('adds, changes, and removes D.C., D.S., Fine, and Coda through named fields
   await tap.click();
   await page.waitForTimeout(600);
   await tap.click();
-  await expect(page.getByText(/탭 평균 \d+ BPM/)).toBeVisible();
+  await expect(page.getByText(/탭 측정 \d+ BPM/)).toBeVisible();
+});
+
+test('taps a slow tempo into one section and starts a fresh series in the next', async ({
+  page,
+}) => {
+  await page.goto('/feelmyrythm/editor');
+  const section = page.locator('.section-properties');
+  const bpm = section.getByLabel('BPM', { exact: true });
+  await expect(bpm).toHaveValue('100');
+  const tap = section.getByRole('button', { name: '탭 템포', exact: true });
+  await tap.scrollIntoViewIfNeeded();
+  const box = await tap.boundingBox();
+  if (!box) throw new Error('Section tap button is missing');
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.clock.install({ time: new Date('2026-01-01T12:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T12:01:00Z'));
+  await page.mouse.down();
+  await page.clock.runFor(40);
+  await page.mouse.up();
+  await page.clock.runFor(2460);
+  await page.mouse.down();
+  await page.clock.runFor(400);
+  await page.mouse.up();
+  await expect(bpm).toHaveValue('24');
+  await page.clock.resume();
+  await page.getByRole('button', { name: '구간 나누기' }).click();
+  const split = page.getByRole('dialog', { name: '구간 나누기' });
+  await split.getByRole('spinbutton').fill('4');
+  await split.getByRole('button', { name: '나누기' }).click();
+  await tap.focus();
+  await page.keyboard.press('Enter');
+  await expect(section.getByText('한 번 더 두드리세요.')).toBeVisible();
+  await expect(bpm).toHaveValue('24');
+});
+
+test('keeps the original section tap average and two-second restart in classic mode', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('fmr.tapTempoMode', 'classic'));
+  await page.goto('/feelmyrythm/editor');
+  const section = page.locator('.section-properties');
+  const tap = section.getByRole('button', { name: '탭 템포', exact: true });
+  await tap.focus();
+  await page.clock.install({ time: new Date('2026-01-01T12:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T12:01:00Z'));
+  await page.keyboard.press('Enter');
+  for (const interval of [400, 650, 860]) {
+    await page.clock.runFor(interval);
+    await page.keyboard.press('Enter');
+  }
+  await expect(section.getByText('탭 평균 94 BPM')).toBeVisible();
+  await page.clock.runFor(2500);
+  await page.keyboard.press('Enter');
+  await expect(section.getByText('한 번 더 두드리세요.')).toBeVisible();
+  await expect(section.getByLabel('BPM', { exact: true })).toHaveValue('94');
 });

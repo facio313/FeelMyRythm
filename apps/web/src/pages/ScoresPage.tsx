@@ -74,7 +74,7 @@ import { PageHeader } from '../components/PageHeader';
 import { PdfPage } from '../components/PdfPage';
 import { ScoreImage } from '../components/ScoreImage';
 import { MarkdownContent } from '../components/MarkdownContent';
-import { ApiError } from '../lib/api';
+import { type ApiClient, ApiError } from '../lib/api';
 import { AnnotationSyncClient, type AnnotationConnectionState } from '../lib/annotationClient';
 import { useAuth } from '../lib/auth';
 import { localDb, type LocalMeasureMap, type LocalScore } from '../lib/localDb';
@@ -214,6 +214,26 @@ function supportsScore(file: File, contentType: string): boolean {
 
 function isNetworkFailure(error: unknown): boolean {
   return error instanceof TypeError && /fetch|network|load/i.test(error.message);
+}
+
+async function readScoreTempoMap(client: ApiClient, repertoireId: string) {
+  const path = `/repertoire/${encodeURIComponent(repertoireId)}/tempomap`;
+  try {
+    return await client.get<ServerTempoMap>(path);
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 404) throw error;
+    // A missing or inaccessible repertoire may also return 404.
+    const history = await client
+      .get<components['schemas']['TempoMapRevisionSummary'][]>(`${path}/history`)
+      .catch((reason: unknown) => {
+        if (!isNetworkFailure(reason)) throw reason;
+        throw new Error('이 곡의 템포맵 버전 기록을 확인하지 못했습니다. 다시 시도해 주세요.', {
+          cause: reason,
+        });
+      });
+    if (Array.isArray(history) && history.length === 0) return undefined;
+    throw error;
+  }
 }
 
 function nextMeasureNumber(map?: LocalMeasureMap): number {
@@ -661,10 +681,10 @@ function ScoresPageContent({
     (localPlaybackReady &&
       (!requestedVersionId || (practiceVersion && playbackMap === practiceVersion.tempoMap)));
   const [linkingTempoMap, setLinkingTempoMap] = useState(false);
-  const [playbackNotice, setPlaybackNotice] = useState<{
-    message: string;
-    tone: 'warning' | 'danger';
-  }>();
+  const playbackLoad = useRef<AbortController | undefined>(undefined);
+  const [playbackNotice, setPlaybackNotice] = useState<
+    { tone: 'empty' } | { message: string; tone: 'warning' | 'danger' }
+  >();
   const [uploading, setUploading] = useState(false);
   const [scoreLoadError, setScoreLoadError] = useState<string>();
   const [scoreDataWarnings, setScoreDataWarnings] = useState<string[]>([]);
@@ -802,10 +822,11 @@ function ScoresPageContent({
 
   useEffect(() => {
     if (!setPlaybackMap) return;
-    let active = true;
+    const load = new AbortController();
+    playbackLoad.current = load;
     void (async () => {
       await Promise.resolve();
-      if (!active) return;
+      if (load.signal.aborted) return;
       setPlaybackReady(false);
       setPlaybackNotice(undefined);
       try {
@@ -817,19 +838,21 @@ function ScoresPageContent({
           return;
         }
         if (remoteMode && repertoireItemId) {
-          const response = await client.get<ServerTempoMap>(
-            `/repertoire/${encodeURIComponent(repertoireItemId)}/tempomap`,
-          );
+          const response = await readScoreTempoMap(client, repertoireItemId);
+          if (load.signal.aborted) return;
+          if (!response) {
+            setPlaybackNotice({ tone: 'empty' });
+            return;
+          }
           const data: unknown = response.data;
           assertValidTempoMap(data);
           const map = { ...data, repertoireItemId, revision: response.revision };
-          if (!active) return;
           setPlaybackMap(map);
           setPlaybackReady(true);
           try {
             await localDb.putTempoMap(map, remoteCacheScope);
           } catch (cacheError) {
-            if (active) {
+            if (!load.signal.aborted) {
               notify({
                 title: '재생은 준비됐지만 템포맵 사본을 저장하지 못했습니다.',
                 description: cacheError instanceof Error ? cacheError.message : String(cacheError),
@@ -843,7 +866,7 @@ function ScoresPageContent({
         const localMap = selected.tempoMapId
           ? await localDb.getTempoMap(selected.tempoMapId)
           : createDefaultTempoMap(selected.repertoireItemId);
-        if (!active) return;
+        if (load.signal.aborted) return;
         if (!localMap) {
           setPlaybackNotice({
             message: '이 악보에 연결된 로컬 템포맵을 찾지 못했습니다.',
@@ -854,7 +877,7 @@ function ScoresPageContent({
         setPlaybackMap(localMap);
         setPlaybackReady(true);
       } catch (error) {
-        if (!active) return;
+        if (load.signal.aborted) return;
         if (!remoteMode || !repertoireItemId || !isNetworkFailure(error)) {
           setPlaybackNotice({
             message: error instanceof Error ? error.message : String(error),
@@ -863,7 +886,7 @@ function ScoresPageContent({
           return;
         }
         const cached = await localDb.getTempoMapForRepertoire(repertoireItemId, remoteCacheScope);
-        if (!active) return;
+        if (load.signal.aborted) return;
         if (!cached) {
           setPlaybackNotice({
             message: '네트워크에 연결할 수 없고 저장된 템포맵도 없습니다.',
@@ -879,9 +902,7 @@ function ScoresPageContent({
         });
       }
     })();
-    return () => {
-      active = false;
-    };
+    return () => load.abort();
   }, [
     client,
     notify,
@@ -1387,12 +1408,7 @@ function ScoresPageContent({
   ): Promise<PendingTempoDraft> {
     const [draft, current] = await Promise.all([
       createMusicXmlDraft(client, targetId, file),
-      client
-        .get<ServerTempoMap>(`/repertoire/${encodeURIComponent(targetId)}/tempomap`)
-        .catch((error: unknown) => {
-          if (error instanceof ApiError && error.status === 404) return undefined;
-          throw error;
-        }),
+      readScoreTempoMap(client, targetId),
     ]);
     return {
       draft,
@@ -2284,12 +2300,16 @@ function ScoresPageContent({
       const data: unknown = response.data;
       assertValidTempoMap(data);
       const saved = { ...data, repertoireItemId: targetRepertoireId, revision: response.revision };
-      await localDb.putTempoMap(saved, remoteCacheScope);
-      if (activeRepertoireIdRef.current !== targetRepertoireId) return;
-      setPlaybackMap(saved);
-      setPlaybackReady(true);
-      setPendingTempoDraft((current) => (current === targetDraft ? undefined : current));
-      notify({ title: 'MusicXML 초안을 템포맵으로 저장했습니다.', tone: 'success' });
+      if (activeRepertoireIdRef.current === targetRepertoireId) {
+        // An earlier read may still be confirming the old 404 when this save succeeds.
+        playbackLoad.current?.abort();
+        setPlaybackMap(saved);
+        setPlaybackReady(true);
+        setPlaybackNotice(undefined);
+        setPendingTempoDraft((current) => (current === targetDraft ? undefined : current));
+        notify({ title: 'MusicXML 초안을 템포맵으로 저장했습니다.', tone: 'success' });
+      }
+      await updateOfflineCopy(localDb.putTempoMap(saved, remoteCacheScope), '템포맵');
     } catch (error) {
       notify({
         title: 'MusicXML 템포맵 초안을 저장하지 못했습니다.',
@@ -2760,11 +2780,25 @@ function ScoresPageContent({
           role={playbackNotice.tone === 'danger' ? 'alert' : 'status'}
         >
           <strong>
-            {playbackNotice.tone === 'danger'
-              ? '재생 템포맵을 준비하지 못했습니다.'
-              : '저장된 템포맵을 사용합니다.'}
+            {
+              {
+                empty: '아직 저장된 템포맵이 없습니다.',
+                danger: '재생 템포맵을 준비하지 못했습니다.',
+                warning: '저장된 템포맵을 사용합니다.',
+              }[playbackNotice.tone]
+            }
           </strong>
-          <span>{playbackNotice.message}</span>
+          {playbackNotice.tone !== 'empty' ? (
+            <span>{playbackNotice.message}</span>
+          ) : canManageScores ? (
+            <span>
+              {selected
+                ? '구간 편집에서 첫 템포맵을 만들거나, 악보에서 인식한 박자와 마디를 검토해 저장하세요.'
+                : '이 곡에서 사용할 악보를 먼저 가져오세요.'}
+            </span>
+          ) : repertoireAccess.data?.role === 'member' ? (
+            <span>프로젝트 리더에게 첫 템포맵 작성을 요청하세요.</span>
+          ) : null}
           <Button onClick={() => setScoreReloadToken((current) => current + 1)}>
             템포맵 다시 불러오기
           </Button>
@@ -3123,6 +3157,9 @@ function ScoresPageContent({
           client={client}
           scoreId={selected.id}
           scoreName={selected.name}
+          startMeasure={currentMeasure}
+          tempoMapUnconfirmed={playbackNotice ? playbackNotice.tone !== 'empty' : !playbackReady}
+          {...(practiceLoop ? { practiceLoop } : {})}
           canManage={canManageScores}
           playing={metronome.playing}
           reviewLocation={{

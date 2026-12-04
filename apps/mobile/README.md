@@ -37,7 +37,7 @@ adb shell am start -W -a android.intent.action.VIEW -d 'https://bonifacio.work/f
 - iOS `NativeAudioEngine`은 사용자의 재생·세션 준비·합류 제스처에서 `AVAudioSession.Category.playback`과 `AVAudioEngine`을 활성화해 무음 스위치와 독립적으로 재생하고, `UIBackgroundModes/audio`에서 native queue를 계속 소비한다.
 - 세션의 `prepareAudio()`는 엔진만 준비하고 클릭 예약·시각화·Keep Awake는 시작하지 않는다. 준비 완료 뒤 READY/START를 보내며 진행 중인 방의 미준비 사용자는 `소리 켜고 합류`를 눌러 다음 마디 경계에 합류한다.
 - iOS와 Android 모두 튜너용 마이크 권한을 선언한다. 권한은 WebView가 실제로 마이크를 요청할 때 사용자에게 표시된다.
-- Android `NativeAudioEngine`은 Gradle Prefab이 CMake에 제공하는 Oboe 1.10.0 low-latency float stream으로 전체 타임라인을 재생한다. `mediaPlayback` foreground service는 audio focus, MediaStyle 정지 action, 자연 종료를 관리하며 하드웨어 볼륨 키는 music stream을 제어한다.
+- Android `NativeAudioEngine`은 Gradle Prefab이 CMake에 제공하는 Oboe 1.10.0 low-latency float stream으로 전체 타임라인을 재생한다. `mediaPlayback` foreground service는 audio focus, MediaStyle 정지 action, 자연 종료를 관리하며 하드웨어 볼륨 키는 music stream을 제어한다. Android가 오디오 재생 권한을 완전히 회수하면 서비스가 이 기기의 출력을 멈춘다. 합주 중에는 **소리 켜고 합류**로 다음 마디 첫 박에 복귀한다. 알림에서 직접 정지하거나 곡이 끝났을 때는 정지 처리를 따른다. [Android 오디오 포커스 동작](https://developer.android.com/media/optimize/audio-focus)
 - `@capacitor-community/keep-awake`는 재생 중 화면 꺼짐을 막고 정지 시 다시 허용한다. Android 구현은 `FLAG_KEEP_SCREEN_ON`을 사용하므로 별도 `WAKE_LOCK` 권한이 필요하지 않다.
 - 단독 악보에서 음높이가 있는 파트나 지원하는 General MIDI 드럼·심벌 파트를 반주로 선택하면 전경의 Web Audio 엔진 하나에 반주와 클릭을 함께 예약한다. 이후 클릭만 재생할 때는 기존 네이티브 큐를 다시 사용한다. 엔진을 교체할 때는 이전 출력 세션의 종료를 기다리고, 새 엔진을 한 번 준비한 뒤 그 시계에 첫 박을 예약한다. 이때 정지하거나 악보를 닫으면 새 재생을 취소한다. 단독 악보의 예비박 길이는 저장된 템포맵을 따른다. 반주를 선택한 상태의 앱 잠금·화면 꺼짐 재생은 실제 기기 검증 대상이다.
 

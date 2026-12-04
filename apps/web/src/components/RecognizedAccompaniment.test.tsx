@@ -5,6 +5,7 @@ import { useCallback, useState, type ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import duet from '../../../../e2e/fixtures/two-tempo-duet.musicxml?raw';
 import { ApiClient } from '../lib/api';
+import { createDefaultTempoMap } from '../lib/defaultTempoMap';
 import { RecognizedAccompaniment } from './RecognizedAccompaniment';
 
 type ReviewProps = ComponentProps<typeof RecognizedAccompaniment>;
@@ -25,7 +26,11 @@ function requestUrl(input: RequestInfo | URL) {
   return new URL(input instanceof Request ? input.url : input, window.location.href);
 }
 
-function mountReview(canManage: boolean, reviewLocation?: ReviewProps['reviewLocation']) {
+function mountReview(
+  canManage: boolean,
+  reviewLocation?: ReviewProps['reviewLocation'],
+  playback: Pick<ReviewProps, 'startMeasure' | 'tempoMapUnconfirmed'> = {},
+) {
   const client = new ApiClient(() => null, vi.fn());
   const onSelect = vi.fn<ReviewProps['onChange']>();
   function Review() {
@@ -40,6 +45,7 @@ function mountReview(canManage: boolean, reviewLocation?: ReviewProps['reviewLoc
         scoreName="봄 합주.op.12.PDF"
         canManage={canManage}
         playing={false}
+        {...playback}
         {...(reviewLocation ? { reviewLocation } : {})}
         {...(selection ? { selection } : {})}
         onRelease={release}
@@ -336,3 +342,139 @@ it('looks up the matching earlier successful ink region only when reviewing a ca
   expect(inspect).toHaveBeenLastCalledWith(region, 4);
   expect(reads).toBe(2);
 });
+
+function loadDuetWithLongPianoNote() {
+  let approvedId: string | null = 'published';
+  const writes: unknown[] = [];
+  function xml(length: number) {
+    const measures = (pitch: string, duration: number) => `<measure number="1"><attributes>
+      <divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <note><pitch><step>${pitch}</step><octave>4</octave></pitch><duration>${duration}</duration><voice>1</voice></note></measure>
+      <measure number="2"><note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration></note></measure>`;
+    return `<score-partwise><part-list>
+      <score-part id="v"><part-name>Voice</part-name></score-part>
+      <score-part id="p"><part-name>Piano</part-name></score-part></part-list>
+      <part id="v">${measures('C', 1)}</part><part id="p">${measures('F', length)}</part></score-partwise>`;
+  }
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input, init = {}) => {
+      const url = requestUrl(input);
+      if (init.method === 'PUT') {
+        if (typeof init.body !== 'string') throw new Error('Expected a JSON approval request');
+        const body = JSON.parse(init.body) as { draftJobId: string | null };
+        writes.push(body);
+        approvedId = body.draftJobId;
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname.endsWith('/status'))
+        return Response.json({ draftJobId: 'candidate', approvedJobId: approvedId });
+      if (url.pathname.endsWith('/omr-drafts/candidate'))
+        return Response.json({
+          id: 'candidate',
+          scoreId: 'score-a',
+          status: 'succeeded',
+          regions: [],
+        });
+      const trimmed = url.searchParams.get('trimMeasureOverruns') === 'true';
+      return Response.json({
+        jobId: url.searchParams.get('draftJobId') ?? approvedId,
+        musicXml: xml(trimmed ? 4 : 5),
+        trimMeasureOverruns: trimmed,
+      });
+    }),
+  );
+  return writes;
+}
+function practiceLocation() {
+  return { map: createDefaultTempoMap(), offset: 0, savedRegions: [], onInspect: vi.fn() };
+}
+
+it('checks the chosen parts against the entire map before replacing an approval, retaining the original download and cancellation', async () => {
+  const writes = loadDuetWithLongPianoNote();
+  mountReview(true, practiceLocation(), { startMeasure: 2 });
+  const examine = () => screen.findByRole('button', { name: '인식한 반주 검토' });
+  fireEvent.click(await examine());
+  await screen.findByText(/^반주 파트 ·/);
+  openParts();
+  const piano = await screen.findByRole('checkbox', { name: 'Piano' });
+  const voice = screen.getByRole('checkbox', { name: 'Voice' });
+  fireEvent.click(piano);
+  const share = screen.getByRole('button', { name: '검토한 반주 공유' });
+  expect(share).toBeDisabled();
+  expect(
+    await screen.findByText(/선택한 반주를 이 템포맵으로 재생할 수 없습니다.*Piano의 1마디/),
+  ).toBeVisible();
+  expect(screen.getByRole('link', { name: '원본 MusicXML 다운로드' })).toHaveAttribute(
+    'download',
+    '봄 합주.op.12.musicxml',
+  );
+  fireEvent.click(share);
+  expect(writes).toEqual([]);
+  fireEvent.click(piano);
+  fireEvent.click(voice);
+  expect(share).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: '공유 중인 반주로 돌아가기' }));
+  await examine();
+  expect(writes).toEqual([]);
+  fireEvent.click(await examine());
+  fireEvent.click(await screen.findByRole('radio', { name: '마디를 넘는 음을 끝에서 잘라 듣기' }));
+  await waitFor(() =>
+    expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull(),
+  );
+  await screen.findByText(/^반주 파트 ·/);
+  openParts();
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Piano' }));
+  fireEvent.click(screen.getByRole('button', { name: '검토한 반주 공유' }));
+  await waitFor(() =>
+    expect(writes).toEqual([
+      { draftJobId: 'candidate', expectedApprovedJobId: 'published', trimMeasureOverruns: true },
+    ]),
+  );
+});
+
+it('preserves a member’s click-only or valid part selection when an added part cannot play', async () => {
+  const writes = loadDuetWithLongPianoNote();
+  mountReview(false, practiceLocation());
+  await screen.findByText(/^반주 파트 ·/);
+  openParts();
+  const piano = await screen.findByRole('checkbox', { name: 'Piano' });
+  const voice = screen.getByRole('checkbox', { name: 'Voice' });
+  fireEvent.click(piano);
+  expect(piano).not.toBeChecked();
+  expect(screen.getByText('반주 파트 · 클릭만')).toBeInTheDocument();
+  fireEvent.click(voice);
+  fireEvent.click(piano);
+  expect(voice).toBeChecked();
+  expect(piano).not.toBeChecked();
+  expect(screen.getByText(/이 파트를 추가할 수 없습니다.*Piano의 1마디/)).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+it('allows an approved part for a member who starts after its out-of-range note', async () => {
+  loadDuetWithLongPianoNote();
+  mountReview(false, practiceLocation(), { startMeasure: 2 });
+  await screen.findByText(/^반주 파트 ·/);
+  openParts();
+  const piano = await screen.findByRole('checkbox', { name: 'Piano' });
+  fireEvent.click(piano);
+  expect(piano).toBeChecked();
+});
+
+it.each([
+  { unconfirmed: false, allowed: true },
+  { unconfirmed: true, allowed: false },
+])(
+  'distinguishes an empty map from an unconfirmed map for publication ($allowed)',
+  async ({ unconfirmed, allowed }) => {
+    loadDuetWithLongPianoNote();
+    mountReview(true, undefined, { tempoMapUnconfirmed: unconfirmed });
+    fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
+    await screen.findByText(/^반주 파트 ·/);
+    openParts();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Piano' }));
+    const share = screen.getByRole('button', { name: '검토한 반주 공유' });
+    if (allowed) expect(share).toBeEnabled();
+    else expect(share).toBeDisabled();
+  },
+);

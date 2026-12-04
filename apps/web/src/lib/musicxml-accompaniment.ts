@@ -274,6 +274,7 @@ function parseMeasure(
   useOmrReleases: boolean,
   reviewNotation: boolean,
   implicit: boolean,
+  alignmentGap = false,
 ): MusicXmlMeasure {
   if (++budget.measureCount > maxMusicXmlMeasureSlots)
     throw new Error('반주로 읽을 수 있는 전체 마디 수를 초과했습니다.');
@@ -282,7 +283,8 @@ function parseMeasure(
   if (multipleRest) state.multiRestRemaining = (state.multiRestRemaining ?? 1) - 1;
   if (!measure) {
     const result: MusicXmlMeasure = { notes, durationQuarters: 0 };
-    if (reviewNotation) result.notation = { kind: multipleRest ? 'fullRest' : 'empty' };
+    if (reviewNotation)
+      result.notation = multipleRest ? { kind: 'fullRest' } : { kind: 'empty', alignmentGap: true };
     return result;
   }
   let hasNote = false;
@@ -385,6 +387,7 @@ function parseMeasure(
   };
   if (reviewNotation) {
     result.notation = {
+      ...(alignmentGap && !multipleRest ? { alignmentGap: true } : {}),
       kind: hasNote
         ? 'notes'
         : hasFullRest || multipleRest
@@ -423,7 +426,7 @@ export function parseMusicXmlAccompaniment(
   }
   const root = parseScoreDocument(xml);
   const warnings = new Set<string>();
-  alignPartwiseMeasures(root, (message) => warnings.add(message));
+  const alignedGaps = alignPartwiseMeasures(root, (message) => warnings.add(message));
   const parts = new Map<string, MusicXmlPart>();
   const states = new Map<string, PartState>();
   const budget = { measureCount: 0, noteCount: 0 };
@@ -490,6 +493,7 @@ export function parseMusicXmlAccompaniment(
             useOmrReleases,
             reviewNotation,
             measure.getAttribute('implicit') === 'yes',
+            reviewNotation && alignedGaps.has(measure),
           ),
         );
       }
