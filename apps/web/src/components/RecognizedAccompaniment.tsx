@@ -15,6 +15,7 @@ import { ScoreAccompanimentControls } from './ScoreAccompanimentControls';
 interface Props {
   client: ApiClient;
   scoreId: string;
+  scoreName: string;
   draftId?: string;
   canManage: boolean;
   playing: boolean;
@@ -27,6 +28,30 @@ interface Props {
   ) => void;
   onRelease: (blob: Blob) => void;
   onTempoDraft: (blob: Blob) => Promise<boolean>;
+}
+
+function OriginalMusicXmlDownload({ blob, scoreName }: { blob: Blob; scoreName: string }) {
+  const link = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    const anchor = link.current;
+    if (!anchor) return;
+    const url = URL.createObjectURL(blob);
+    anchor.href = url;
+    return () => {
+      anchor.removeAttribute('href');
+      URL.revokeObjectURL(url);
+    };
+  }, [blob]);
+  const baseName =
+    scoreName
+      .split(/[\\/]/)
+      .pop()
+      ?.replace(/\.[^.]+$/, '') || '악보';
+  return (
+    <a ref={link} className="fmr-button" download={baseName + '.musicxml'}>
+      원본 MusicXML 다운로드
+    </a>
+  );
 }
 
 export function RecognizedNoteReview({
@@ -54,6 +79,7 @@ export function RecognizedNoteReview({
 export function RecognizedAccompaniment({
   client,
   scoreId,
+  scoreName,
   draftId,
   canManage,
   playing,
@@ -99,6 +125,14 @@ export function RecognizedAccompaniment({
         : undefined,
     [source],
   );
+  const originalDraft =
+    reviewing &&
+    !trim &&
+    source?.jobId === reviewing &&
+    source.sourceKind !== 'file' &&
+    !source.trimMeasureOverruns
+      ? approvedOrDraftBlob
+      : undefined;
   const blob = localFile?.blob ?? approvedOrDraftBlob;
   useEffect(
     () => () => {
@@ -226,32 +260,6 @@ export function RecognizedAccompaniment({
       {opened && status.data && !approvedId && !reviewing && !localFile ? (
         <p>이 악보에 공유된 반주가 없습니다.</p>
       ) : null}
-      {canManage && status.data && !reviewing && (
-        <div>
-          <input
-            ref={fileInput}
-            type="file"
-            hidden
-            accept={MUSIC_XML_FILES}
-            aria-label="공유할 반주 파일"
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              if (file) void prepareFile(file);
-            }}
-          />
-          <Button disabled={playing || saving} onClick={() => fileInput.current?.click()}>
-            반주 파일 선택
-          </Button>
-          {localFile && (
-            <p>
-              내 미리듣기 · {localFile.fileName}. 파트를 선택해 확인한 뒤 파일의 모든 파트를 그룹에
-              공유할 수 있습니다.
-              {localFile.expectedApprovedId &&
-                ' 교체해도 저장한 연습 버전은 기존 반주를 사용합니다.'}
-            </p>
-          )}
-        </div>
-      )}
       {!localFile && !reviewing && source?.sourceKind === 'file' && (
         <p>공유 반주 파일 · {source.fileName}</p>
       )}
@@ -278,6 +286,38 @@ export function RecognizedAccompaniment({
           </label>
         </fieldset>
       ) : null}
+      {originalDraft && (
+        <div>
+          <OriginalMusicXmlDownload blob={originalDraft} scoreName={scoreName} />
+          <p>외부 악보 편집기에서 음높이를 고친 뒤 교정한 파일을 선택해 미리 들으세요.</p>
+        </div>
+      )}
+      {canManage && status.data && (!reviewing || originalDraft) && (
+        <div>
+          <input
+            ref={fileInput}
+            type="file"
+            hidden
+            accept={MUSIC_XML_FILES}
+            aria-label="공유할 반주 파일"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              if (file) void prepareFile(file);
+            }}
+          />
+          <Button disabled={playing || saving} onClick={() => fileInput.current?.click()}>
+            {originalDraft ? '교정한 반주 파일 선택' : '반주 파일 선택'}
+          </Button>
+          {localFile && (
+            <p>
+              내 미리듣기 · {localFile.fileName}. 파트를 선택해 확인한 뒤 파일의 모든 파트를 그룹에
+              공유할 수 있습니다.
+              {localFile.expectedApprovedId &&
+                ' 교체해도 저장한 연습 버전은 기존 반주를 사용합니다.'}
+            </p>
+          )}
+        </div>
+      )}
       {source ? (
         <RecognizedNoteReview
           trimmed={Boolean(source.trimMeasureOverruns)}

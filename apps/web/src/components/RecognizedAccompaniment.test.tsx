@@ -1,5 +1,5 @@
 import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { strToU8, zipSync } from 'fflate';
 import { useCallback, useState, type ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -37,6 +37,7 @@ function mountReview(canManage: boolean) {
       <RecognizedAccompaniment
         client={client}
         scoreId="score-a"
+        scoreName="봄 합주.op.12.PDF"
         canManage={canManage}
         playing={false}
         {...(selection ? { selection } : {})}
@@ -177,6 +178,7 @@ it('lets a member read and select approved parts without exposing local uploads,
   expect(screen.getByRole('checkbox', { name: 'Flute' })).toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'Piano' })).not.toBeChecked();
   expect(screen.queryByLabelText('공유할 반주 파일')).not.toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).not.toBeInTheDocument();
   expect(
     screen.queryAllByRole('button', {
       name: /반주 파일 선택|그룹에 공유|반주 검토|반주 공유|공유 반주 해제|박자와 마디 검토/,
@@ -194,4 +196,100 @@ it('lets a member read and select approved parts without exposing local uploads,
     ['GET', sourcePath + '/status'],
     ['GET', sourcePath],
   ]);
+});
+
+it('downloads original notation for the current draft, then previews a pitch correction privately before sharing', async () => {
+  const misread = duet.replace('<step>C</step>', '<step>B</step>');
+  const createUrl = vi.fn((_blob: Blob) => 'blob:original');
+  const revokeUrl = vi.fn();
+  vi.stubGlobal(
+    'URL',
+    class extends URL {
+      static override createObjectURL = createUrl;
+      static override revokeObjectURL = revokeUrl;
+    },
+  );
+  let approved = 'old';
+  const writes: RequestInit[] = [];
+  const http = vi.fn<typeof fetch>(async (input, init = {}) => {
+    const url = requestUrl(input);
+    if (init.method === 'PUT' && url.pathname.endsWith('/file')) {
+      expect(url.searchParams.get('expectedApprovedJobId')).toBe('old');
+      writes.push(init);
+      approved = 'corrected';
+      return Response.json({ approvedJobId: approved, draftJobId: 'draft' });
+    }
+    expect(init.method ?? 'GET').toBe('GET');
+    if (url.pathname.endsWith('/status'))
+      return Response.json({ approvedJobId: approved, draftJobId: 'draft' });
+    if (url.searchParams.get('draftJobId') === 'draft') {
+      const trimmed = url.searchParams.has('trimMeasureOverruns');
+      return Response.json({
+        jobId: 'draft',
+        musicXml: misread,
+        trimMeasureOverruns: trimmed,
+        reviewMessages: [trimmed ? '길이 교정' : '원본 검토'],
+      });
+    }
+    return Response.json({
+      jobId: approved,
+      sourceKind: 'file',
+      fileName: approved + '.xml',
+      musicXml: duet,
+    });
+  });
+  vi.stubGlobal('fetch', http);
+  const select = mountReview(true);
+  await screen.findByText('공유 반주 파일 · old.xml');
+  expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '인식한 반주 검토' }));
+  const link = await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+  expect(link).toHaveAttribute('download', '봄 합주.op.12.musicxml');
+  expect(link).toHaveAttribute('href', 'blob:original');
+  const downloaded = await createUrl.mock.calls[0]![0].text();
+  expect(downloaded).toBe(misread);
+  fireEvent.click(screen.getByRole('radio', { name: '마디를 넘는 음을 끝에서 잘라 듣기' }));
+  await screen.findByText('길이 교정');
+  expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
+  expect(revokeUrl).toHaveBeenCalledWith('blob:original');
+  fireEvent.click(screen.getByRole('radio', { name: '원본 음 길이' }));
+  await screen.findByRole('link', { name: '원본 MusicXML 다운로드' });
+  const corrected = downloaded.replace('<step>B</step>', '<step>C</step>');
+  fireEvent.change(screen.getByLabelText('공유할 반주 파일'), {
+    target: { files: [new File([corrected], '교정.musicxml')] },
+  });
+  await screen.findByText(/내 미리듣기 · 교정.musicxml/);
+  expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
+  openParts();
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Flute' }));
+  const [blob, parts, id, shared] = select.mock.lastCall!;
+  expect(await blob.text()).toBe(duet);
+  expect(parts[0]?.measures[0]?.notes[0]?.midi).toBe(60);
+  expect([id, shared]).toEqual([undefined, false]);
+  expect(writes).toHaveLength(0);
+  expect(approved).toBe('old');
+  fireEvent.click(screen.getByRole('button', { name: '이 파일을 그룹에 공유' }));
+  await waitFor(() => expect(select.mock.lastCall?.slice(2)).toEqual(['corrected', true]));
+  expect(writes).toHaveLength(1);
+  expect(await (writes[0]!.body as Blob).text()).toBe(duet);
+});
+
+it.each([
+  { jobId: 'different-job' },
+  { jobId: 'current-job', trimMeasureOverruns: true },
+  { jobId: 'current-job', sourceKind: 'file' },
+])('withholds the original download for a mismatched draft response %o', async (source) => {
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ draftJobId: 'current-job', approvedJobId: null }))
+      .mockResolvedValueOnce(
+        Response.json({ ...source, musicXml: duet, reviewMessages: ['결과 수신'] }),
+      ),
+  );
+  mountReview(true);
+  fireEvent.click(await screen.findByRole('button', { name: '인식한 반주 검토' }));
+  await screen.findByText('결과 수신');
+  expect(screen.queryByRole('link', { name: '원본 MusicXML 다운로드' })).toBeNull();
 });

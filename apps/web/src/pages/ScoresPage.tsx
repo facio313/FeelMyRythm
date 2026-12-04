@@ -3065,6 +3065,7 @@ function ScoresPageContent({
           key={`${user?.id}:${selected.id}`}
           client={client}
           scoreId={selected.id}
+          scoreName={selected.name}
           canManage={canManageScores}
           playing={metronome.playing}
           {...(omrDraft?.scoreId === selected.id && omrDraft.status === 'succeeded'
