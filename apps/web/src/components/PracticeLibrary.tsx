@@ -1,5 +1,7 @@
+import { PracticeTagTabs } from './PracticeTagTabs';
+import { parsePracticeTags } from '../lib/practiceTags';
 import { Button, Field, Modal } from '@feelmyrythm/ui';
-import { useId, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { localDb, type PracticeVersion, type PracticeVersionSummary } from '../lib/localDb';
 import type { ScoreListItem } from '../lib/scoreApi';
 import { useAsync } from '../lib/useAsync';
@@ -15,17 +17,6 @@ interface Props {
   snapshot: () => Omit<PracticeVersion, Exclude<keyof PracticeVersionSummary, 'partNames'>>;
   onOpen: (scoreId: string, versionId?: string) => void;
   onActiveVersionRenamed: () => void;
-}
-
-function parseTags(input: string): string[] {
-  return [
-    ...new Set(
-      input
-        .split(',')
-        .map((tag) => tag.trim())
-        .filter(Boolean),
-    ),
-  ];
 }
 
 export function PracticeLibrary({
@@ -46,7 +37,6 @@ export function PracticeLibrary({
   const [tags, setTags] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
   const [tagFilter, setTagFilter] = useState('');
-  const tabsId = useId();
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -60,13 +50,11 @@ export function PracticeLibrary({
   const byScore = new Map(scores.map((score) => [score.id, score]));
   const groups = [...new Set(versions.data?.map((item) => item.group).filter(Boolean))].sort();
   const tagTabs = [
-    '',
     ...new Set(
       versions.data?.flatMap((item) => item.tags).sort((a, b) => a.localeCompare(b, 'ko')),
     ),
   ];
   const activeTag = tagTabs.includes(tagFilter) ? tagFilter : '';
-  const activeTabIndex = tagTabs.indexOf(activeTag);
   const needle = query.trim().toLocaleLowerCase();
   const filtered = (versions.data ?? []).filter((item) => {
     const score = byScore.get(item.scoreId);
@@ -86,30 +74,6 @@ export function PracticeLibrary({
     );
   });
 
-  function navigateTag(event: KeyboardEvent<HTMLButtonElement>, index: number) {
-    const last = tagTabs.length - 1;
-    let next: number;
-    switch (event.key) {
-      case 'ArrowLeft':
-        next = index === 0 ? last : index - 1;
-        break;
-      case 'ArrowRight':
-        next = index === last ? 0 : index + 1;
-        break;
-      case 'Home':
-        next = 0;
-        break;
-      case 'End':
-        next = last;
-        break;
-      default:
-        return;
-    }
-    event.preventDefault();
-    setTagFilter(tagTabs[next]!);
-    document.getElementById(`${tabsId}-tag-${next}`)?.focus();
-  }
-
   async function save(event: FormEvent) {
     event.preventDefault();
     if (busy || disabled || !canSave || !name.trim()) return;
@@ -123,7 +87,7 @@ export function PracticeLibrary({
         scoreId: selectedId,
         name: name.trim(),
         group: group.trim(),
-        tags: parseTags(tags),
+        tags: parsePracticeTags(tags),
         kind: score.kind,
         instrument: score.instrument ?? '',
         createdAt: new Date().toISOString(),
@@ -147,7 +111,7 @@ export function PracticeLibrary({
       await localDb.organizePracticeVersion(editing.id, {
         name: editing.name.trim(),
         group: editing.group.trim(),
-        tags: parseTags(editing.tags),
+        tags: parsePracticeTags(editing.tags),
       });
       setEditing(undefined);
       setGroupFilter('');
@@ -261,30 +225,11 @@ export function PracticeLibrary({
               </label>
             ) : null}
           </div>
-          {tagTabs.length > 1 ? (
-            <div className="score-parts" role="tablist" aria-label="연습 태그">
-              {tagTabs.map((tag, index) => (
-                <button
-                  type="button"
-                  role="tab"
-                  key={tag}
-                  id={`${tabsId}-tag-${index}`}
-                  aria-selected={index === activeTabIndex}
-                  aria-controls={`${tabsId}-versions`}
-                  tabIndex={index === activeTabIndex ? 0 : -1}
-                  className={index === activeTabIndex ? 'score-part--active' : ''}
-                  onClick={() => setTagFilter(tag)}
-                  onKeyDown={(event) => navigateTag(event, index)}
-                >
-                  {tag ? '#' + tag : '전체'}
-                </button>
-              ))}
-            </div>
-          ) : null}
-          <div
-            id={`${tabsId}-versions`}
-            role={tagTabs.length > 1 ? 'tabpanel' : undefined}
-            aria-labelledby={tagTabs.length > 1 ? `${tabsId}-tag-${activeTabIndex}` : undefined}
+          <PracticeTagTabs
+            tags={tagTabs}
+            selected={activeTag}
+            onSelect={setTagFilter}
+            label="연습 태그"
           >
             <ul className="practice-library__versions">
               {filtered.map((item) => {
@@ -339,7 +284,7 @@ export function PracticeLibrary({
               })}
             </ul>
             {!filtered.length ? <p>조건에 맞는 연습 버전이 없습니다.</p> : null}
-          </div>
+          </PracticeTagTabs>
           {editing ? (
             <Modal
               open

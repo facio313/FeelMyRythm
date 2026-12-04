@@ -205,6 +205,7 @@ Use only `main` and `dev` unless the user explicitly changes this policy.
 - managed-local SSO web build는 데스크톱 topbar의 정보 버튼과 모바일 `더보기`에서 현재 운영 구성을 확인할 수 있게 하되 첫 진입에 dialog를 강제로 열지 않는다. local external volume과 중앙 SSO는 적용된 계약으로, S3는 확장 필요 시 선택, 앱 SMTP는 SSO에서 불필요, server-volume backup은 데이터 보존 수준에 따른 권장 사항, association과 OMR은 각각 signed mobile 출시·OMR 활성화 때의 조건부 작업으로 구분한다.
 - 대규모 workspace는 root `/groups`를 권위 요청으로 두고 members·projects·repertoire leaf 요청을 최대 6개로 제한한다. leaf 일부가 실패해도 성공한 그룹·곡은 계속 노출하고 누락 영역과 재시도를 별도로 표시한다.
 - 그룹 연습 버전 검색은 멤버십·ready 악보 범위에서 `GET /groups/{id}/practice-versions`로 조회한다. Dashboard 첫 로드에는 호출하지 않고 그룹 검색의 각 페이지·조건 변경은 요약 목록 요청 하나를 쓴다. 생성 시각과 ID 기준 최근순 25개이며 마디 매핑·악보 원본·승인 XML은 개별 버전을 열 때만 읽는다.
+- 공유 버전의 분류 태그는 최대 8개, 각 32자다. 앞뒤 공백·빈 항목·중복을 정리해 입력 순서대로 저장한다. 리더 이상이 생성하거나 `PUT /scores/{scoreId}/practice-versions/{versionId}/tags`에서 `expectedTagRevision`으로 태그만 수정한다. 동시 변경은 409다. 그룹 구성원은 부분 검색과 정확한 태그 필터를 함께 쓰며 그룹 전체 ready 악보에서 많이 쓰는 태그 24개를 받는다. 태그 수정은 생성 순서와 재생 설정을 보존한다.
 - 세션의 ready/start/stop은 서버 roster/transport acknowledgment 또는 5초 timeout 전까지 pending으로 잠가 중복 전송을 막는다. Clipboard API가 없거나 거부되면 선택 가능한 read-only 초대 URL과 재시도를 제공한다.
 - 세션은 참가자별 준비 상태와 준비 인원수를 표시한다. 작은 화면은 박자·현재 마디·준비·리더 시작/정지를 먼저 두고 참가자 목록은 sheet, 시작 마디·pass·예비박은 `재생 설정`, RTT·revision은 접는 연결 정보로 분리한다. 핵심 조작은 stage 안의 일반 문서 흐름에 두며 하단 고정 overlay로 겹치지 않게 한다.
 - 합주 연결 정보의 시계 차이 범위는 최신 채택 표본의 중간값에서 네트워크 왕복 지연의 절반(±RTT/2)이다. 가입 확인, 시계 표본의 통신 불확실성, 기기 간 음향 지연을 구분한다. 첫 유효 표본과 재접속 측정 전에는 범위를 표시하지 않는다. 새 소켓의 초기 시계 차이는 미확정이며, 유효한 측정값 0 ms와 구분해 진행 중인 출력 보정을 보류한다.

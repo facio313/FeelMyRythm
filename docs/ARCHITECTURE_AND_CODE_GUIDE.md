@@ -1586,6 +1586,10 @@ flowchart LR
 
 프로젝트 화면의 그룹별 버전 검색은 `GET /groups/{group_id}/practice-versions`를 사용한다. 멤버십을 확인한 뒤 ready 악보에 연결된 버전의 이름·프로젝트·곡·악보·등록 악기·선택 파트 ID와 표시 이름을 한 번에 조회한다. 생성 시 원본 MusicXML은 리더의 선택 목록에서 `selectedPartNames`(ID → 표시 이름)를 받고, PDF·이미지는 고정한 승인 소스의 `part-list`에서 선택 ID에 대응하는 이름만 저장한다. 그룹 목록은 악보 파일이나 압축 XML을 읽지 않는다. 명시적 공유 해제로 보관 소스가 사라진 버전에는 반주 이름을 반환하지 않으며 이 이름으로 검색할 수도 없다. 검색어 `q`는 부분 일치이며 `%`와 `_`도 글자 그대로 찾는다. `kind=full|part`로 악보 구분을 좁힌다. 최근 저장 시각과 버전 ID 순서로 25개씩 반환한다. 다음 목록은 응답의 `nextCursor`를 `cursor`로 넘긴다. 결과에서 버전을 열 때 해당 악보의 개별 버전과 고정된 템포 revision을 읽는다.
 
+그룹 구성원은 선택 파트와 같은 검색창에서 태그도 부분 검색한다. `tag` 매개변수는 대소문자를 구분한 전체 태그를 비교하며, `q`·`kind`·커서와 함께 적용한 뒤 페이지를 자른다. `availableTags`는 현재 필터·페이지와 관계없이 해당 그룹의 ready 악보 버전 수를 기준으로 많이 쓰인 순서로 최대 24개를 돌려준다. 같은 빈도는 태그 문자열의 UTF-8 순서로 정렬한다. 그룹 권한 확인 후 결과와 태그를 같은 SQL 문에서 조회하므로 검색 결과가 비어도 태그를 선택할 수 있다. 각 버전의 `tags`에는 전체 태그가 들어간다.
+
+리더와 소유자는 버전 생성 시 `tags`를 보내거나, 저장된 버전의 `PUT /scores/{score_id}/practice-versions/{version_id}/tags`에 `{tags, expectedTagRevision}`을 보낸다. 앞뒤 공백·빈 항목·완전 중복을 정리한 뒤 최대 8개·각 32자를 허용하고 순서를 유지한다. 수정에 성공하면 태그 revision이 하나 증가한 요약을 반환한다. 오래된 revision은 409이며 버전명·생성 시각·템포·마디·반주 소스는 그대로 유지한다.
+
 그룹 PDF·사진의 동반 파일 공유는 리더 이상의 `PUT /scores/{id}/accompaniment/file`이다. `filename`에는 원래 이름을 URL 인코딩하고 현재 승인본이 있으면 `expectedApprovedJobId`를 보낸다. 본문은 브라우저가 압축을 푼 UTF-8 MusicXML이며 미디어 타입은 `application/vnd.recordare.musicxml+xml`이다. 서버는 전송량 8 MiB, 문서 구조와 유음 음표를 검증한다. 수신·검증 뒤 멤버십을 다시 확인하고 승인 ID가 일치할 때만 악보별로 교체한다. 성공 응답은 `{draftJobId, approvedJobId}`이며 새 파일에는 고유한 승인 ID를 부여한다. 구성원의 승인본 조회와 보관 버전 조회에는 `sourceKind: "file"`, `fileName`, 원문 `musicXml`이 함께 온다. 기존 인식 결과에서 `sourceKind` 생략은 OMR을 뜻한다. 인식 결과의 보정은 파일에 적용하지 않는다.
 
 프로젝트 악보의 공유 연습 버전은 `/scores/{id}/practice-versions`의 목록·생성과 개별 조회·삭제를 사용한다. 목록은 이름·시작 마디·연습 속도·템포 버전 등 요약만 전송한다. 생성 요청의 선택 필드 `practiceSpeedPercent`는 생략하면 100이고 25~100 범위 정수만 허용한다. 개별 조회와 목록은 저장된 값을 반환한다. 개별 조회에 저장한 마디 맵과 현재 공개 가능한 당시의 반주를 포함한다. 웹은 기록된 번호로 서버의 불변 템포 버전을 조회한 후 재생을 연다. 악보가 삭제되면 버전과 승인 음표 사본을 함께 삭제한다. [서버 구현](../apps/server/app/routers/practice_versions.py) · [공유 버전 UI](../apps/web/src/components/SharedPracticeLibrary.tsx)

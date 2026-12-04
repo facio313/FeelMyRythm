@@ -2187,6 +2187,16 @@ button.temporary-operations-trigger {
   flex: 1 1 12rem;
   min-width: 0;
 }
+.group-version-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.group-version-tags button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .group-practice-results {
   overflow-wrap: anywhere;
 }

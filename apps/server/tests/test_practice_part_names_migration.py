@@ -86,7 +86,9 @@ def test_part_names_upgrade_recovers_only_preserved_selected_labels(
             r["name"] for r in client.get(group, headers=member, params={"q": "Piano"}).json()["versions"]
         ] == ["One"]
         assert client.get(group, headers=member, params={"q": "Replacement"}).json()["versions"] == []
+        assert client.get(group, headers=member).json()["availableTags"] == []
         for row in rows:
+            assert (row["tags"], row["tagRevision"]) == ([], 1)
             detail = client.get(f"/api/scores/{score}/practice-versions/{row['id']}", headers=member).json()
             assert detail["withBeatClicks"] is True and detail["withCountIn"] is False
             assert detail["selectedPartIds"] == row["selectedPartIds"]

@@ -1225,9 +1225,22 @@
             },
             "title": "Selectedpartnames",
             "type": "object"
+          },
+          "tagRevision": {
+            "title": "Tagrevision",
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
           }
         },
         "required": [
+          "tags",
+          "tagRevision",
           "id",
           "name",
           "projectName",
@@ -1245,6 +1258,13 @@
       "GroupPracticeLibraryPage": {
         "additionalProperties": false,
         "properties": {
+          "availableTags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Availabletags",
+            "type": "array"
+          },
           "groupName": {
             "title": "Groupname",
             "type": "string"
@@ -1269,6 +1289,7 @@
           }
         },
         "required": [
+          "availableTags",
           "groupName",
           "versions",
           "nextCursor"
@@ -2416,6 +2437,33 @@
         "title": "PracticeSessionOut",
         "type": "object"
       },
+      "PracticeVersionTagUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedTagRevision": {
+            "minimum": 1.0,
+            "title": "Expectedtagrevision",
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[^\\x00]*$",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Tags",
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags",
+          "expectedTagRevision"
+        ],
+        "title": "PracticeVersionTagUpdate",
+        "type": "object"
+      },
       "ProjectCreate": {
         "additionalProperties": false,
         "properties": {
@@ -3422,6 +3470,17 @@
             "title": "Startmeasure",
             "type": "integer"
           },
+          "tags": {
+            "items": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[^\\x00]*$",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "title": "Tags",
+            "type": "array"
+          },
           "tempoMapRevision": {
             "minimum": 1.0,
             "title": "Tempomaprevision",
@@ -3534,6 +3593,17 @@
             "title": "Startmeasure",
             "type": "integer"
           },
+          "tagRevision": {
+            "title": "Tagrevision",
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
           "tempoMapRevision": {
             "title": "Tempomaprevision",
             "type": "integer"
@@ -3549,6 +3619,8 @@
           }
         },
         "required": [
+          "tags",
+          "tagRevision",
           "id",
           "name",
           "scoreId",
@@ -3605,6 +3677,17 @@
             "title": "Startmeasure",
             "type": "integer"
           },
+          "tagRevision": {
+            "title": "Tagrevision",
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
           "tempoMapRevision": {
             "title": "Tempomaprevision",
             "type": "integer"
@@ -3620,6 +3703,8 @@
           }
         },
         "required": [
+          "tags",
+          "tagRevision",
           "id",
           "name",
           "scoreId",
@@ -6340,8 +6425,28 @@
             "schema": {
               "default": "",
               "maxLength": 120,
+              "pattern": "^[^\\x00]*$",
               "title": "Q",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tag",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00]*$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tag"
             }
           },
           {
@@ -9085,6 +9190,72 @@
           }
         ],
         "summary": "Read Version",
+        "tags": [
+          "scores"
+        ]
+      }
+    },
+    "/api/scores/{score_id}/practice-versions/{version_id}/tags": {
+      "put": {
+        "operationId": "update_tags_api_scores__score_id__practice_versions__version_id__tags_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version_id",
+            "required": true,
+            "schema": {
+              "title": "Version Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PracticeVersionTagUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedPracticeVersionSummary"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update Tags",
         "tags": [
           "scores"
         ]

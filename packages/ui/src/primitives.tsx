@@ -59,11 +59,14 @@ export const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
   const descriptionId = hint || error ? `${inputId}-description` : undefined;
   return (
     <label className="fmr-field" htmlFor={inputId}>
-      <span className="fmr-field__label">{label}</span>
+      <span className="fmr-field__label" id={`${inputId}-label`}>
+        {label}
+      </span>
       <input
         ref={ref}
         id={inputId}
         className={cn('fmr-input', error && 'fmr-input--error', className)}
+        aria-labelledby={props['aria-label'] ? undefined : `${inputId}-label`}
         aria-invalid={Boolean(error)}
         aria-describedby={descriptionId}
         {...props}

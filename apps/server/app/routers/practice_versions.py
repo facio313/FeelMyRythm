@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Response
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..access import require_score
@@ -18,6 +18,7 @@ from ..omr_review import published_source
 from ..practice_part_names import pinned_part_names
 from ..schemas import (
     MeasureMapOut,
+    PracticeVersionTagUpdate,
     SharedPracticeVersionCreate,
     SharedPracticeVersionOut,
     SharedPracticeVersionSummary,
@@ -122,6 +123,7 @@ def create_version(
         version = SharedPracticeVersion(
             score_id=score.id,
             name=body.name,
+            tags=body.tags,
             tempo_map_revision=tempo.revision,
             start_measure=body.start_measure,
             with_count_in=body.with_count_in,
@@ -143,6 +145,29 @@ def create_version(
         raise HTTPException(409, "practice source changed; reload and retry") from exc
     db.refresh(version)
     return SharedPracticeVersionSummary.model_validate(version)
+
+
+@router.put("/{version_id}/tags", response_model=SharedPracticeVersionSummary)
+def update_tags(
+    score_id: str, version_id: str, body: PracticeVersionTagUpdate, db: DbSession, user: CurrentUser
+) -> SharedPracticeVersionSummary:
+    _ready_score(score_id, db, user, editing=True)
+    updated = db.scalar(
+        update(SharedPracticeVersion)
+        .where(
+            SharedPracticeVersion.score_id == score_id,
+            SharedPracticeVersion.id == version_id,
+            SharedPracticeVersion.tag_revision == body.expected_tag_revision,
+        )
+        .values(tags=body.tags, tag_revision=SharedPracticeVersion.tag_revision + 1)
+        .returning(SharedPracticeVersion)
+    )
+    if updated is None:
+        _version(db, score_id, version_id)
+        raise HTTPException(409, "practice version tags changed; reload and retry")
+    summary = SharedPracticeVersionSummary.model_validate(updated)
+    db.commit()
+    return summary
 
 
 @router.delete("/{version_id}", status_code=204)

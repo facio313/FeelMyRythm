@@ -24,7 +24,9 @@ describe('UI primitives', () => {
       </>,
     );
     const email = screen.getByLabelText('이메일');
-    const password = screen.getByLabelText(/^비밀번호/);
+    const password = screen.getByLabelText('비밀번호');
+    expect(password).toHaveAccessibleName('비밀번호');
+    expect(password).toHaveAccessibleDescription('8자 이상');
     expect(email).not.toBe(password);
     expect(email.id).not.toBe(password.id);
   });

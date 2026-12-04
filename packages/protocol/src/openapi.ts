@@ -936,6 +936,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/scores/{score_id}/practice-versions/{version_id}/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Tags */
+        put: operations["update_tags_api_scores__score_id__practice_versions__version_id__tags_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scores/{score_id}/settings": {
         parameters: {
             query?: never;
@@ -1509,9 +1526,15 @@ export interface components {
             selectedPartNames?: {
                 [key: string]: string;
             };
+            /** Tagrevision */
+            tagRevision: number;
+            /** Tags */
+            tags: string[];
         };
         /** GroupPracticeLibraryPage */
         GroupPracticeLibraryPage: {
+            /** Availabletags */
+            availableTags: string[];
             /** Groupname */
             groupName: string;
             /** Nextcursor */
@@ -1934,6 +1957,13 @@ export interface components {
              */
             updatedAt: string;
         };
+        /** PracticeVersionTagUpdate */
+        PracticeVersionTagUpdate: {
+            /** Expectedtagrevision */
+            expectedTagRevision: number;
+            /** Tags */
+            tags: string[];
+        };
         /** ProjectCreate */
         ProjectCreate: {
             /**
@@ -2337,6 +2367,8 @@ export interface components {
             };
             /** Startmeasure */
             startMeasure: number;
+            /** Tags */
+            tags?: string[];
             /** Tempomaprevision */
             tempoMapRevision: number;
             /**
@@ -2375,6 +2407,10 @@ export interface components {
             };
             /** Startmeasure */
             startMeasure: number;
+            /** Tagrevision */
+            tagRevision: number;
+            /** Tags */
+            tags: string[];
             /** Tempomaprevision */
             tempoMapRevision: number;
             /**
@@ -2403,6 +2439,10 @@ export interface components {
             scoreId: string;
             /** Startmeasure */
             startMeasure: number;
+            /** Tagrevision */
+            tagRevision: number;
+            /** Tags */
+            tags: string[];
             /** Tempomaprevision */
             tempoMapRevision: number;
             /**
@@ -3754,6 +3794,7 @@ export interface operations {
         parameters: {
             query?: {
                 q?: string;
+                tag?: string | null;
                 kind?: ("full" | "part") | null;
                 cursor?: string | null;
             };
@@ -5465,6 +5506,42 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_tags_api_scores__score_id__practice_versions__version_id__tags_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PracticeVersionTagUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedPracticeVersionSummary"];
+                };
             };
             /** @description Validation Error */
             422: {

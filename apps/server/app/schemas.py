@@ -5,7 +5,15 @@ from bisect import bisect_right
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    EmailStr,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -174,7 +182,25 @@ class GroupOut(ApiModel):
     updated_at: datetime
 
 
+def _normalize_version_tags(value: Any) -> Any:
+    if not isinstance(value, list) or not all(isinstance(tag, str) for tag in value):
+        return value
+    return list(dict.fromkeys(tag for raw in value if (tag := raw.strip())))
+
+
+# PostgreSQL cannot extract a text value containing NUL from a JSON array.
+VersionTag = Annotated[str, StringConstraints(min_length=1, max_length=32, pattern=r"^[^\x00]*$")]
+VersionTags = Annotated[list[VersionTag], Field(max_length=8), BeforeValidator(_normalize_version_tags)]
+
+
+class PracticeVersionTagUpdate(ApiModel):
+    tags: VersionTags
+    expected_tag_revision: int = Field(ge=1, strict=True)
+
+
 class GroupPracticeLibraryEntry(ApiModel):
+    tags: list[str]
+    tag_revision: int
     id: str
     name: str
     project_name: str
@@ -189,6 +215,7 @@ class GroupPracticeLibraryEntry(ApiModel):
 
 
 class GroupPracticeLibraryPage(ApiModel):
+    available_tags: list[str]
     group_name: str
     versions: list[GroupPracticeLibraryEntry]
     next_cursor: str | None
@@ -1273,6 +1300,7 @@ PartLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 
 
 class SharedPracticeVersionCreate(ApiModel):
+    tags: VersionTags = Field(default_factory=list)
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     tempo_map_revision: int = Field(ge=1)
     expected_measure_map_id: str | None = Field(max_length=36)
@@ -1298,6 +1326,8 @@ class SharedPracticeVersionCreate(ApiModel):
 
 
 class SharedPracticeVersionSummary(ApiModel):
+    tags: list[str]
+    tag_revision: int
     with_beat_clicks: bool = True
     id: str
     name: str
