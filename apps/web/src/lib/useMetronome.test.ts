@@ -220,6 +220,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function createEngine(start = vi.fn<() => Promise<void>>(async () => undefined)) {
+  return {
+    onStopped: null as (() => void) | null,
+    start,
+    now: vi.fn(() => 1),
+    outputLatency: vi.fn(() => 0),
+    stop: vi.fn(),
+    setVolume: vi.fn(),
+    dispose: vi.fn<() => Promise<void>>(async () => undefined),
+  };
+}
+
 describe('lateJoinEntry', () => {
   it('keeps the requested measure when count-in has begun but its anchor is schedulable', () => {
     expect(lateJoinEntry(timeline, 0, true)?.measureNumber).toBe(10);
@@ -726,6 +738,51 @@ describe('scheduled playback display phase', () => {
     },
   );
 
+  it.each([
+    { withCountIn: false, expectedMeasure: 6 },
+    { withCountIn: true, expectedMeasure: 5 },
+  ])(
+    'waits for an output frame at the next playable boundary (count-in $withCountIn)',
+    async ({ withCountIn, expectedMeasure }) => {
+      const now = vi.spyOn(performance, 'now').mockReturnValue(5_000);
+      try {
+        const waitForOutputTimestamp = vi.fn(async (_deadline: number) => ({
+          audioTimeSec: 4.98,
+          performanceTimeMs: 4_995,
+        }));
+        const engine = {
+          ...createEngine(),
+          now: () => 5,
+          outputTimestamp: () => undefined,
+          waitForOutputTimestamp,
+        };
+        powerMocks.createAudioEngine.mockReturnValue(engine);
+        powerMocks.scheduledAudioTime = undefined;
+        const { result } = renderHook(() => useMetronome(mixedMap));
+        await act(async () =>
+          result.current.startSynchronized({
+            measure: 5,
+            pass: 1,
+            serverStartTimeMs: 4_100,
+            serverOffsetMs: 100,
+            withCountIn,
+          }),
+        );
+        const barSec = (3 * 60) / 132;
+        expect(waitForOutputTimestamp.mock.calls[0]?.[0]).toBeCloseTo(4_000 + barSec * 1_000);
+        const start = powerMocks.starts.at(-1)!;
+        expect(
+          start.timeline.entries.find((entry) => entry.startTimeSec === start.anchorTimelineTimeSec)
+            ?.measureNumber,
+        ).toBe(expectedMeasure);
+        expect(start.countIn).toEqual([]);
+        expect(start.anchorAudioTime).toBeCloseTo(4.98 + barSec - 0.995);
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
   it('waits for a future synchronized start even when visual calibration looks ahead', async () => {
     localStorage.setItem('fmr.visualOffsetMs', '100');
     const advanceAudio = controllableEngine();
@@ -843,18 +900,6 @@ describe('scheduled playback display phase', () => {
 });
 
 describe('audio preparation', () => {
-  function createEngine(start = vi.fn<() => Promise<void>>(async () => undefined)) {
-    return {
-      onStopped: null as (() => void) | null,
-      start,
-      now: vi.fn(() => 1),
-      outputLatency: vi.fn(() => 0),
-      stop: vi.fn(),
-      setVolume: vi.fn(),
-      dispose: vi.fn<() => Promise<void>>(async () => undefined),
-    };
-  }
-
   function pianoPart() {
     const { parts } = parseMusicXmlAccompaniment(
       '<score-partwise><part-list><score-part id="p"><part-name>Piano</part-name></score-part></part-list>' +

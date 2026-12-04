@@ -323,6 +323,23 @@ export function lateJoinEntry(
   );
 }
 
+const ROOM_START_GRACE_SEC = 0.02;
+
+function roomOutputFrameDeadline(
+  timeline: PerformanceTimeline,
+  anchorSec: number,
+  firstBeatMs: number,
+  firstRelativeSec: number,
+  nowMs: number,
+): number {
+  if (nowMs <= firstBeatMs + ROOM_START_GRACE_SEC * 1_000) return firstBeatMs;
+  const downbeatMs = firstBeatMs - firstRelativeSec * 1_000;
+  if (nowMs <= downbeatMs + ROOM_START_GRACE_SEC * 1_000) return downbeatMs;
+  const currentSec = anchorSec + (nowMs - downbeatMs) / 1_000;
+  const next = lateJoinEntry(timeline, currentSec, false);
+  return next ? downbeatMs + (next.startTimeSec - anchorSec) * 1_000 : firstBeatMs;
+}
+
 export function useMetronome(
   map: TempoMap,
   countInSource: 'settings' | 'score' = 'settings',
@@ -786,6 +803,18 @@ export function useMetronome(
           if (engineRef.current !== engine || !audioRequestedRef.current) engine.stop();
           return;
         }
+        const timeline = sourceTimeline;
+        const sourceAnchorSec = seekPoint(timeline, measure, pass);
+        let anchorTimelineTimeSec = sourceAnchorSec;
+        const rawCountIn = withCountIn ? buildCountIn(map, sourceAnchorSec, timeline) : [];
+        let countIn = rawCountIn.map((beat, index) => ({
+          timeSec: beat.timeSec - anchorTimelineTimeSec,
+          accent: beat.accent,
+          countdown:
+            Math.max(...rawCountIn.map((candidate) => candidate.beatIndex)) + 1 - beat.beatIndex,
+          index,
+        }));
+        const firstRelative = countIn[0]?.timeSec ?? 0;
         const storedOffset = localStorage.getItem('fmr.calibrationOffsetMs');
         const offsetMs = storedOffset?.trim() ? Number(storedOffset) : Number.NaN;
         const hasCalibration = Number.isFinite(offsetMs);
@@ -795,7 +824,13 @@ export function useMetronome(
         let outputTimestamp = hasCalibration ? undefined : engine.outputTimestamp?.();
         if (!hasCalibration && !outputTimestamp && engine.waitForOutputTimestamp) {
           outputTimestamp = await engine.waitForOutputTimestamp(
-            serverClock.serverToPerformance(serverStartTimeMs),
+            roomOutputFrameDeadline(
+              timeline,
+              sourceAnchorSec,
+              serverClock.serverToPerformance(serverStartTimeMs),
+              firstRelative,
+              performance.now(),
+            ),
             () => request === startRequestRef.current,
           );
           if (request !== startRequestRef.current) return;
@@ -810,21 +845,10 @@ export function useMetronome(
         );
         // The room's pinned map is known in advance, and a stop cancels queued audio.
         // Keep the next beat ready across a busy renderer or a delayed worker tick.
-        transport = new TimelineTransport(roomEngine, { lookaheadSec: ENSEMBLE_LOOKAHEAD_SEC });
-        transportRef.current = transport;
-        const timeline = sourceTimeline;
         practiceSpeed.current = ORIGINAL_SPEED;
         timelineRef.current = timeline;
-        let anchorTimelineTimeSec = seekPoint(timeline, measure, pass);
-        const rawCountIn = withCountIn ? buildCountIn(map, anchorTimelineTimeSec) : [];
-        let countIn = rawCountIn.map((beat, index) => ({
-          timeSec: beat.timeSec - anchorTimelineTimeSec,
-          accent: beat.accent,
-          countdown:
-            Math.max(...rawCountIn.map((candidate) => candidate.beatIndex)) + 1 - beat.beatIndex,
-          index,
-        }));
-        const firstRelative = countIn[0]?.timeSec ?? 0;
+        transport = new TimelineTransport(roomEngine, { lookaheadSec: ENSEMBLE_LOOKAHEAD_SEC });
+        transportRef.current = transport;
         const mapper = new ServerAudioMapper(
           serverClock,
           audioClockRef.current,
@@ -834,10 +858,10 @@ export function useMetronome(
         let anchorAudioTime =
           mapper.serverToScheduledAudio(serverStartTimeMs, manualOffsetSec) - firstRelative;
 
-        if (anchorAudioTime + firstRelative < engine.now() - 0.02) {
+        if (anchorAudioTime + firstRelative < engine.now() - ROOM_START_GRACE_SEC) {
           const mainServerTime = serverStartTimeMs - firstRelative * 1000;
           const serverNow = performance.now() + serverOffsetMs;
-          const anchorStillSchedulable = anchorAudioTime >= engine.now() - 0.02;
+          const anchorStillSchedulable = anchorAudioTime >= engine.now() - ROOM_START_GRACE_SEC;
           const currentTimelineTime = anchorStillSchedulable
             ? anchorTimelineTimeSec
             : anchorTimelineTimeSec + Math.max(0, serverNow - mainServerTime) / 1000;
@@ -845,7 +869,7 @@ export function useMetronome(
           if (!nextEntry) throw new Error('동기 타임라인의 다음 마디 경계가 없습니다.');
           anchorTimelineTimeSec = nextEntry.startTimeSec;
           const nextBoundaryServerTime =
-            mainServerTime + (nextEntry.startTimeSec - seekPoint(timeline, measure, pass)) * 1000;
+            mainServerTime + (nextEntry.startTimeSec - sourceAnchorSec) * 1000;
           anchorAudioTime = mapper.serverToScheduledAudio(nextBoundaryServerTime, manualOffsetSec);
           countIn = [];
         }
