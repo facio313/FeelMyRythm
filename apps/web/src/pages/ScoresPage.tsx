@@ -544,6 +544,16 @@ function ScoresPageContent({
     (remoteMode || accompanimentSelection.blob === accompanimentBlob)
       ? accompanimentSelection.parts
       : (practice.data?.parts ?? []);
+  const [beatClickChoice, setBeatClickChoice] = useState<{
+    locationKey: string;
+    scoreId: string;
+    enabled: boolean;
+  }>();
+  const withBeatClicks =
+    !accompanimentParts.length ||
+    (beatClickChoice?.locationKey === locationKey && beatClickChoice.scoreId === scoreId
+      ? beatClickChoice.enabled
+      : (practiceVersion?.withBeatClicks ?? true));
   const releaseAccompaniment = useCallback((blob: Blob) => {
     setAccompanimentSelection((current) => (current?.blob === blob ? undefined : current));
   }, []);
@@ -2269,7 +2279,11 @@ function ScoresPageContent({
 
   const startScorePlayback = (measure: number, countIn: boolean) => {
     const accompaniment = accompanimentParts.length
-      ? { parts: accompanimentParts, measureNumberOffset: measureMap?.measureNumberOffset ?? 0 }
+      ? {
+          parts: accompanimentParts,
+          measureNumberOffset: measureMap?.measureNumberOffset ?? 0,
+          ...(withBeatClicks ? {} : { withBeatClicks: false }),
+        }
       : undefined;
     return localController?.start(
       measure,
@@ -2870,8 +2884,16 @@ function ScoresPageContent({
             startMeasure: practiceLoop?.startMeasure ?? currentMeasure,
             ...(practiceLoop ? { practiceLoop } : {}),
             withCountIn,
+            withBeatClicks,
             practiceSpeedPercent,
             selectedPartIds: accompanimentParts.map((part) => part.id),
+            selectedPartNames: Object.fromEntries(
+              accompanimentParts
+                .filter(
+                  (part) => part.name && part.name !== part.id && [...part.name].length <= 256,
+                )
+                .map((part) => [part.id, part.name]),
+            ),
             approvedJobId:
               accompanimentParts.length && accompanimentSelection?.sourceScore === selected.blob
                 ? (accompanimentSelection.jobId ?? null)
@@ -2912,6 +2934,7 @@ function ScoresPageContent({
               startMeasure: practiceLoop?.startMeasure ?? currentMeasure,
               ...(practiceLoop ? { practiceLoop } : {}),
               withCountIn,
+              withBeatClicks,
               practiceSpeedPercent,
               selectedPartIds: accompanimentParts.map((part) => part.id),
               partNames: [...new Set(accompanimentParts.map((part) => part.name))],
@@ -2939,6 +2962,26 @@ function ScoresPageContent({
       ) : null}
       {practiceVersion && 'sharedFileName' in practiceVersion && practiceVersion.sharedFileName ? (
         <p>저장한 공유 반주 파일 · {practiceVersion.sharedFileName}</p>
+      ) : null}
+      {!embedded && selected && accompanimentParts.length > 0 ? (
+        <div className="score-accompaniment">
+          <label>
+            <input
+              type="checkbox"
+              checked={withBeatClicks}
+              disabled={metronome.playing}
+              onChange={(event) =>
+                setBeatClickChoice({
+                  locationKey,
+                  scoreId: selected.id,
+                  enabled: event.currentTarget.checked,
+                })
+              }
+            />
+            반주 중 메트로놈 클릭
+          </label>
+          {!withBeatClicks && <p className="subtle">예비박은 설정대로 들립니다.</p>}
+        </div>
       ) : null}
       {recognizedReview ? <RecognizedNoteReview {...recognizedReview} /> : null}
       {accompanimentBlob && selected ? (

@@ -9,6 +9,7 @@ import type { MusicXmlAccompaniment } from './musicxml-accompaniment';
 export interface ScoreAccompaniment {
   parts: MusicXmlAccompaniment['parts'];
   measureNumberOffset: number;
+  withBeatClicks?: boolean;
 }
 
 interface SoundingNote {

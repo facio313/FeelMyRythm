@@ -1,6 +1,7 @@
 """Review a playback-only note release without changing written durations or the source draft."""
 
 import gzip
+import io
 import math
 import re
 from dataclasses import dataclass, field
@@ -212,7 +213,12 @@ def pack_review(source: AccompanimentOut) -> bytes:
 
 
 def published_source(job_id: str, compressed: bytes) -> AccompanimentOut:
-    data = gzip.decompress(compressed)
+    # The UTF-8 XML is at most 8 MiB. JSON quoting and the bounded review notes need extra room.
+    envelope_limit = MAX_XML * 2 + 1024 * 1024
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        data = stream.read(envelope_limit + 1)
+    if len(data) > envelope_limit:
+        raise ValueError("저장된 반주 크기 제한을 초과했습니다.")
     if data.startswith(FILE_PREFIX):
         source = AccompanimentOut.model_validate_json(data[len(FILE_PREFIX) :])
         if (

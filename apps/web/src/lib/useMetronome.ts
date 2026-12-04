@@ -536,6 +536,7 @@ export function useMetronome(
           accompaniment
             ? {
                 ...timeline,
+                ...(accompaniment.withBeatClicks === false ? { withBeatClicks: false } : {}),
                 tones: scaleScoreTones(
                   buildAccompanimentTones(map, sourceTimeline, accompaniment),
                   practiceSpeed.current,
@@ -711,6 +712,7 @@ export function useMetronome(
         const scoreTimeline = accompaniment
           ? {
               ...timeline,
+              ...(accompaniment.withBeatClicks === false ? { withBeatClicks: false } : {}),
               tones: scaleScoreTones(
                 buildAccompanimentTones(map, practiceTimeline, accompaniment, sourceAnchor),
                 percent,

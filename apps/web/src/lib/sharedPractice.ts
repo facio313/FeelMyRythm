@@ -42,6 +42,7 @@ export async function loadSharedPractice(
     selectedPartIds: detail.selectedPartIds,
     startMeasure: detail.startMeasure,
     withCountIn: detail.withCountIn,
+    withBeatClicks: detail.withBeatClicks ?? true,
     practiceSpeedPercent: detail.practiceSpeedPercent,
     ...(detail.practiceLoop ? { practiceLoop: detail.practiceLoop } : {}),
     tempoMap: { ...map, repertoireItemId: repertoireId, revision: revision.revision },

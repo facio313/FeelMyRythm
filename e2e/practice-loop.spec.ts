@@ -45,40 +45,42 @@ declare global {
   }
 }
 
+function observePracticeAudio() {
+  const probe = (window.loopAudioProbe = {
+    clicks: [],
+    notes: [],
+    visits: [],
+  } as Window['loopAudioProbe']);
+  // Observe the engine's master bus while the original output remains connected.
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward gain creation on the native context.
+  const createGain = AudioContext.prototype.createGain;
+  AudioContext.prototype.createGain = function () {
+    const gain = createGain.call(this);
+    if (!probe.output) {
+      probe.output = this.createAnalyser();
+      gain.connect(probe.output);
+    }
+    return gain;
+  };
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- The native method still receives its original oscillator.
+  const startTone = OscillatorNode.prototype.start;
+  OscillatorNode.prototype.start = function (when = 0) {
+    probe.context = this.context;
+    probe.notes.push({ frequency: this.frequency.value, at: when });
+    startTone.call(this, when);
+  };
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- The click still plays on its original source node.
+  const startClick = AudioBufferSourceNode.prototype.start;
+  AudioBufferSourceNode.prototype.start = function (...args) {
+    probe.clicks.push(args[0] ?? 0);
+    startClick.apply(this, args);
+  };
+}
+
 test('restores a compressed duet range and plays exactly two passes with the chosen piano, speed and count-in', async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    const probe = (window.loopAudioProbe = {
-      clicks: [],
-      notes: [],
-      visits: [],
-    } as Window['loopAudioProbe']);
-    // Observe the engine's master bus while the original output remains connected.
-    // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward gain creation on the native context.
-    const createGain = AudioContext.prototype.createGain;
-    AudioContext.prototype.createGain = function () {
-      const gain = createGain.call(this);
-      if (!probe.output) {
-        probe.output = this.createAnalyser();
-        gain.connect(probe.output);
-      }
-      return gain;
-    };
-    // eslint-disable-next-line @typescript-eslint/unbound-method -- The native method still receives its original oscillator.
-    const startTone = OscillatorNode.prototype.start;
-    OscillatorNode.prototype.start = function (when = 0) {
-      probe.context = this.context;
-      probe.notes.push({ frequency: this.frequency.value, at: when });
-      startTone.call(this, when);
-    };
-    // eslint-disable-next-line @typescript-eslint/unbound-method -- The click still plays on its original source node.
-    const startClick = AudioBufferSourceNode.prototype.start;
-    AudioBufferSourceNode.prototype.start = function (...args) {
-      probe.clicks.push(args[0] ?? 0);
-      startClick.apply(this, args);
-    };
-  });
+  await page.addInitScript(observePracticeAudio);
   await page.goto('/feelmyrythm/scores');
   await page.getByLabel('가져올 악보 파일').setInputFiles({
     name: '두 구간 듀엣.mxl',
@@ -195,4 +197,65 @@ test('restores a compressed duet range and plays exactly two passes with the cho
     contentType: 'application/json',
     body: JSON.stringify({ clicks, notes, visits, stoppedAt }),
   });
+});
+
+test('a saved accompaniment-only duet keeps its lead-in and cursor and restores clicks when all parts are removed', async ({
+  page,
+}) => {
+  await page.addInitScript(observePracticeAudio);
+  await page.goto('/feelmyrythm/scores');
+  await page.getByLabel('가져올 악보 파일').setInputFiles({
+    name: '피아노와 연습.mxl',
+    mimeType: 'application/vnd.recordare.musicxml',
+    buffer: compressedDuet(),
+  });
+  const clickSetting = page.getByRole('checkbox', { name: '반주 중 메트로놈 클릭' });
+  const piano = page.getByRole('checkbox', { name: 'Piano', exact: true });
+  await page.getByText('반주 파트 · 클릭만', { exact: true }).click();
+  await piano.check();
+  await expect(clickSetting).toBeChecked();
+  await clickSetting.uncheck();
+  const library = page.getByText('내 연습 라이브러리', { exact: true });
+  await library.click();
+  await page.getByLabel('연습 버전 이름').fill('피아노만 듣기');
+  await page.getByRole('button', { name: '현재 설정을 버전으로 저장' }).click();
+  const open = page.getByRole('button', { name: '피아노만 듣기 버전 열기', exact: true });
+  await expect(open).toBeVisible();
+  await page.reload();
+  await library.click();
+  await open.click();
+  await expect(clickSetting).not.toBeChecked();
+  const play = page.getByRole('button', { name: '이 마디부터 재생' });
+  await play.click();
+  const stop = page.getByRole('button', { name: '악보 재생 정지' });
+  await expect(stop).toBeVisible();
+  await expect(clickSetting).toBeDisabled();
+  const nav = page.getByRole('navigation', { name: '1페이지 마디 선택' });
+  await expect(nav.getByRole('button', { name: '4마디', exact: true })).toHaveAttribute(
+    'aria-current',
+    'true',
+  );
+  await expect(play).toBeVisible();
+  const audio = await page.evaluate(() => ({
+    clicks: window.loopAudioProbe.clicks,
+    notes: window.loopAudioProbe.notes,
+  }));
+  expect(audio.clicks).toHaveLength(2);
+  expect(audio.notes).toHaveLength(8);
+  expect(audio.clicks[1]! - audio.clicks[0]!).toBeCloseTo(0.25, 3);
+  expect(audio.notes[0]!.at - audio.clicks[0]!).toBeCloseTo(0.5, 3);
+  await page.getByText('반주 파트 · 1개 선택', { exact: true }).click();
+  await piano.uncheck();
+  await expect(clickSetting).toHaveCount(0);
+  await nav.getByRole('button', { name: '1마디', exact: true }).click();
+  await page.evaluate(() => {
+    window.loopAudioProbe.clicks = [];
+    window.loopAudioProbe.notes = [];
+  });
+  await play.click();
+  await expect
+    .poll(() => page.evaluate(() => window.loopAudioProbe.clicks.length))
+    .toBeGreaterThan(2);
+  expect(await page.evaluate(() => window.loopAudioProbe.notes.length)).toBe(0);
+  await stop.click();
 });

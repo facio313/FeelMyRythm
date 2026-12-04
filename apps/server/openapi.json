@@ -1203,6 +1203,13 @@
             },
             "title": "Selectedpartids",
             "type": "array"
+          },
+          "selectedPartNames": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Selectedpartnames",
+            "type": "object"
           }
         },
         "required": [
@@ -3381,6 +3388,20 @@
             "title": "Selectedpartids",
             "type": "array"
           },
+          "selectedPartNames": {
+            "additionalProperties": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxProperties": 256,
+            "propertyNames": {
+              "maxLength": 256,
+              "minLength": 1
+            },
+            "title": "Selectedpartnames",
+            "type": "object"
+          },
           "startMeasure": {
             "minimum": 1.0,
             "title": "Startmeasure",
@@ -3390,6 +3411,11 @@
             "minimum": 1.0,
             "title": "Tempomaprevision",
             "type": "integer"
+          },
+          "withBeatClicks": {
+            "default": true,
+            "title": "Withbeatclicks",
+            "type": "boolean"
           },
           "withCountIn": {
             "title": "Withcountin",
@@ -3482,6 +3508,13 @@
             "title": "Selectedpartids",
             "type": "array"
           },
+          "selectedPartNames": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Selectedpartnames",
+            "type": "object"
+          },
           "startMeasure": {
             "title": "Startmeasure",
             "type": "integer"
@@ -3489,6 +3522,11 @@
           "tempoMapRevision": {
             "title": "Tempomaprevision",
             "type": "integer"
+          },
+          "withBeatClicks": {
+            "default": true,
+            "title": "Withbeatclicks",
+            "type": "boolean"
           },
           "withCountIn": {
             "title": "Withcountin",
@@ -3555,6 +3593,11 @@
           "tempoMapRevision": {
             "title": "Tempomaprevision",
             "type": "integer"
+          },
+          "withBeatClicks": {
+            "default": true,
+            "title": "Withbeatclicks",
+            "type": "boolean"
           },
           "withCountIn": {
             "title": "Withcountin",

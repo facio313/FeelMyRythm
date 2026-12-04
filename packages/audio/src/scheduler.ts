@@ -45,6 +45,8 @@ export interface PerformanceTimelineLike {
   readonly entries: readonly TimelineMeasureLike[];
   readonly totalDurationSec: number;
   readonly tones?: readonly TimelineTone[];
+  /** When false only count-in cues sound; written beats still drive position. */
+  readonly withBeatClicks?: boolean;
 }
 
 /** `timeSec` is relative to the main anchor and is normally negative. */
@@ -195,6 +197,7 @@ export interface LookaheadSchedulerOptions {
 
 interface PendingBeat {
   readonly scheduled: ScheduledBeat;
+  readonly muted?: boolean;
 }
 
 export class LookaheadScheduler {
@@ -264,22 +267,27 @@ export class LookaheadScheduler {
       this.nextTone += 1;
     }
     let consumed = 0;
-    const due: ScheduledBeat[] = [];
+    const due: PendingBeat[] = [];
     for (const pending of this.pending) {
       const beat = pending.scheduled;
       if (beat.audioTime > horizon + Number.EPSILON) break;
       consumed += 1;
       if (beat.audioTime < now - this.lateToleranceSec) continue;
-      due.push(beat);
+      due.push(pending);
     }
-    if (canScheduleAudioBatch(this.engine) && due.length > 0) {
+    const audible = due.filter((beat) => !beat.muted);
+    if (canScheduleAudioBatch(this.engine) && audible.length > 0) {
       this.engine.scheduleClicks(
-        due.map((beat) => ({ atAudioTime: beat.audioTime, kind: beat.kind })),
+        audible.map(({ scheduled }) => ({
+          atAudioTime: scheduled.audioTime,
+          kind: scheduled.kind,
+        })),
       );
     } else {
-      for (const beat of due) this.engine.scheduleClick(beat.audioTime, beat.kind);
+      for (const { scheduled } of audible)
+        this.engine.scheduleClick(scheduled.audioTime, scheduled.kind);
     }
-    for (const beat of due) {
+    for (const { scheduled: beat } of due) {
       this.beatQueue.push(beat);
       this.onScheduledBeat?.(beat);
     }
@@ -430,6 +438,7 @@ function flattenSchedule(options: SchedulerStartOptions): PendingBeat[] {
       );
       const audioTime = options.anchorAudioTime + beat.timeSec - options.anchorTimelineTimeSec;
       result.push({
+        muted: options.timeline.withBeatClicks === false,
         scheduled: {
           id: `timeline:${entryIndex}:${beatIndex}:${audioTime}`,
           audioTime,

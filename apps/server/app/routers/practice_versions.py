@@ -15,6 +15,7 @@ from ..models import (
     TempoMapRevision,
 )
 from ..omr_review import published_source
+from ..practice_part_names import pinned_part_names
 from ..schemas import (
     MeasureMapOut,
     SharedPracticeVersionCreate,
@@ -66,6 +67,7 @@ def read_version(
     return SharedPracticeVersionOut(
         **SharedPracticeVersionSummary.model_validate(row).model_dump(),
         selected_part_ids=row.selected_part_ids,
+        selected_part_names=row.selected_part_names if not row.approved_job_id or source else {},
         measure_map=MeasureMapOut.model_validate(row.measure_map) if row.measure_map else None,
         approved_job_id=row.approved_job_id,
         accompaniment=published_source(source.job_id, source.music_xml) if source else None,
@@ -98,6 +100,7 @@ def create_version(
     if bool(body.approved_job_id) != (bool(body.selected_part_ids) and not original_xml):
         raise HTTPException(422, "PDF and image parts require their approved accompaniment")
     source = None
+    names = body.selected_part_names
     if body.approved_job_id:
         approved = db.get(ScoreAccompaniment, score.id)
         if not approved or approved.approved_job_id != body.approved_job_id or not approved.approved_xml:
@@ -113,6 +116,7 @@ def create_version(
                 score_id=score_id, job_id=body.approved_job_id, music_xml=approved.approved_xml
             )
             db.add(source)
+        names = pinned_part_names(source.job_id, source.music_xml)
     try:
         db.flush()
         version = SharedPracticeVersion(
@@ -123,7 +127,9 @@ def create_version(
             with_count_in=body.with_count_in,
             practice_speed_percent=body.practice_speed_percent,
             practice_loop=body.practice_loop.model_dump(by_alias=True) if body.practice_loop else None,
+            with_beat_clicks=body.with_beat_clicks,
             selected_part_ids=body.selected_part_ids,
+            selected_part_names={pid: names[pid] for pid in body.selected_part_ids if pid in names},
             approved_job_id=body.approved_job_id,
             measure_map=MeasureMapOut.model_validate(mapping).model_dump(mode="json", by_alias=True)
             if mapping

@@ -111,6 +111,8 @@
 | presigned upload를 final key에 바로 쓰고 Score를 즉시 보이게 하면 client가 complete하지 않거나 늦은 PUT이 도착할 때 반쪽 데이터가 남았다. | upload capability, 객체 존재, DB 가시성을 하나의 단계로 간주했다. | 목록에 다운로드 불가능한 악보가 보이거나 삭제 뒤 같은 URL로 객체가 되살아날 수 있었다. | 고유 staging key와 숨겨진 pending Score를 만들고, complete에서 잠근 row를 기준으로 staging→final promote 후 `ready`와 staging cleanup outbox를 commit한다. 만료 reaper와 late-write guard가 잔여물을 회수한다. | 외부 upload는 prepare/upload/finalize 상태 머신이어야 하며 final namespace를 capability target으로 직접 노출하지 않는다. | **해결** — [score upload API](../apps/server/app/routers/scores.py), [object storage](../apps/server/app/storage.py), [upload·reaper 테스트](../apps/server/tests/test_scores_logs_musicxml.py), [lifecycle 테스트](../apps/server/tests/test_storage_lifecycle.py) |
 | 원격 악보 cache snapshot에서 MXL을 이미 정규화한 뒤 metadata만 바뀌어도 다시 unzip하려는 경로가 있었다. | blob의 실제 normalized content와 원래 filename/content type metadata를 동일한 신호로 사용했다. | offline 복원에서 정상 MusicXML을 손상된 압축 파일처럼 처리할 수 있었다. | snapshot에 정규화된 blob 의미를 유지하고 metadata 변경만으로 재압축 해제하지 않도록 했다. | 파생 artifact에는 원본 형식과 현재 payload 형식을 별도 필드로 표현한다. | **해결** — [악보 화면 테스트](../apps/web/src/pages/ScoresPage.test.ts), [MusicXML helper](../apps/web/src/lib/musicxml.ts) |
 
+압축 이중주에서 ‘반주 중 메트로놈 클릭’을 끈 설정을 개인 버전으로 저장해 새로 고친 뒤 열었다. Chromium에서 두 예비박의 간격은 0.250초였고 첫 피아노 음은 첫 예비박 뒤 0.500초에 시작했다. 4마디 끝까지 음표 8개가 울렸고 본박 클릭은 0개였다. 피아노 선택을 해제하니 같은 악보에서 본박 클릭이 다시 들렸다. 별도 리더·단원 계정에서 PDF 반주 버전의 클릭 끔 설정과 공유 해제 뒤 클릭만 남는 상태를 확인했다.
+
 ### 공개 성악곡의 PDF 인식 측정
 
 2026-12-04에 OpenScore Lieder의 Louise Reichardt *Frühlingslied* (lc5067312)와 Clara Schumann *Ich stand in dunklen Träumen* (lc5133602) 원본 MXL을 사용했다. Verovio 6.4.1에서 A4, 배율 55%, 자동 줄바꿈으로 각각 1쪽과 2쪽을 조판하고 Chromium으로 출력한 PDF를 Audiveris 5.11.0으로 읽었다. 측정 원본은 고정된 [OpenScore Lieder 판본](https://github.com/OpenScore/Lieder/tree/38c5db510224d9facdc4b08d741fc788cfb58ea8)이다.
@@ -121,6 +123,30 @@
 | Ich stand in dunklen Träumen | 935 | 931 | 898 | 893 | 817 / 849 |
 
 파트와 인쇄 마디 번호를 맞추고 첫 번호를 0으로 정규화했다. 같은 마디 안에서 4분음표 단위의 시작점과 실제 음높이가 맞는 음을 중복 횟수까지 비교했다. 길이 비교에는 같은 조건에 음의 기보 길이까지 더했다. 두 번째 곡은 인식본의 성악 파트에서 26번째 마디가 빠졌다. 더 온전한 피아노의 마디 번호와 대조하여 총 37마디와 원본 PDF의 마디 영역 37개를 유지했다. 음표 비교 수치는 인식 직후 XML 기준이다. 촬영·손필기·다른 조판 조건과 합성음의 표현 품질은 이 두 곡의 수치로 평가할 수 없다. [OMR 평가 연구](https://doi.org/10.1007/s10032-024-00485-8)
+
+#### 같은 악보를 이미지 PDF로 다시 인식한 결과
+
+피아노 정밀도는 인식한 음표 중 원본과 맞은 비율이고, 재현율은 원본 음표 중 인식기가 되찾은 비율이다. 여섯 입력 모두 마디 번호·페이지가 맞고 인식 영역이 원본 오선 마디의 중심을 포함했다. 같은 100 dpi에서도 *Frühlingslied*는 원본 피아노 음표의 57.92%, *Ich stand in dunklen Träumen*은 93.17%를 되찾았다.
+
+| 곡 | 이미지 PDF 조건 | 중심을 포함한 마디 / 원본 | 영역 겹침 중앙값 | 일치음 / 인식음 / 원본음 | 정밀도 / 재현율 | 길이까지 일치한 음 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Frühlingslied | 300 dpi | 19 / 19 | 0.9185 | 221 / 221 / 221 | 100.00% / 100.00% | 221 |
+| Frühlingslied | 100 dpi | 19 / 19 | 0.9111 | 128 / 201 / 221 | 63.68% / 57.92% | 125 |
+| Frühlingslied | 300 dpi, 기울기·저대비 | 19 / 19 | 0.8630 | 221 / 221 / 221 | 100.00% / 100.00% | 221 |
+| Ich stand in dunklen Träumen | 300 dpi | 37 / 37 | 0.9229 | 824 / 850 / 849 | 96.94% / 97.06% | 822 |
+| Ich stand in dunklen Träumen | 100 dpi | 37 / 37 | 0.9153 | 791 / 838 / 849 | 94.39% / 93.17% | 784 |
+| Ich stand in dunklen Träumen | 300 dpi, 기울기·저대비 | 37 / 37 | 0.8695 | 799 / 851 / 849 | 93.89% / 94.11% | 784 |
+
+**재현 절차**
+
+1. 고정 판본에서 MXL의 `META-INF/container.xml`이 가리키는 MusicXML을 연다. 각 곡의 원본 `Piano` 파트가 비교 기준이다. 기준 반주를 들어 볼 때도 이 파일에서 피아노만 선택한다. 점수 계산에는 녹음 대신 기보된 음표를 사용했다. [Reichardt 원본 MXL](https://github.com/OpenScore/Lieder/blob/38c5db510224d9facdc4b08d741fc788cfb58ea8/scores/Reichardt%2C_Louise/12_Deutsche_und_Itali%C3%A4nische_Romantische_Ges%C3%A4nge/01_Fr%C3%BChlingslied/lc5067312.mxl) · [Schumann 원본 MXL](https://github.com/OpenScore/Lieder/blob/38c5db510224d9facdc4b08d741fc788cfb58ea8/scores/Schumann%2C_Clara/6_Lieder%2C_Op.13/1_Ich_stand_in_dunklen_Tr%C3%A4umen/lc5133602.mxl)
+2. Verovio 6.4.1에서 `pageWidth=2100`, `pageHeight=2970`, `scale=55`, `breaks=auto`, `adjustPageHeight=false`, `svgViewBox=true`, 머리말·꼬리말 없음으로 조판한다. SVG를 페이지당 하나씩 210 × 296.8 mm로 놓고 Chromium으로 여백 없는 A4 PDF를 인쇄한다. Poppler 26.04.0의 `pdftoppm -gray -r 300 -png`와 `-r 100`으로 각 페이지를 이미지로 만든다. 각각 2479 × 3508, 827 × 1170픽셀이다. 세 번째 조건은 300 dpi 이미지를 중심 기준 반시계 1.2° 회전하고 원래 크기로 유지한다. Pillow의 bicubic 보간과 흰색 채우기를 사용한 뒤 회색값 `v`를 `round(75 + v × 160 / 255)`로 바꾼다. 각 이미지를 손실 없이 원래 PDF의 전체 페이지에 한 장씩 배치한다.
+3. macOS ARM64에서 Audiveris 5.11.0에 `JAVA_TOOL_OPTIONS=-Djava.awt.headless=true`를 주고 같은 세 입력을 곡마다 앱의 `AudiverisProcessor`로 처리한다. 마디의 기준 사각형은 조판 SVG의 각 `g.measure` 안에서 성악·피아노 오선 15줄이 차지하는 범위다. 페이지 크기로 정규화하고 회전본에는 기준 사각형의 네 모서리에도 같은 회전을 적용한 뒤 바깥 사각형을 취한다. 인식된 같은 번호·페이지의 사각형이 기준 중심을 포함하는지 센다. 영역 겹침은 두 사각형의 교집합 면적을 합집합 면적으로 나눈 값(IoU)이다.
+4. 각 피아노 파트의 첫 마디 번호를 0으로 맞춘다. 원본과 인식본의 **마디 번호·4분음표 단위의 시작 시점·실제 MIDI 음높이**가 모두 같은 음을 중복 횟수까지 일치로 센다. 시작 시점은 각 파트의 divisions, 화음, backup, forward를 반영해 분수로 비교한다. 쉼표와 길이가 없는 꾸밈음은 제외하고 붙임줄의 후속음은 기보된 음으로 센다. 마지막 열은 기보 길이까지 같은 경우만 센다.
+
+클라라 슈만의 300 dpi 인식본은 4마디의 한 음을 마디 시작 후 1.2박에서 1.25박으로 옮기는 등 피아노 5개 마디에서 원본과 달랐고, 마디 끝을 넘는 음에 대한 검토 항목은 0건이었다. 기울기·저대비 조건에서도 피아노 10개 마디가 달랐고 해당 검토 항목은 0건이었다. 이 수치는 같은 조판을 래스터화한 결과다. 광원·종이 휨·촬영 흔들림이 있는 실물 악보의 인식률이나 파일을 거절할 해상도 기준은 이 실험에서 정할 수 없다.
+
+#### 악보의 강약과 재생 시점
 
 같은 클라라 슈만 원본의 1·13마디에서 피아노 48음과 인식본 13마디의 22음을 브라우저 오디오 그래프에서 비교했다. 종전에는 모든 음의 이득이 0.08이었다. 원본의 MusicXML 강약을 적용한 결과 1마디는 0.048889, 13마디 셋째 박은 0.071111이었다. 인식본 13마디는 0.044444에서 0.071111로 바뀌었다. 70음 모두 이전 재생과 음높이가 같았고 1µs 단위로 기록한 시작 시점이 일치했다. 이는 합성기의 출력 설정과 예약 시점 측정이다. [MusicXML 4.0 소리 강약](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/sound/)
 

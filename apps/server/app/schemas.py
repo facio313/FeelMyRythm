@@ -185,6 +185,7 @@ class GroupPracticeLibraryEntry(ApiModel):
     kind: Literal["full", "part"]
     instrument: str
     selected_part_ids: list[str]
+    selected_part_names: dict[str, str] = Field(default_factory=dict)
 
 
 class GroupPracticeLibraryPage(ApiModel):
@@ -1266,6 +1267,10 @@ class PracticeLoop(ApiModel):
         return self
 
 
+PartIdentifier = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+PartLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+
+
 class SharedPracticeVersionCreate(ApiModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     tempo_map_revision: int = Field(ge=1)
@@ -1275,9 +1280,9 @@ class SharedPracticeVersionCreate(ApiModel):
     with_count_in: bool
     practice_speed_percent: int = Field(default=100, ge=25, le=100, strict=True)
     practice_loop: PracticeLoop | None = None
-    selected_part_ids: list[Annotated[str, StringConstraints(min_length=1, max_length=256)]] = Field(
-        max_length=256
-    )
+    with_beat_clicks: bool = Field(default=True, strict=True)
+    selected_part_ids: list[PartIdentifier] = Field(max_length=256)
+    selected_part_names: dict[PartIdentifier, PartLabel] = Field(default_factory=dict, max_length=256)
     approved_job_id: str | None = Field(default=None, max_length=36)
 
     @model_validator(mode="after")
@@ -1286,10 +1291,13 @@ class SharedPracticeVersionCreate(ApiModel):
             raise ValueError("start measure must match the practice loop start")
         if len(set(self.selected_part_ids)) != len(self.selected_part_ids):
             raise ValueError("selected parts must be unique")
+        if self.selected_part_names.keys() - set(self.selected_part_ids):
+            raise ValueError("only selected parts may have display names")
         return self
 
 
 class SharedPracticeVersionSummary(ApiModel):
+    with_beat_clicks: bool = True
     id: str
     name: str
     score_id: str
@@ -1302,6 +1310,7 @@ class SharedPracticeVersionSummary(ApiModel):
 
 
 class SharedPracticeVersionOut(SharedPracticeVersionSummary):
+    selected_part_names: dict[str, str] = Field(default_factory=dict)
     selected_part_ids: list[str]
     measure_map: MeasureMapOut | None
     approved_job_id: str | None

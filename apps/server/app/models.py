@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     event,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.orm.base import LoaderCallableStatus
@@ -324,7 +325,9 @@ class SharedPracticeVersion(Base):
     with_count_in: Mapped[bool] = mapped_column(Boolean)
     practice_speed_percent: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
     practice_loop: Mapped[dict[str, int] | None] = mapped_column(JSON(none_as_null=True))
+    with_beat_clicks: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     selected_part_ids: Mapped[list[str]] = mapped_column(JSON)
+    selected_part_names: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, server_default="{}")
     measure_map: Mapped[dict[str, Any] | None] = mapped_column(JSON, deferred=True)
     approved_job_id: Mapped[str | None] = mapped_column(String(36))
     source_id: Mapped[str | None] = mapped_column(

@@ -185,13 +185,14 @@ def test_database_preflight_only_allows_known_upgrade_ancestors() -> None:
         == 0
     )
     for ancestor, pending_migrations in (
-        ("c1389aec54d7", 1),
-        ("b86328a0c9d4", 2),
-        ("b718c2d90ea4", 3),
-        ("aa4c932fd127", 4),
-        ("f4c8d1a2b3e5", 5),
-        ("c7f2a9d4e6b1", 7),
-        ("b44b9e7c2d10", 8),
+        ("e0a6b3df4281", 1),
+        ("c1389aec54d7", 2),
+        ("b86328a0c9d4", 3),
+        ("b718c2d90ea4", 4),
+        ("aa4c932fd127", 5),
+        ("f4c8d1a2b3e5", 6),
+        ("c7f2a9d4e6b1", 8),
+        ("b44b9e7c2d10", 9),
     ):
         assert (
             validate_database_revision_state(

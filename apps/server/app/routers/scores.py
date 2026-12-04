@@ -21,6 +21,7 @@ from ..models import (
     PracticeAccompanimentSource,
     Score,
     ScoreAccompaniment,
+    SharedPracticeVersion,
     new_id,
     utcnow,
 )
@@ -598,6 +599,11 @@ def approve_score_accompaniment(
     if getattr(result, "rowcount", 0) != 1:
         raise HTTPException(status_code=409, detail="accompaniment changed since review")
     if body.draft_job_id is None:
+        db.execute(
+            update(SharedPracticeVersion)
+            .where(SharedPracticeVersion.score_id == score_id, SharedPracticeVersion.source_id.is_not(None))
+            .values(selected_part_names={})
+        )
         db.execute(
             delete(PracticeAccompanimentSource).where(PracticeAccompanimentSource.score_id == score_id)
         )

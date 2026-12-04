@@ -86,8 +86,8 @@ export function GroupPracticeLibraryPage() {
             <Button type="submit">검색</Button>
           </form>
           <p className="subtle" id="group-practice-search-fields">
-            버전명, 프로젝트명, 곡명, 악보 파일명, 악보에 등록한 악기명, 선택한 반주 파트 ID로
-            검색합니다.
+            버전명, 프로젝트명, 곡명, 악보 파일명, 악보에 등록한 악기명, 선택한 반주 파트 이름과
+            ID로 검색합니다.
           </p>
           {library.loading ? <p role="status">연습 버전을 찾고 있습니다.</p> : null}
           {library.error ? (
@@ -121,7 +121,16 @@ export function GroupPracticeLibraryPage() {
                       {version.instrument ? ' · ' + version.instrument : ''}
                     </span>
                     {version.selectedPartIds.length ? (
-                      <span>반주 파트 ID · {version.selectedPartIds.join(', ')}</span>
+                      <span>
+                        반주 파트 ·{' '}
+                        {version.selectedPartIds
+                          .map((id) => {
+                            const names = version.selectedPartNames;
+                            const name = names && Object.hasOwn(names, id) && names[id];
+                            return name && name !== id ? `${name} (${id})` : id;
+                          })
+                          .join(', ')}
+                      </span>
                     ) : null}
                   </div>
                   <Link

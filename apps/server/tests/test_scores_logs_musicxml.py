@@ -36,17 +36,21 @@ def _pen_annotation() -> dict[str, Any]:
 
 
 def _uploaded_score(
-    client: TestClient, ensemble: dict[str, Any], filename: str = "part.pdf"
+    client: TestClient,
+    ensemble: dict[str, Any],
+    filename: str = "part.pdf",
+    *,
+    payload: bytes = b"%PDF-1.7\nscore-data",
+    content_type: str = "application/pdf",
 ) -> dict[str, Any]:
     repertoire_id = ensemble["repertoire"]["id"]
     leader_headers = auth(ensemble["leader"]["accessToken"])
-    payload = b"%PDF-1.7\nscore-data"
     presign = client.post(
         f"/api/repertoire/{repertoire_id}/scores/presign",
         headers=leader_headers,
         json={
             "filename": filename,
-            "contentType": "application/pdf",
+            "contentType": content_type,
             "sizeBytes": len(payload),
             "kind": "part",
             "instrument": "violin",

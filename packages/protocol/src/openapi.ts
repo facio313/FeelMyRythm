@@ -1503,6 +1503,10 @@ export interface components {
             scoreId: string;
             /** Selectedpartids */
             selectedPartIds: string[];
+            /** Selectedpartnames */
+            selectedPartNames?: {
+                [key: string]: string;
+            };
         };
         /** GroupPracticeLibraryPage */
         GroupPracticeLibraryPage: {
@@ -2325,10 +2329,19 @@ export interface components {
             practiceSpeedPercent: number;
             /** Selectedpartids */
             selectedPartIds: string[];
+            /** Selectedpartnames */
+            selectedPartNames?: {
+                [key: string]: string;
+            };
             /** Startmeasure */
             startMeasure: number;
             /** Tempomaprevision */
             tempoMapRevision: number;
+            /**
+             * Withbeatclicks
+             * @default true
+             */
+            withBeatClicks: boolean;
             /** Withcountin */
             withCountIn: boolean;
         };
@@ -2354,10 +2367,19 @@ export interface components {
             scoreId: string;
             /** Selectedpartids */
             selectedPartIds: string[];
+            /** Selectedpartnames */
+            selectedPartNames?: {
+                [key: string]: string;
+            };
             /** Startmeasure */
             startMeasure: number;
             /** Tempomaprevision */
             tempoMapRevision: number;
+            /**
+             * Withbeatclicks
+             * @default true
+             */
+            withBeatClicks: boolean;
             /** Withcountin */
             withCountIn: boolean;
         };
@@ -2381,6 +2403,11 @@ export interface components {
             startMeasure: number;
             /** Tempomaprevision */
             tempoMapRevision: number;
+            /**
+             * Withbeatclicks
+             * @default true
+             */
+            withBeatClicks: boolean;
             /** Withcountin */
             withCountIn: boolean;
         };

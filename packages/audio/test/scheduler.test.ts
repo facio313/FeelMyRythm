@@ -142,6 +142,46 @@ describe('LookaheadScheduler', () => {
     expect(notes).toHaveLength(1);
   });
 
+  it('keeps initial and reentry cues, sounding notes and visual beats when accompaniment has no metronome clicks', () => {
+    const batch = new NativeBatchEngine();
+    const tones: number[] = [];
+    const engine = Object.assign(batch, {
+      scheduleTone: (at: number) => tones.push(at),
+    });
+    const scheduler = new LookaheadScheduler(engine, { timer: new ManualTimer() });
+    const base = timeline([2, 2.5]);
+    scheduler.start({
+      timeline: {
+        ...base,
+        totalDurationSec: 3,
+        withBeatClicks: false,
+        tones: [{ timeSec: 0, durationSec: 0.5, midi: 62 }],
+        entries: [
+          {
+            ...base.entries[0]!,
+            resumeCountIn: [{ timeSec: 1.5, accent: 2, isSubdivision: false, countdown: 1 }],
+          },
+          { ...base.entries[1]!, startTimeSec: 2 },
+        ],
+      },
+      countIn: [{ timeSec: -0.5 }],
+      anchorAudioTime: 0.5,
+      anchorTimelineTimeSec: 0,
+    });
+    expect(tones).toEqual([0.5]);
+    expect(engine.scheduled).toEqual([
+      { at: 0, kind: 'countIn' },
+      { at: 2, kind: 'countIn' },
+    ]);
+    expect(
+      scheduler.beatQueue
+        .snapshot()
+        .filter((beat) => !beat.isCountIn)
+        .map((beat) => beat.audioTime),
+    ).toEqual([0.5, 1, 2.5, 3]);
+    expect(scheduler.beatQueue.currentAt(2.5)?.measureNumber).toBe(2);
+  });
+
   it('leaves breath silence empty, schedules reentry cues and waits for the complete final hold', () => {
     const engine = new NativeBatchEngine();
     const timer = new ManualTimer();

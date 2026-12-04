@@ -60,6 +60,7 @@ export interface PracticeVersion extends PracticeVersionSummary {
   selectedPartIds: string[];
   startMeasure: number;
   withCountIn: boolean;
+  withBeatClicks?: boolean;
   practiceSpeedPercent?: number;
   practiceLoop?: PracticeLoop;
 }

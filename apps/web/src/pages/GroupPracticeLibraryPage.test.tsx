@@ -17,7 +17,8 @@ it('submits one group summary search and links directly to the matched saved ver
     scoreFilename: 'Spring.pdf',
     kind: 'part',
     instrument: 'Viola',
-    selectedPartIds: ['P2'],
+    selectedPartIds: ['P2', 'legacy'],
+    selectedPartNames: { P2: '피아노' },
   };
   auth.client.get
     .mockResolvedValueOnce({ groupName: 'Strings', versions: [], nextCursor: null })
@@ -33,7 +34,9 @@ it('submits one group summary search and links directly to the matched saved ver
     </MemoryRouter>,
   );
   await screen.findByText('이 그룹에 저장한 연습 버전이 없습니다.');
-  fireEvent.change(screen.getByRole('searchbox', { name: '검색어' }), { target: { value: 'P2' } });
+  fireEvent.change(screen.getByRole('searchbox', { name: '검색어' }), {
+    target: { value: '피아노' },
+  });
   fireEvent.change(screen.getByLabelText('악보 구분'), { target: { value: 'part' } });
   expect(auth.client.get).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button', { name: '검색' }));
@@ -43,9 +46,9 @@ it('submits one group summary search and links directly to the matched saved ver
       '/repertoire/piece/scores/score?sharedPractice=saved',
     ),
   );
-  expect(screen.getByText('반주 파트 ID · P2')).toBeVisible();
+  expect(screen.getByText('반주 파트 · 피아노 (P2), legacy')).toBeVisible();
   expect(auth.client.get.mock.calls).toEqual([
     ['/groups/group/practice-versions'],
-    ['/groups/group/practice-versions?q=P2&kind=part'],
+    ['/groups/group/practice-versions?q=%ED%94%BC%EC%95%84%EB%85%B8&kind=part'],
   ]);
 });
