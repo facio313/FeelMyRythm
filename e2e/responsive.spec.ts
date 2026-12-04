@@ -751,7 +751,11 @@ test('start measure stays available in compact and tall-medium layouts', async (
   await expect(page.locator('.bottom-nav')).toHaveCSS('background-image', 'none');
   const assertContentProgressBounds = async () => {
     const geometry = await screenCanvas.evaluate(async (canvas: HTMLCanvasElement) => {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      // ResizeObserver updates the backing store after the frame's animation callbacks.
+      // Measure on the next frame, after the resized layout has been painted once.
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
       const bounds = canvas.getBoundingClientRect();
       const navigation = document.querySelector<HTMLElement>('.bottom-nav');
       if (!navigation) throw new Error('Mobile navigation is missing');
