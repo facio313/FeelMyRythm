@@ -25,6 +25,7 @@ from .db import Database
 from .models import OmrDraftJob, Score
 from .musicxml_alignment import written_measure_axis
 from .omr_geometry import read_book_regions
+from .omr_image import OmrImageError, omr_image_input
 from .storage import ObjectStorage
 
 MAX_ACCOMPANIMENT_BYTES = 8 * 1024 * 1024
@@ -178,20 +179,24 @@ class AudiverisProcessor:
     def __init__(self, settings: Settings) -> None:
         self.command = shlex.split(settings.omr_audiveris_command)
         self.timeout_seconds = settings.omr_timeout_seconds
+        self.max_input_bytes = settings.max_upload_bytes
 
     def process(self, source: Path, output_dir: Path) -> OmrDraftResult:
         # The macOS batch launcher can leave AWT running after writing the score.
         env = os.environ.copy()
         env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + " -Djava.awt.headless=true").strip()
         try:
-            completed = subprocess.run(
-                [*self.command, "-batch", "-export", "-output", str(output_dir), str(source)],
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-            )
+            with omr_image_input(source, self.max_input_bytes) as (analysis_source, image_warning):
+                completed = subprocess.run(
+                    [*self.command, "-batch", "-export", "-output", str(output_dir), str(analysis_source)],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_seconds,
+                )
+        except OmrImageError as exc:
+            raise OmrProcessingError(str(exc)) from exc
         except FileNotFoundError as exc:
             raise OmrProcessingError("Audiveris executable is not installed on the server") from exc
         except subprocess.TimeoutExpired as exc:
@@ -211,6 +216,8 @@ class AudiverisProcessor:
         xml = _read_musicxml(candidates[0])
         root = _read_score_root(xml)
         warnings = ["OMR은 보조용 초안입니다. 저장하기 전에 음높이와 마디 위치를 확인하세요."]
+        if image_warning:
+            warnings.append(image_warning)
         layouts = _measure_layouts(root, warnings)
         notes = _accompaniment_xml(root) if len(xml) <= MAX_ACCOMPANIMENT_BYTES else None
         books = list(output_dir.rglob("*.omr"))
@@ -240,6 +247,7 @@ class OmrDraftManager:
         self.storage = storage
         self.settings = settings
         self.processor = processor or AudiverisProcessor(settings)
+        self._loop: asyncio.AbstractEventLoop | None = None
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.tasks: list[asyncio.Task[None]] = []
         self.recovery_tasks: set[asyncio.Task[None]] = set()
@@ -247,6 +255,7 @@ class OmrDraftManager:
     def start(self) -> None:
         if not self.settings.omr_enabled or self.tasks:
             return
+        self._loop = asyncio.get_running_loop()
         stale_before = datetime.now(UTC) - self._claim_duration()
         with self.database.session_factory() as db:
             db.execute(
@@ -274,6 +283,7 @@ class OmrDraftManager:
         ]
 
     async def stop(self) -> None:
+        self._loop = None
         all_tasks = [*self.tasks, *self.recovery_tasks]
         for task in all_tasks:
             task.cancel()
@@ -286,7 +296,11 @@ class OmrDraftManager:
     def submit(self, job_id: str) -> None:
         if not self.settings.omr_enabled:
             raise OmrProcessingError("OMR is disabled on this server")
-        self.queue.put_nowait(job_id)
+        # A synchronous FastAPI handler submits from another thread after the DB commit.
+        loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self.queue.put_nowait, job_id)
+        # During shutdown the pending row survives and the next worker start requeues it.
 
     async def _worker(self) -> None:
         while True:

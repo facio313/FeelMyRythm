@@ -285,6 +285,16 @@ export function omrDraftCreationAvailableInCurrentBuild(): boolean {
   return !managedLocalSsoModeEnabled();
 }
 
+function omrFailureMessage(error: string | null): string {
+  if (error === 'Audiveris recognition timed out')
+    return '제한 시간 안에 악보 인식을 마치지 못했습니다.';
+  if (error === 'Audiveris executable is not installed on the server')
+    return '서버에 악보 인식기가 설치되어 있지 않습니다.';
+  if (error === 'Audiveris did not recognize any measures')
+    return '악보에서 마디를 찾지 못했습니다. 사진이라면 페이지 정면에서 다시 촬영해 보세요.';
+  return error && /[가-힣]/u.test(error) ? error : '악보 인식을 마치지 못했습니다.';
+}
+
 function MusicXmlPage({
   blob,
   onLayout,
@@ -3526,10 +3536,8 @@ function ScoresPageContent({
                         {omrDraft?.status === 'failed' ? (
                           <div role="alert" className="omr-draft-status">
                             <span>
-                              {omrDraft.error === 'Audiveris recognition timed out'
-                                ? '제한 시간 안에 악보 인식을 마치지 못했습니다.'
-                                : '악보 인식을 마치지 못했습니다.'}{' '}
-                              원본을 보며 마디를 직접 지정하거나 반주 파일을 선택할 수 있습니다.
+                              {omrFailureMessage(omrDraft.error)} 원본을 보며 마디를 직접 지정하거나
+                              반주 파일을 선택할 수 있습니다.
                             </span>
                             <div className="omr-draft-actions">
                               <Button
@@ -3560,7 +3568,8 @@ function ScoresPageContent({
                                 {omrRequesting ? '요청 중…' : '다시 분석'}
                               </Button>
                             </div>
-                            {omrDraft.error ? (
+                            {omrDraft.error &&
+                            omrDraft.error !== omrFailureMessage(omrDraft.error) ? (
                               <details>
                                 <summary>인식 오류 상세</summary>
                                 <p>{omrDraft.error}</p>

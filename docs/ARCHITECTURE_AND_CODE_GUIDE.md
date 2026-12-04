@@ -1289,7 +1289,9 @@ b881b6589baa  initial schema
 
 `ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 리더가 확인한 PDF·이미지용 파일은 `PUT /api/scores/{id}/accompaniment/file`에서 압축을 푼 MusicXML 본문과 원래 파일 이름을 받는다. 이 경로는 OMR 설정과 독립적으로 승인본을 만든다. 지연된 인식 작업은 초안만 갱신한다. 브라우저 IndexedDB v4에 추가한 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
 
-리더 이상의 `GET /scores/{id}/omr-drafts/latest`는 생성 시각과 ID 역순으로 최근 인식 작업을 반환한다. 이력이 없으면 본문은 `null`이다. 생성 요청은 마디 맵의 쓰기와 같은 악보 잠금 안에서 revision을 검사하고 대기·실행 중인 작업을 재사용한다. SQLite는 갱신 시각을 보존하는 쓰기로 직렬화하고 PostgreSQL은 부모 행 잠금을 사용한다. 클라이언트는 현재 사용자와 악보에 해당하는 작업만 폴링한다.
+리더 이상의 `GET /scores/{id}/omr-drafts/latest`는 생성 시각과 ID 역순으로 최근 인식 작업을 반환한다. 이력이 없으면 본문은 `null`이다. 생성 요청은 마디 맵의 쓰기와 같은 악보 잠금 안에서 revision을 검사하고 대기·실행 중인 작업을 재사용한다. SQLite는 갱신 시각을 보존하는 쓰기로 직렬화하고 PostgreSQL은 부모 행 잠금을 사용한다. 동기 HTTP 처리 스레드는 커밋한 작업 ID를 작업자 이벤트 루프에서 큐에 넣는다. 종료 도중 남은 대기 행은 다음 기동 때 다시 읽는다. 클라이언트는 현재 사용자와 악보에 해당하는 작업만 폴링한다.
+
+Audiveris의 큰 JPEG 입력은 `app/omr_image.py`에서 파일 시그니처로 확인한다. 2천만 픽셀까지는 원본을 그대로 전달한다. 더 큰 순차 JPEG는 압축 단계에서 먼저 축소하고 EXIF 표시 방향을 적용해 색과 비율을 보존한 임시 PNG로 인식한다. 이 파일은 작업이 끝날 때 폐기하고 PDF·이미지 다운로드 키는 원본을 가리킨다.
 
 브라우저의 MusicXML 파서와 서버의 동반 파일 검증은 동일한 기본 General MIDI 드럼 키를 지원한다. 0부터 세는 키는 35–38, 40–53, 55–57, 59이다. `note/instrument@id`를 같은 `score-part`의 `score-instrument@id`와 `midi-instrument@id`에 연결하고 `midi-unpitched` 값에서 1을 뺀다. 음표의 참조가 생략된 경우 선언된 악기가 하나일 때만 연결한다. 채널·뱅크·프로그램이 명시되면 각각 10·1·1이어야 한다. 중복 선언이나 잘못된 참조가 있는 타격은 생략하고, 마디 중간의 MIDI 매핑 변경은 그 마디부터 해당 악기의 타격을 생략한다. 보표의 `display-step`·`display-octave`는 렌더링에만 쓰인다. 재생 타격은 `percussion: true`와 MIDI 키를 전달하며 음높이 조옮김을 적용하지 않는다. 동반 파일을 보관할 때는 일부 타격을 생략해도 원본 XML을 유지한다. [MusicXML 타악기 표기](https://www.w3.org/2021/06/musicxml40/tutorial/percussion/) · [MIDI 키 번호 규칙](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/midi-unpitched/)
 

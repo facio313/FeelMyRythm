@@ -5,7 +5,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from typing import Any
 
 import pytest
@@ -33,6 +33,7 @@ def test_sparse_recognized_part_preserves_missing_bars_on_the_correct_page() -> 
 def test_batch_recognizer_requires_clean_exit_and_scopes_headless_mode_to_the_child(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    (tmp_path / "input.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Xmx512m")
     output_dir = tmp_path / "out"
     output_dir.mkdir()
@@ -115,8 +116,18 @@ def _wait_for_job(client: TestClient, job_id: str, token: str) -> dict[str, Any]
 
 
 def test_omr_job_is_persistent_permission_checked_and_revision_guarded(
-    client: TestClient, ensemble: dict[str, Any]
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert client.portal is not None
+    event_loop_thread = client.portal.call(get_ident)
+    queue = client.app.state.omr_drafts.queue
+    put_job = queue.put_nowait
+
+    def put_on_loop(job_id: str) -> None:
+        assert get_ident() == event_loop_thread
+        put_job(job_id)
+
+    monkeypatch.setattr(queue, "put_nowait", put_on_loop)
     score = _upload_pdf(client, ensemble)
     leader_token = ensemble["leader"]["accessToken"]
     member_token = ensemble["member"]["accessToken"]
