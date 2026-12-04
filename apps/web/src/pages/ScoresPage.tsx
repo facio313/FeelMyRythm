@@ -342,18 +342,27 @@ function MusicXmlPage({
 }
 
 function ScoreSurface({
+  prepareAdjacent,
   score,
   page,
   onPageCount,
   onMusicXmlLayout,
 }: {
   onMusicXmlLayout: (blob: Blob, regions: ScoreRegion[], warnings: string[]) => void;
+  prepareAdjacent: boolean;
   score: LocalScore;
   page: number;
   onPageCount: (count: number) => void;
 }) {
   if (score.mimeType === 'application/pdf') {
-    return <PdfPage blob={score.blob} pageNumber={page} onPageCount={onPageCount} />;
+    return (
+      <PdfPage
+        blob={score.blob}
+        pageNumber={page}
+        prepareAdjacent={prepareAdjacent}
+        onPageCount={onPageCount}
+      />
+    );
   }
   if (score.mimeType.includes('musicxml') || score.name.endsWith('.musicxml')) {
     return <MusicXmlPage blob={score.blob} onLayout={onMusicXmlLayout} />;
@@ -605,6 +614,7 @@ function ScoresPageContent({
   const currentMeasureRef = useRef(initialMeasure);
   const [mode, setMode] = useState<AnnotationMode>('view');
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [changingScopeId, setChangingScopeId] = useState<string>();
   const [annotationScope, setAnnotationScope] = useState<AnnotationScope>('private');
   const [systemRect, setSystemRect] = useState<NormalizedRect>();
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>();
@@ -1562,6 +1572,96 @@ function ScoresPageContent({
     return true;
   }
 
+  async function showSavedRemoteAnnotation(saved: VersionedAnnotation, score: LocalScore) {
+    if (activeScoreIdRef.current !== score.id) return;
+    const revision = annotationRevision(saved);
+    const known = annotationVersionsRef.current.get(saved.id);
+    if (known && known.revision >= revision) return;
+    annotationVersionsRef.current.set(saved.id, { revision, deleted: false });
+    setAnnotations((current) =>
+      current.some((item) => item.id === saved.id)
+        ? current.map((item) => (item.id === saved.id ? saved : item))
+        : [...current, saved],
+    );
+    await updateOfflineCopy(localDb.putAnnotation(saved, remoteCacheScope), '필기');
+  }
+
+  async function refreshConflictingAnnotations(targetScore: LocalScore, error: ApiError) {
+    try {
+      const latest = await listRepertoireAnnotations(client, targetScore.repertoireItemId);
+      const scoreIds = new Set([
+        ...(scores.data ?? []).map((score) => score.id),
+        ...latest.map((annotation) => annotation.scoreId),
+      ]);
+      scoreIds.add(targetScore.id);
+      await updateOfflineCopy(
+        Promise.all(
+          [...scoreIds].map((id) =>
+            localDb.replaceAnnotations(
+              id,
+              latest.filter((annotation) => annotation.scoreId === id),
+              remoteCacheScope,
+            ),
+          ),
+        ).then(() => undefined),
+        '필기 목록',
+      );
+      if (activeScoreIdRef.current !== targetScore.id) return;
+      annotationVersionsRef.current = new Map(
+        latest.map((item) => [item.id, { revision: annotationRevision(item), deleted: false }]),
+      );
+      setAnnotations(latest);
+      notify({
+        title: '필기가 다른 곳에서 수정되었습니다.',
+        description: `최신 목록을 불러왔습니다. 서버 revision ${error.payload.actualRevision ?? '확인 필요'}`,
+        tone: 'danger',
+      });
+    } catch (reloadError) {
+      notify({
+        title: '필기 충돌 후 최신 목록을 불러오지 못했습니다.',
+        description: reloadError instanceof Error ? reloadError.message : String(reloadError),
+        tone: 'danger',
+      });
+    }
+  }
+
+  async function changeAnnotationScope(annotation: VersionedAnnotation, scope: AnnotationScope) {
+    const score = selected;
+    if (
+      !score ||
+      annotation.scoreId !== score.id ||
+      changingScopeId ||
+      usingOfflineCache ||
+      (remoteMode && annotation.authorId !== user?.id)
+    )
+      return;
+    setChangingScopeId(annotation.id);
+    try {
+      if (remoteMode) {
+        const saved = await updateAnnotation(client, annotation, scope);
+        await showSavedRemoteAnnotation(saved, score);
+      } else {
+        const saved = await localDb.setLocalAnnotationScope(annotation.id, scope);
+        if (activeScoreIdRef.current === score.id) {
+          setAnnotations((current) => current.map((item) => (item.id === saved.id ? saved : item)));
+        }
+      }
+    } catch (error) {
+      if (activeScoreIdRef.current !== score.id) return;
+      if (remoteMode && error instanceof ApiError && error.status === 409) {
+        await refreshConflictingAnnotations(score, error);
+      } else {
+        notify({
+          title: '필기의 공유 범위를 바꾸지 못했습니다.',
+          description: error instanceof Error ? error.message : String(error),
+          tone: 'danger',
+        });
+      }
+    } finally {
+      setChangingScopeId(undefined);
+    }
+  }
+
   async function saveAnnotation(
     point: { x: number; y: number },
     anchorType: 'page' | 'measure' = 'page',
@@ -1607,18 +1707,7 @@ function ScoresPageContent({
         const saved = editableNearby
           ? await updateAnnotation(client, annotation)
           : await createAnnotation(client, annotation);
-        await updateOfflineCopy(localDb.putAnnotation(saved, remoteCacheScope), '필기');
-        if (activeScoreIdRef.current !== targetScore.id) return;
-        annotationVersionsRef.current.set(saved.id, {
-          revision: annotationRevision(saved),
-          deleted: false,
-        });
-        setAnnotations((current) => {
-          const exists = current.some((item) => item.id === saved.id);
-          return exists
-            ? current.map((item) => (item.id === saved.id ? saved : item))
-            : [...current, saved];
-        });
+        await showSavedRemoteAnnotation(saved, targetScore);
         return;
       }
       await localDb.putAnnotation(annotation);
@@ -1631,42 +1720,7 @@ function ScoresPageContent({
     } catch (error) {
       if (activeScoreIdRef.current !== targetScore.id) return;
       if (remoteMode && error instanceof ApiError && error.status === 409) {
-        try {
-          const latest = await listRepertoireAnnotations(client, targetScore.repertoireItemId);
-          const scoreIds = new Set([
-            ...(scores.data ?? []).map((score) => score.id),
-            ...latest.map((annotation) => annotation.scoreId),
-          ]);
-          scoreIds.add(targetScore.id);
-          await updateOfflineCopy(
-            Promise.all(
-              [...scoreIds].map((id) =>
-                localDb.replaceAnnotations(
-                  id,
-                  latest.filter((annotation) => annotation.scoreId === id),
-                  remoteCacheScope,
-                ),
-              ),
-            ).then(() => undefined),
-            '필기 목록',
-          );
-          if (activeScoreIdRef.current !== targetScore.id) return;
-          annotationVersionsRef.current = new Map(
-            latest.map((item) => [item.id, { revision: annotationRevision(item), deleted: false }]),
-          );
-          setAnnotations(latest);
-          notify({
-            title: '필기가 다른 곳에서 수정되었습니다.',
-            description: `최신 목록을 불러왔습니다. 서버 revision ${error.payload.actualRevision ?? '확인 필요'}`,
-            tone: 'danger',
-          });
-        } catch (reloadError) {
-          notify({
-            title: '필기 충돌 후 최신 목록을 불러오지 못했습니다.',
-            description: reloadError instanceof Error ? reloadError.message : String(reloadError),
-            tone: 'danger',
-          });
-        }
+        await refreshConflictingAnnotations(targetScore, error);
         return;
       }
       notify({
@@ -1691,21 +1745,15 @@ function ScoresPageContent({
       updatedAt: new Date().toISOString(),
     };
     try {
-      let saved: VersionedAnnotation = annotation;
-      if (remoteMode) saved = await createAnnotation(client, annotation);
-      else await localDb.putAnnotation(annotation);
-      if (remoteMode)
-        await updateOfflineCopy(localDb.putAnnotation(saved, remoteCacheScope), '펜 필기');
-      if (activeScoreIdRef.current !== targetScore.id) return;
       if (remoteMode) {
-        annotationVersionsRef.current.set(saved.id, {
-          revision: annotationRevision(saved),
-          deleted: false,
-        });
+        const saved = await createAnnotation(client, annotation);
+        await showSavedRemoteAnnotation(saved, targetScore);
+      } else {
+        await localDb.putAnnotation(annotation);
+        if (activeScoreIdRef.current === targetScore.id) {
+          setAnnotations((current) => [...current, annotation]);
+        }
       }
-      setAnnotations((current) =>
-        current.some((item) => item.id === saved.id) ? current : [...current, saved],
-      );
     } catch (error) {
       if (activeScoreIdRef.current !== targetScore.id) return;
       if (remoteMode && error instanceof ApiError && error.status === 409) {
@@ -1741,7 +1789,7 @@ function ScoresPageContent({
     const targetScore = selected;
     try {
       if (remoteMode) {
-        await deleteRemoteAnnotation(client, annotation.id);
+        await deleteRemoteAnnotation(client, annotation.id, annotation.revision);
         await updateOfflineCopy(
           localDb.deleteAnnotation(annotation.id, remoteCacheScope),
           '삭제한 필기',
@@ -1760,6 +1808,10 @@ function ScoresPageContent({
       notify({ title: '필기를 삭제했습니다.', tone: 'success' });
     } catch (error) {
       if (activeScoreIdRef.current !== targetScore.id) return;
+      if (remoteMode && error instanceof ApiError && error.status === 409) {
+        await refreshConflictingAnnotations(targetScore, error);
+        return;
+      }
       notify({
         title: '필기를 삭제하지 못했습니다.',
         description: error instanceof Error ? error.message : String(error),
@@ -2830,6 +2882,7 @@ function ScoresPageContent({
           key={`pdf-export:${user?.id ?? 'local'}:${selected.id}`}
           score={selected}
           regions={navigationRegions}
+          annotations={annotations}
           offset={measureMap?.measureNumberOffset ?? 0}
           {...(remoteMode && user && repertoireItemId
             ? { project: { client, userId: user.id, repertoireId: repertoireItemId } }
@@ -3227,12 +3280,29 @@ function ScoresPageContent({
                               : annotation.kind === 'pen'
                                 ? '펜 스트로크'
                                 : '필기';
+                          const own = !remoteMode || annotation.authorId === user?.id;
+                          const shareLabel = remoteMode ? '프로젝트에 공유' : '공유 PDF에 포함';
                           return (
-                            <div key={annotation.id}>
-                              <span>{label}</span>
-                              {!remoteMode ||
-                              annotation.authorId === user?.id ||
-                              canManageScores ? (
+                            <div key={annotation.id} aria-busy={changingScopeId === annotation.id}>
+                              <span className="score-annotation-list__name">{label}</span>
+                              {own && (remoteMode || selected?.mimeType === 'application/pdf') ? (
+                                <label className="score-annotation-list__scope">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`${shareLabel}: ${label}`}
+                                    checked={annotation.scope === 'project'}
+                                    disabled={usingOfflineCache || Boolean(changingScopeId)}
+                                    onChange={(event) =>
+                                      void changeAnnotationScope(
+                                        annotation,
+                                        event.target.checked ? 'project' : 'private',
+                                      )
+                                    }
+                                  />
+                                  {changingScopeId === annotation.id ? '저장 중…' : shareLabel}
+                                </label>
+                              ) : null}
+                              {own || canManageScores ? (
                                 <Button
                                   size="icon"
                                   variant="ghost"
@@ -3506,6 +3576,7 @@ function ScoresPageContent({
                   {selected ? (
                     <ScoreSurface
                       key={selected.id}
+                      prepareAdjacent={mode === 'view'}
                       score={selected}
                       page={page}
                       onMusicXmlLayout={onMusicXmlLayout}

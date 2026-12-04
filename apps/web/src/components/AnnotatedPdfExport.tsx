@@ -1,23 +1,39 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@feelmyrythm/ui';
 import { ApiError, type ApiClient } from '../lib/api';
 import { localDb, type LocalMeasureMap, type LocalScore } from '../lib/localDb';
-import { getScore, listRepertoireAnnotations } from '../lib/scoreApi';
+import { getScore, listRepertoireAnnotations, type VersionedAnnotation } from '../lib/scoreApi';
 
 interface Props {
   score: LocalScore;
+  annotations: readonly VersionedAnnotation[];
   regions: LocalMeasureMap['regions'];
   offset: number;
   project?: { client: ApiClient; userId: string; repertoireId: string };
 }
 
-export function AnnotatedPdfExport({ score, regions, offset, project }: Props) {
+export function AnnotatedPdfExport({ score, regions, annotations, offset, project }: Props) {
   const [privateMarks, setPrivateMarks] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [download, setDownload] = useState<{ url: string; name: string }>();
+  const inputs = useMemo(
+    () => ({ annotations, regions, offset, source: score.blob, includePrivate: privateMarks }),
+    [annotations, regions, offset, score.blob, privateMarks],
+  );
+  const [result, setResult] = useState<{
+    inputs: typeof inputs;
+    busy?: boolean;
+    notice?: string;
+    download?: { url: string; name: string };
+  }>();
+  const current = result?.inputs === inputs ? result : undefined;
+  const { busy, notice, download } = current ?? {};
   const operation = useRef<AbortController | undefined>(undefined);
-  useEffect(() => () => operation.current?.abort(), []);
+  useLayoutEffect(
+    () => () => {
+      operation.current?.abort();
+      operation.current = undefined;
+    },
+    [inputs],
+  );
   useEffect(
     () => () => {
       if (download) URL.revokeObjectURL(download.url);
@@ -29,54 +45,53 @@ export function AnnotatedPdfExport({ score, regions, offset, project }: Props) {
     if (operation.current) return;
     const controller = new AbortController();
     operation.current = controller;
-    setBusy(true);
-    setNotice('');
-    setDownload(undefined);
+    setResult({ inputs, busy: true });
     try {
       const [annotations, { exportAnnotatedPdf }] = await Promise.all([
         project ? readProjectMarks(project, score.id) : localDb.listAnnotations(score.id),
         import('../lib/annotatedPdf'),
       ]);
       if (controller.signal.aborted) return;
-      const result = await exportAnnotatedPdf({
-        source: score.blob,
+      const pdf = await exportAnnotatedPdf({
+        ...inputs,
         scoreId: score.id,
         annotations,
-        regions,
-        offset,
-        includePrivate: privateMarks,
         projectUserId: project?.userId,
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
       const file = {
         name: score.name.replace(/\.pdf$/i, '') + '-표시.pdf',
-        url: URL.createObjectURL(result.blob),
+        url: URL.createObjectURL(pdf.blob),
       };
-      setDownload(file);
       const anchor = document.createElement('a');
       anchor.href = file.url;
       anchor.download = file.name;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      setNotice(`표시 ${result.count}개를 담은 PDF를 만들었습니다.`);
+      setResult({
+        inputs,
+        download: file,
+        notice: `표시 ${pdf.count}개를 담은 PDF를 만들었습니다.`,
+      });
     } catch (error) {
       if (!controller.signal.aborted) {
-        setNotice(
-          error instanceof ApiError && [401, 403, 404].includes(error.status)
-            ? '이 프로젝트 악보를 읽을 권한을 확인할 수 없습니다.'
-            : error instanceof Error && /encrypt/i.test(error.message)
-              ? '암호로 보호된 PDF는 표시 사본을 만들 수 없습니다.'
-              : project && error instanceof TypeError && /fetch|network|load/i.test(error.message)
-                ? '프로젝트 표시를 확인하려면 인터넷에 연결한 뒤 다시 시도하세요.'
-                : '표시한 PDF를 만들지 못했습니다. 파일을 확인한 뒤 다시 시도하세요.',
-        );
+        setResult({
+          inputs,
+          notice:
+            error instanceof ApiError && [401, 403, 404].includes(error.status)
+              ? '이 프로젝트 악보를 읽을 권한을 확인할 수 없습니다.'
+              : error instanceof Error && /encrypt/i.test(error.message)
+                ? '암호로 보호된 PDF는 표시 사본을 만들 수 없습니다.'
+                : project && error instanceof TypeError && /fetch|network|load/i.test(error.message)
+                  ? '프로젝트 표시를 확인하려면 인터넷에 연결한 뒤 다시 시도하세요.'
+                  : '표시한 PDF를 만들지 못했습니다. 파일을 확인한 뒤 다시 시도하세요.',
+        });
       }
     } finally {
       if (!controller.signal.aborted) {
         operation.current = undefined;
-        setBusy(false);
       }
     }
   }
@@ -94,11 +109,7 @@ export function AnnotatedPdfExport({ score, regions, offset, project }: Props) {
           type="checkbox"
           checked={privateMarks}
           disabled={busy}
-          onChange={(e) => {
-            setPrivateMarks(e.target.checked);
-            setDownload(undefined);
-            setNotice('');
-          }}
+          onChange={(e) => setPrivateMarks(e.target.checked)}
         />{' '}
         내 비공개 표시 포함
       </label>

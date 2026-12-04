@@ -4,20 +4,18 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
 
 from fastapi import WebSocket
 from sqlalchemy import or_, select
 
 from .db import Database
 from .models import Annotation, GroupMember, Project, RepertoireItem, Score, User
-from .schemas import AnnotationEventPayload, AnnotationOut, ServerEnvelope
+from .schemas import AnnotationEventPayload, AnnotationOut, AnnotationScope, ServerEnvelope
 from .serializers import annotation_out
 
 logger = logging.getLogger(__name__)
 
-AnnotationOperation = Literal["upsert", "delete"]
 SEND_TIMEOUT_SECONDS = 5.0
 
 
@@ -31,6 +29,7 @@ class AnnotationSubscriber:
     repertoire_id: str
     user_id: str
     websocket: WebSocket
+    visible: dict[str, tuple[int, AnnotationScope]] = field(default_factory=dict)
 
 
 class AnnotationSyncHub:
@@ -84,11 +83,10 @@ class AnnotationSyncHub:
             user_id=user_id,
             websocket=websocket,
         )
-        lock = self._lock_for(repertoire_id)
+        lock = self.repertoire_lock(repertoire_id)
         async with lock:
             if not self._has_access(repertoire_id, user_id):
                 raise AnnotationAccessError("repertoire membership required")
-            annotations = self._visible_annotations(repertoire_id, user_id)
             repertoire_subscribers = self._subscribers.setdefault(repertoire_id, {})
             repertoire_subscribers[subscriber.connection_id] = subscriber
             try:
@@ -98,6 +96,7 @@ class AnnotationSyncHub:
                     {"repertoireId": repertoire_id, "userId": user_id},
                     request_id,
                 )
+                annotations = self._visible_annotations(repertoire_id, user_id)
                 await self.send(
                     websocket,
                     "ANNOTATION_SNAPSHOT",
@@ -106,6 +105,7 @@ class AnnotationSyncHub:
                         "annotations": [item.model_dump(by_alias=True, mode="json") for item in annotations],
                     },
                 )
+                subscriber.visible.update({a.id: (a.revision, a.scope) for a in annotations})
             except Exception:
                 repertoire_subscribers.pop(subscriber.connection_id, None)
                 if not repertoire_subscribers:
@@ -114,7 +114,7 @@ class AnnotationSyncHub:
         return subscriber
 
     async def leave(self, subscriber: AnnotationSubscriber) -> None:
-        lock = self._lock_for(subscriber.repertoire_id)
+        lock = self.repertoire_lock(subscriber.repertoire_id)
         async with lock:
             repertoire_subscribers = self._subscribers.get(subscriber.repertoire_id)
             if repertoire_subscribers is None:
@@ -123,11 +123,26 @@ class AnnotationSyncHub:
             if not repertoire_subscribers:
                 self._subscribers.pop(subscriber.repertoire_id, None)
 
+    def withdraw_visible_copy(
+        self,
+        repertoire_id: str,
+        annotation_id: str,
+        author_id: str,
+        scope: AnnotationScope,
+        revision: int,
+    ) -> None:
+        # Called under the join/delivery lock after commit. Connections open at withdrawal may
+        # already hold the old copy from REST even if their public socket upsert was still queued.
+        for subscriber in self._subscribers.get(repertoire_id, {}).values():
+            if scope == "project" or subscriber.user_id == author_id:
+                subscriber.visible.setdefault(annotation_id, (revision, scope))
+
     def publish(
         self,
         repertoire_id: str,
-        operation: AnnotationOperation,
-        annotation: AnnotationOut,
+        annotation_id: str,
+        author_id: str,
+        revision: int,
     ) -> None:
         """Schedule a post-commit event from either a sync FastAPI worker or the event loop."""
 
@@ -138,7 +153,7 @@ class AnnotationSyncHub:
         def spawn() -> None:
             if self._stopping:
                 return
-            task = asyncio.create_task(self._broadcast(repertoire_id, operation, annotation))
+            task = asyncio.create_task(self._broadcast(repertoire_id, annotation_id, author_id, revision))
             self._tasks.add(task)
             task.add_done_callback(self._task_done)
 
@@ -168,43 +183,76 @@ class AnnotationSyncHub:
     async def _broadcast(
         self,
         repertoire_id: str,
-        operation: AnnotationOperation,
-        annotation: AnnotationOut,
+        annotation_id: str,
+        author_id: str,
+        revision: int,
     ) -> None:
-        lock = self._lock_for(repertoire_id)
+        lock = self.repertoire_lock(repertoire_id)
         async with lock:
             subscribers = self._subscribers.get(repertoire_id)
             if not subscribers:
                 return
             active_user_ids = self._active_user_ids(repertoire_id)
-            event = AnnotationEventPayload(
-                event_id=str(uuid.uuid4()),
-                repertoire_id=repertoire_id,
-                operation=operation,
-                annotation_id=annotation.id,
-                revision=annotation.revision,
-                scope=annotation.scope,
-                author_id=annotation.author_id,
-                annotation=annotation if operation == "upsert" else None,
-            ).model_dump(by_alias=True, mode="json")
-            stale: list[str] = []
-            for connection_id, subscriber in list(subscribers.items()):
+            # Threads may enqueue committed mutations out of order. Only the DB supplies content.
+            with self.database.session_factory() as db:
+                row = db.scalar(
+                    select(Annotation)
+                    .join(Score, Score.id == Annotation.score_id)
+                    .where(Annotation.id == annotation_id, Score.repertoire_id == repertoire_id)
+                )
+                current = annotation_out(row) if row else None
+
+            event_id = str(uuid.uuid4())
+
+            async def notify(subscriber: AnnotationSubscriber) -> None:
                 if subscriber.user_id not in active_user_ids:
-                    stale.append(connection_id)
                     with contextlib.suppress(Exception):
-                        await subscriber.websocket.close(
-                            code=4401,
-                            reason="repertoire membership required",
-                        )
-                    continue
-                if annotation.scope == "private" and subscriber.user_id != annotation.author_id:
-                    continue
+                        await subscriber.websocket.close(code=4401, reason="repertoire membership required")
+                    subscribers.pop(subscriber.connection_id, None)
+                    return
+                previous = subscriber.visible.get(annotation_id)
+                visible = (
+                    current
+                    if current and (current.scope == "project" or current.author_id == subscriber.user_id)
+                    else None
+                )
+                if visible:
+                    if previous and previous[0] >= visible.revision:
+                        return
+                    revision_to_send, scope = visible.revision, visible.scope
+                elif previous:
+                    # Notify only clients that actually held this annotation. A withdrawal describes
+                    # the removed public copy and never includes private scope, payload or coordinates.
+                    revision_to_send, scope = (
+                        max(previous[0], current.revision if current else revision),
+                        previous[1],
+                    )
+                else:
+                    return
+                event = AnnotationEventPayload(
+                    event_id=event_id,
+                    repertoire_id=repertoire_id,
+                    operation="upsert" if visible else "delete",
+                    annotation_id=annotation_id,
+                    revision=revision_to_send,
+                    scope=scope,
+                    author_id=author_id,
+                    annotation=visible,
+                )
                 try:
-                    await self.send(subscriber.websocket, "ANNOTATION_EVENT", event)
+                    await self.send(
+                        subscriber.websocket, "ANNOTATION_EVENT", event.model_dump(by_alias=True, mode="json")
+                    )
                 except Exception:
-                    stale.append(connection_id)
-            for connection_id in stale:
-                subscribers.pop(connection_id, None)
+                    subscribers.pop(subscriber.connection_id, None)
+                    return
+                if visible:
+                    subscriber.visible[annotation_id] = (revision_to_send, scope)
+                else:
+                    subscriber.visible.pop(annotation_id, None)
+
+            # Independent sockets share the five-second send deadline.
+            await asyncio.gather(*(notify(subscriber) for subscriber in list(subscribers.values())))
             if not subscribers:
                 self._subscribers.pop(repertoire_id, None)
 
@@ -240,7 +288,7 @@ class AnnotationSyncHub:
                 ).all()
             )
 
-    def _lock_for(self, repertoire_id: str) -> asyncio.Lock:
+    def repertoire_lock(self, repertoire_id: str) -> asyncio.Lock:
         lock = self._locks.get(repertoire_id)
         if lock is None:
             lock = asyncio.Lock()

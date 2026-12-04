@@ -497,19 +497,26 @@ export async function createAnnotation(
 export async function updateAnnotation(
   client: ApiClient,
   annotation: VersionedAnnotation,
+  scope?: LocalAnnotation['scope'],
 ): Promise<VersionedAnnotation> {
   if (annotation.revision === undefined) {
     throw new Error('서버 필기 revision이 없어 수정할 수 없습니다. 목록을 새로고침해 주세요.');
   }
   const record = await client.put<AnnotationRecord>(`/annotations/${segment(annotation.id)}`, {
     expectedRevision: annotation.revision,
+    ...(scope !== undefined ? { scope } : {}),
     data: annotationData(annotation),
   });
   return annotationFromRecord(record);
 }
 
-export async function deleteAnnotation(client: ApiClient, annotationId: string): Promise<void> {
-  await client.delete(`/annotations/${segment(annotationId)}`);
+export async function deleteAnnotation(
+  client: ApiClient,
+  annotationId: string,
+  expectedRevision?: number,
+): Promise<void> {
+  const query = expectedRevision === undefined ? '' : `?expectedRevision=${expectedRevision}`;
+  await client.delete(`/annotations/${segment(annotationId)}${query}`);
 }
 
 export async function createMusicXmlDraft(

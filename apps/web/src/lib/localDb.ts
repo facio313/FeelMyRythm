@@ -656,6 +656,18 @@ export const localDb = {
     }
     await (await database()).put('annotations', annotation);
   },
+  async setLocalAnnotationScope(
+    id: string,
+    scope: LocalAnnotation['scope'],
+  ): Promise<LocalAnnotation> {
+    const transaction = (await database()).transaction('annotations', 'readwrite');
+    const current = await transaction.store.get(id);
+    if (!current) throw new Error('이미 삭제된 필기입니다.');
+    const updated = { ...current, scope, updatedAt: new Date().toISOString() };
+    await transaction.store.put(updated);
+    await transaction.done;
+    return updated;
+  },
   async deleteAnnotation(id: string, scope?: RemoteCacheScope): Promise<void> {
     if (scope) {
       await (await database()).delete('remoteAnnotations', [cacheOwner(scope), id]);

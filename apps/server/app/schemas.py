@@ -822,6 +822,7 @@ class AnnotationCreate(ApiModel):
 
 
 class AnnotationUpdate(ApiModel):
+    scope: AnnotationScope | None = None
     expected_revision: int = Field(ge=0)
     data: AnnotationData
 

@@ -1484,16 +1484,25 @@ button.temporary-operations-trigger {
 }
 .score-annotation-list > div {
   min-height: 44px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   border-top: 1px solid var(--border);
 }
-.score-annotation-list span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.score-annotation-list__name {
+  flex: 1 1 8ch;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.score-annotation-list__scope {
+  min-height: var(--fmr-touch-target, 44px);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.score-annotation-list__scope input {
+  accent-color: var(--accent);
 }
 .score-annotation-settings fieldset label {
   min-height: 44px;

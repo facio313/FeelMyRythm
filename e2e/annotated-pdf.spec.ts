@@ -83,6 +83,17 @@ test('exports only selected private marks and keeps them aligned on differently 
   await page.mouse.click(stamp.x, stamp.y);
   await expect(page.locator('.score-overlay').getByText('마침')).toBeVisible();
 
+  await page.getByRole('button', { name: '이전 페이지' }).click();
+  const privateText = page.getByRole('checkbox', {
+    name: '공유 PDF에 포함: 손을 가볍게',
+    exact: true,
+  });
+  const publicPen = page.getByRole('checkbox', {
+    name: '공유 PDF에 포함: 펜 스트로크',
+    exact: true,
+  });
+  await expect(privateText).not.toBeChecked();
+  await expect(publicPen).toBeChecked();
   await page.getByText('표시한 PDF 내보내기', { exact: true }).click();
   await expect(page.getByLabel('내 비공개 표시 포함')).not.toBeChecked();
   const save = async (file: string) => {
@@ -99,8 +110,19 @@ test('exports only selected private marks and keeps them aligned on differently 
   await page.getByLabel('내 비공개 표시 포함').check();
   const own = await save('private.pdf');
   await expect(page.getByText('표시 3개를 담은 PDF를 만들었습니다.')).toBeVisible();
+  await page.getByLabel('내 비공개 표시 포함').uncheck();
+  await privateText.click();
+  await expect(privateText).toBeChecked();
+  await expect(publicPen).toBeChecked();
+  const selectedMark = await save('one-selected-mark.pdf');
+  await expect(page.getByText('표시 3개를 담은 PDF를 만들었습니다.')).toBeVisible();
+  await privateText.click();
+  await expect(privateText).not.toBeChecked();
+  await expect(page.getByRole('link', { name: '만든 PDF 다시 다운로드' })).toHaveCount(0);
+  await expect(publicPen).toBeChecked();
   for (const [path, privateIncluded] of [
     [shared, false],
+    [selectedMark, true],
     [own, true],
   ] as const) {
     await upload.setInputFiles(path);

@@ -91,4 +91,6 @@ def require_todo(db: Session, user: User, todo_id: str) -> tuple[Todo, GroupMemb
 
 
 def can_edit_annotation(annotation: Annotation, user: User, membership: GroupMember) -> bool:
-    return annotation.author_id == user.id or ROLE_LEVEL[membership.role] >= ROLE_LEVEL["leader"]
+    return annotation.author_id == user.id or (
+        annotation.scope == "project" and ROLE_LEVEL[membership.role] >= ROLE_LEVEL["leader"]
+    )

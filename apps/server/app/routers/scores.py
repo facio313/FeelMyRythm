@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
-from sqlalchemy import Select, delete, or_, select, update
+from sqlalchemy import ColumnElement, Select, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
@@ -16,6 +16,7 @@ from ..config import Settings
 from ..dependencies import CurrentUser, DbSession
 from ..models import (
     Annotation,
+    GroupMember,
     MeasureMap,
     OmrDraftJob,
     PracticeAccompanimentSource,
@@ -710,10 +711,12 @@ def create_annotation(
         data=body.data.model_dump(by_alias=True, exclude_none=True),
     )
     db.add(row)
-    db.commit()
-    db.refresh(row)
+    db.flush()
     result = annotation_out(row)
-    request.app.state.annotation_sync.publish(score.repertoire_id, "upsert", result)
+    db.commit()
+    request.app.state.annotation_sync.publish(
+        score.repertoire_id, result.id, result.author_id, result.revision
+    )
     return result
 
 
@@ -746,64 +749,145 @@ def list_repertoire_annotations(repertoire_id: str, db: DbSession, user: Current
     return [annotation_out(row) for row in rows]
 
 
+def _visible_annotation(annotation_id: str, db: DbSession, user: CurrentUser) -> Annotation:
+    row = db.scalar(
+        select(Annotation).where(
+            Annotation.id == annotation_id,
+            or_(Annotation.scope == "project", Annotation.author_id == user.id),
+        )
+    )
+    if row is None:
+        raise HTTPException(404, "annotation not found")
+    return row
+
+
+def _editable_annotation(
+    annotation_id: str, db: DbSession, user: CurrentUser
+) -> tuple[Annotation, Score, GroupMember]:
+    row = _visible_annotation(annotation_id, db, user)
+    score, membership = require_score(db, user, row.score_id)
+    if not can_edit_annotation(row, user, membership):
+        raise HTTPException(403, "annotation author or leader role required")
+    return row, score, membership
+
+
+def _revision_conflict(expected: int, actual: int) -> HTTPException:
+    return HTTPException(
+        409,
+        {"message": "annotation revision conflict", "expectedRevision": expected, "actualRevision": actual},
+    )
+
+
+def _annotation_write_conditions(
+    row: Annotation, user: CurrentUser, membership: GroupMember
+) -> tuple[ColumnElement[bool], ...]:
+    # Check the revision and current membership in the write itself, including on SQLite.
+    roles = select(GroupMember.user_id).where(
+        GroupMember.group_id == membership.group_id, GroupMember.user_id == user.id
+    )
+    if row.author_id != user.id:
+        roles = roles.where(GroupMember.role.in_(("leader", "owner")))
+    return (
+        Annotation.id == row.id,
+        Annotation.revision == row.revision,
+        Annotation.scope == row.scope,
+        roles.exists(),
+    )
+
+
 @router.get("/annotations/{annotation_id}", response_model=AnnotationOut)
 def get_annotation(annotation_id: str, db: DbSession, user: CurrentUser) -> AnnotationOut:
-    row = db.get(Annotation, annotation_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="annotation not found")
+    row = _visible_annotation(annotation_id, db, user)
     require_score(db, user, row.score_id)
-    if row.scope == "private" and row.author_id != user.id:
-        raise HTTPException(status_code=404, detail="annotation not found")
     return annotation_out(row)
 
 
 @router.put("/annotations/{annotation_id}", response_model=AnnotationOut)
-def update_annotation(
+async def update_annotation(
     annotation_id: str,
     body: AnnotationUpdate,
     request: Request,
     db: DbSession,
     user: CurrentUser,
 ) -> AnnotationOut:
-    row = db.get(Annotation, annotation_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="annotation not found")
-    score, membership = require_score(db, user, row.score_id)
-    if not can_edit_annotation(row, user, membership):
-        raise HTTPException(status_code=403, detail="annotation author or leader role required")
-    if body.expected_revision != row.revision:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "message": "annotation revision conflict",
-                "expectedRevision": body.expected_revision,
-                "actualRevision": row.revision,
-            },
+    row, score, membership = await run_in_threadpool(_editable_annotation, annotation_id, db, user)
+    if body.scope is not None and body.scope != row.scope and row.author_id != user.id:
+        raise HTTPException(403, "only the author may change annotation visibility")
+    if row.revision != body.expected_revision:
+        raise _revision_conflict(body.expected_revision, row.revision)
+
+    previous_scope = row.scope
+    conditions = _annotation_write_conditions(row, user, membership)
+
+    def commit() -> AnnotationOut:
+        change = (
+            update(Annotation)
+            .where(*conditions)
+            .values(
+                data=body.data.model_dump(by_alias=True, exclude_none=True),
+                revision=Annotation.revision + 1,
+            )
         )
-    row.revision += 1
-    row.data = body.data.model_dump(by_alias=True, exclude_none=True)
-    db.commit()
-    db.refresh(row)
-    result = annotation_out(row)
-    request.app.state.annotation_sync.publish(score.repertoire_id, "upsert", result)
+        if body.scope is not None:
+            change = change.values(scope=body.scope)
+        updated = db.scalar(
+            change.returning(Annotation).execution_options(populate_existing=True, synchronize_session=False)
+        )
+        if updated is None:
+            db.rollback()
+            current, _, _ = _editable_annotation(annotation_id, db, user)
+            raise _revision_conflict(body.expected_revision, current.revision)
+        result = annotation_out(updated)
+        db.commit()
+        return result
+
+    repertoire_id = score.repertoire_id
+    # Release the reader connection while waiting for a snapshot or socket send to finish.
+    await run_in_threadpool(db.rollback)
+    hub = request.app.state.annotation_sync
+    async with hub.repertoire_lock(repertoire_id):
+        result = await run_in_threadpool(commit)
+        if previous_scope == "project" and result.scope == "private":
+            hub.withdraw_visible_copy(
+                repertoire_id, result.id, result.author_id, "project", body.expected_revision
+            )
+        hub.publish(repertoire_id, result.id, result.author_id, result.revision)
     return result
 
 
 @router.delete("/annotations/{annotation_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_annotation(
+async def delete_annotation(
     annotation_id: str,
     request: Request,
     db: DbSession,
     user: CurrentUser,
+    expected_revision: int | None = Query(default=None, alias="expectedRevision", ge=0),
 ) -> Response:
-    row = db.get(Annotation, annotation_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="annotation not found")
-    score, membership = require_score(db, user, row.score_id)
-    if not can_edit_annotation(row, user, membership):
-        raise HTTPException(status_code=403, detail="annotation author or leader role required")
-    deleted = annotation_out(row)
-    db.delete(row)
-    db.commit()
-    request.app.state.annotation_sync.publish(score.repertoire_id, "delete", deleted)
+    row, score, membership = await run_in_threadpool(_editable_annotation, annotation_id, db, user)
+    observed_revision = row.revision
+    conditions = _annotation_write_conditions(row, user, membership)
+    if expected_revision is not None and expected_revision != observed_revision:
+        raise _revision_conflict(expected_revision, observed_revision)
+
+    def commit() -> None:
+        removed = db.scalar(
+            delete(Annotation)
+            .where(*conditions)
+            .returning(Annotation.id)
+            .execution_options(synchronize_session=False)
+        )
+        if removed is None:
+            db.rollback()
+            current, _, _ = _editable_annotation(annotation_id, db, user)
+            raise _revision_conflict(observed_revision, current.revision)
+        db.commit()
+
+    repertoire_id, author_id, scope = score.repertoire_id, row.author_id, row.scope
+    # Release the reader connection while waiting for a snapshot or socket send to finish.
+    await run_in_threadpool(db.rollback)
+    hub = request.app.state.annotation_sync
+    async with hub.repertoire_lock(repertoire_id):
+        await run_in_threadpool(commit)
+        hub.withdraw_visible_copy(repertoire_id, annotation_id, author_id, scope, observed_revision)
+        hub.publish(repertoire_id, annotation_id, author_id, observed_revision)
     return Response(status_code=204)

@@ -460,7 +460,7 @@ PDF·이미지에서 리더가 고른 외부 반주 파일은 브라우저에서
 
 MusicXML 로컬·서버 초안은 첫 파트에서 반복 시작점을 중첩 순서로 짝짓고, 반복 끝 바로 뒤의 다음 괄호까지 회차별 경로에 포함한다. Segno와 Coda의 이름, 마디 직속 `sound`, 마디선의 기호를 해석하며 대상이 하나로 결정되는 경우에만 이동을 만든다. 회차가 지정된 `time-only` 이동, 짝이 없는 괄호·목적지, 해석할 수 없는 이동 문구는 경고로 남긴다. 실제 클릭·반주·악보 이동은 같은 템포맵 방문 순서를 사용한다. [MusicXML 4.0의 반복·괄호](https://www.w3.org/2021/06/musicxml40/tutorial/midi-compatible-part/) · [sound 요소](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/sound/) · [공용 악보를 사용한 순서 검증](../apps/web/src/lib/musicxml-navigation.test.ts)
 
-PDF.js 문서는 선택한 Blob의 수명 동안 재사용하며 페이지 이동은 현재 렌더만 취소한다. 폭·device pixel ratio 변경은 새 canvas를 그리되 문서/worker를 재생성하지 않는다. OSMD 2.1.2는 `autoResize: false`로 생성하고 앱 소유 ResizeObserver가 실제 폭 변경만 묶어 그린다. 이탈·악보 교체 시 observer·예약 frame·sheet를 정리하고 늦게 끝난 load는 새 표면을 덮지 않는다. 브라우저 MXL은 ZIP 목록만 먼저 읽어 container와 선택한 XML만 비동기로 해제하며, 입력/악보 XML 50 MiB·container 64 KiB·항목 2048개 제한을 적용한다. 서버는 container(64 KiB 이하)에 지정된 첫 rootfile을 사용하며 ZIP 항목 수(2048개)와 압축비를 검사한다. 브라우저와 서버 모두 `.musicmxl` 별칭은 파일 앞의 ZIP 서명으로 XML과 MXL을 구분한다.
+PDF.js 문서는 선택한 Blob의 수명 동안 재사용하며 페이지 이동은 현재 렌더만 취소한다. 폭·device pixel ratio 변경은 같은 문서로 다시 그린다. 보기 모드에서는 현재 페이지가 완성된 뒤 다음 페이지 한 장을 준비한다. 마지막 페이지에서는 바로 앞 페이지를 준비한다. 별도 비트맵은 최대 400만 픽셀이고, 문서·폭·픽셀 비율이 바뀌면 해제한다. 큰 페이지나 미리 준비하지 못한 페이지는 이동할 때 렌더링한다. OSMD 2.1.2는 `autoResize: false`로 생성하고 앱 소유 ResizeObserver가 실제 폭 변경만 묶어 그린다. 이탈·악보 교체 시 observer·예약 frame·sheet를 정리하고 늦게 끝난 load는 새 표면을 덮지 않는다. 브라우저 MXL은 ZIP 목록만 먼저 읽어 container와 선택한 XML만 비동기로 해제하며, 입력/악보 XML 50 MiB·container 64 KiB·항목 2048개 제한을 적용한다. 서버는 container(64 KiB 이하)에 지정된 첫 rootfile을 사용하며 ZIP 항목 수(2048개)와 압축비를 검사한다. 브라우저와 서버 모두 `.musicmxl` 별칭은 파일 앞의 ZIP 서명으로 XML과 MXL을 구분한다.
 
 - **수동 마디 매핑 도구**: 시스템(단) 단위로 드래그 → 마디 경계선 클릭으로 분할 → 마디 번호 자동 부여(시작 번호·못갖춘마디 보정 가능). 페이지당 1분 내 작업이 목표. 결과물이 `MeasureMap`.
 
@@ -500,7 +500,7 @@ interface MeasureMap {
 - 펜·시스템 매핑은 pointer down에서 현재 `pointerId`를 capture하고 move/up에서 그 pointer만 반영한다. 스타일러스 필기 중 다른 손가락이 닿아도 스트로크에 섞지 않으며 `pointercancel`은 임시 상태를 폐기한다.
 - page anchor는 원본 `scoreId`·page의 정규화 좌표에 고정한다. measure anchor는 곡의 canonical 마디 번호를 저장하고, 파트 전환 시 대상 `MeasureMap`과 `measureNumberOffset`으로 다시 배치한다.
 - `GET /repertoire/:id/annotations`는 그 곡의 모든 Score에서 현재 사용자가 볼 수 있는 project 주석과 본인의 private 주석을 반환해 measure anchor의 파트 간 이동을 지원한다. 기존 `GET /scores/:id/annotations`는 score별 조회 경로로 유지한다.
-- 저장은 JSON(원본 파일 불변). 공유 범위는 개인 / 프로젝트 공유다. mutation은 revision을 검사하는 REST commit만 수행하고, `/ws/repertoires/:id/annotations`는 commit 이후의 upsert/delete만 fan-out한다. 첫 `JOIN_ANNOTATIONS`와 모든 재접속에서 가시 주석의 DB snapshot을 보내 누락 이벤트를 복구하며, private 이벤트는 작성자에게만 전달한다. client는 `(annotationId, revision, delete tombstone)`으로 중복·역순 이벤트를 무시한다.
+- 저장은 JSON(원본 파일 불변). 공유 범위는 개인 / 프로젝트 공유다. mutation은 revision을 검사하는 REST commit만 수행하고, `/ws/repertoires/:id/annotations`는 commit 이후의 upsert/delete만 fan-out한다. 첫 `JOIN_ANNOTATIONS`와 모든 재접속에서 가시 주석의 DB snapshot을 보내 누락 이벤트를 복구하며, 작성자가 기존 주석의 공유 범위를 전환할 수 있다. 리더는 다른 작성자의 프로젝트 주석을 수정·삭제할 수 있으며 개인 주석을 직접 조회·수정·삭제하면 404를 받는다. PUT은 기존 revision과 권한을 검사하고, DELETE는 선택적 `expectedRevision`이 있으면 이를 확인하며 생략하더라도 서버가 읽은 revision을 원자적으로 비교한다. 프로젝트에서 개인으로 전환하면 작성자는 갱신된 비공개 필기를 받고 다른 접속자는 내용·좌표 없는 삭제 알림을 받는다. 공개 철회 이후 합류한 단원에게 과거 이벤트가 새 개인 주석의 존재나 내용을 전달하지 않도록 전송 시 DB와 연결별 가시 상태를 확인한다. 실시간 필기 알림은 한 서버 프로세스의 연결에 전파하며 재접속 시 DB 상태를 다시 받는다. client는 `(annotationId, revision, delete tombstone)`으로 중복·역순 이벤트를 무시한다.
 
 ### 7.4 권한·오프라인 snapshot
 

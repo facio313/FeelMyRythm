@@ -22,7 +22,10 @@ function makePage() {
       width: 600 * scale,
       height: 800 * scale,
     })),
-    render: vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() })),
+    render: vi.fn((_options: { canvas: HTMLCanvasElement }) => ({
+      promise: Promise.resolve(),
+      cancel: vi.fn(),
+    })),
     cleanup: vi.fn(),
   };
 }
@@ -109,6 +112,99 @@ describe('PDF document lifetime', () => {
     view.unmount();
     expect(destroy).toHaveBeenCalledTimes(1);
     expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('paints a prepared adjacent page before the next frame and releases its bitmap', async () => {
+    const first = makePage();
+    const second = makePage();
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    const getPage = vi.fn(async (number: number) => (number === 1 ? first : second));
+    getDocument.mockReturnValue({
+      promise: Promise.resolve({ numPages: 2, getPage }),
+      destroy: vi.fn(async () => undefined),
+    });
+    const { blob } = makeBlob();
+    const count = vi.fn();
+    const view = render(<PdfPage blob={blob} pageNumber={1} onPageCount={count} prepareAdjacent />);
+    await waitFor(() => expect(second.cleanup).toHaveBeenCalledOnce());
+    view.rerender(<PdfPage blob={blob} pageNumber={2} onPageCount={count} prepareAdjacent />);
+    expect(drawImage).toHaveBeenCalledOnce();
+    const cached = drawImage.mock.calls[0]![0] as HTMLCanvasElement;
+    expect(cached.isConnected).toBe(false);
+    expect(cached.width).toBe(0);
+    expect(view.container.querySelector('canvas')?.width).toBe(1600);
+    expect(second.render).toHaveBeenCalledTimes(1);
+    expect(getDocument).toHaveBeenCalledOnce();
+  });
+
+  it('keeps oversized and failed speculative pages available through normal navigation', async () => {
+    const first = makePage();
+    const second = makePage();
+    const getPage = vi.fn(async (number: number) => (number === 1 ? first : second));
+    getDocument.mockReturnValue({
+      promise: Promise.resolve({ numPages: 2, getPage }),
+      destroy: vi.fn(async () => undefined),
+    });
+    const { blob } = makeBlob();
+    const count = vi.fn();
+    width = 1500;
+    const view = render(<PdfPage blob={blob} pageNumber={1} onPageCount={count} prepareAdjacent />);
+    await waitFor(() => expect(second.cleanup).toHaveBeenCalledOnce());
+    expect(second.render).not.toHaveBeenCalled();
+    view.rerender(<PdfPage blob={blob} pageNumber={2} onPageCount={count} prepareAdjacent />);
+    await waitFor(() => expect(second.render).toHaveBeenCalledOnce());
+    width = 400;
+    first.render.mockImplementationOnce(() => ({
+      promise: Promise.reject(new Error('speculative render failed')),
+      cancel: vi.fn(),
+    }));
+    act(() => resize());
+    await waitFor(() => expect(first.render).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.rerender(<PdfPage blob={blob} pageNumber={1} onPageCount={count} prepareAdjacent />);
+    await waitFor(() => expect(first.render).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('cancels and releases an in-progress adjacent bitmap when the document changes', async () => {
+    const first = makePage();
+    const pendingPage = makePage();
+    const nextFile = makePage();
+    const deferredRender = deferred<void>();
+    const cancel = vi.fn(() => deferredRender.reject(new Error('cancelled')));
+    pendingPage.render.mockReturnValue({ promise: deferredRender.promise, cancel });
+    const destroy = vi.fn(async () => undefined);
+    getDocument
+      .mockReturnValueOnce({
+        promise: Promise.resolve({
+          numPages: 2,
+          getPage: async (number: number) => (number === 1 ? first : pendingPage),
+        }),
+        destroy,
+      })
+      .mockReturnValueOnce({
+        promise: Promise.resolve({ numPages: 1, getPage: async () => nextFile }),
+        destroy: vi.fn(async () => undefined),
+      });
+    const count = vi.fn();
+    const view = render(
+      <PdfPage blob={makeBlob().blob} pageNumber={1} onPageCount={count} prepareAdjacent />,
+    );
+    await waitFor(() => expect(pendingPage.render).toHaveBeenCalledOnce());
+    const bitmap = pendingPage.render.mock.calls[0]![0].canvas;
+    expect(bitmap.width).toBe(1600);
+    view.rerender(
+      <PdfPage blob={makeBlob().blob} pageNumber={1} onPageCount={count} prepareAdjacent />,
+    );
+    await waitFor(() => expect(nextFile.cleanup).toHaveBeenCalledOnce());
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(pendingPage.cleanup).toHaveBeenCalledOnce();
+    expect(bitmap.width).toBe(0);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('cancels a pending render before reusing the canvas, without displaying an error', async () => {

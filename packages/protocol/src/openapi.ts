@@ -1243,6 +1243,8 @@ export interface components {
             data: components["schemas"]["PenAnnotationData"] | components["schemas"]["TextAnnotationData"] | components["schemas"]["StampAnnotationData"];
             /** Expectedrevision */
             expectedRevision: number;
+            /** Scope */
+            scope?: ("private" | "project") | null;
         };
         AnnotationWsClientMessage: components["schemas"]["JoinAnnotationsMessage"] | components["schemas"]["AnnotationPingMessage"];
         AnnotationWsServerMessage: components["schemas"]["AnnotationJoinedServerMessage"] | components["schemas"]["AnnotationSnapshotServerMessage"] | components["schemas"]["AnnotationEventServerMessage"] | components["schemas"]["AnnotationPongServerMessage"] | components["schemas"]["ErrorServerMessage"];
@@ -2988,7 +2990,9 @@ export interface operations {
     };
     delete_annotation_api_annotations__annotation_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                expectedRevision?: number | null;
+            };
             header?: never;
             path: {
                 annotation_id: string;
