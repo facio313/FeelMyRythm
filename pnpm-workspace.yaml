@@ -5,3 +5,13 @@ packages:
 
 onlyBuiltDependencies:
   - esbuild
+
+overrides:
+  # These consumers use the async archive API and modern glob exports.
+  '@capacitor/cli>tar': 8.1.5
+  glob@11: 14.0.8
+  glob@13: 14.0.8
+  minimatch@10: 11.0.11
+  # Scores use browser SVG. The optional Node OpenGL renderer pulls in a
+  # native build chain that still requires the vulnerable tar 7 stream API.
+  opensheetmusicdisplay>gl: '-'

@@ -27,7 +27,7 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-markdown": "^10.1.0",
-    "react-router-dom": "^7.18.2",
+    "react-router-dom": "^7.18.7",
     "tailwindcss": "^4.3.3",
     "vite-plugin-pwa": "^1.3.0",
     "workbox-window": "^7.4.0"
@@ -40,6 +40,6 @@
     "@vitejs/plugin-react": "^6.0.5",
     "fake-indexeddb": "^6.2.5",
     "jsdom": "^30.0.1",
-    "vite": "^8.2.1"
+    "vite": "^8.2.6"
   }
 }

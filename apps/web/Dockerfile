@@ -20,7 +20,7 @@ COPY packages/audio/package.json packages/audio/package.json
 COPY packages/ui/package.json packages/ui/package.json
 COPY packages/protocol/package.json packages/protocol/package.json
 
-RUN npm install --global pnpm@10.15.0 \
+RUN npm install --global pnpm@10.34.9 \
     && pnpm install --frozen-lockfile
 
 COPY apps/web apps/web

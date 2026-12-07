@@ -32,7 +32,7 @@
 
 ## 로컬 실행
 
-필요 버전은 Node.js 22+, pnpm 10.15, Python 3.13, uv입니다.
+필요 버전은 Node.js 22+, pnpm 10.34.9, Python 3.13, uv입니다.
 
 ```bash
 corepack pnpm install --frozen-lockfile
