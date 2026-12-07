@@ -70,7 +70,8 @@ jobs:
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
-          java-version: '21'
+          # Adoptium's API encodes Temurin 21.0.13.1+2 in setup-java's SemVer format.
+          java-version: '21.0.13+100000002.0.LTS'
           cache: gradle
       - run: pnpm install --frozen-lockfile
       - name: Build workspace libraries required by the mobile web bundle
@@ -80,6 +81,7 @@ jobs:
       - name: Install pinned Android native toolchain
         run: |
           set -Eeuo pipefail
+          java -version
           sdkmanager_path="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           test -x "$sdkmanager_path"
           "$sdkmanager_path" 'platforms;android-36' 'ndk;27.3.13750724' 'cmake;3.22.1'
