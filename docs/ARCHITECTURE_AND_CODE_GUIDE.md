@@ -88,7 +88,7 @@ flowchart LR
 
 | 영역 | 기술 | 기준 위치 | 역할 |
 |---|---|---|---|
-| 모노레포 | pnpm workspace 10.15, Node.js 22+, TypeScript strict | [`package.json`](../package.json), [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) | 웹·모바일·공용 패키지의 빌드와 검증 |
+| 모노레포 | pnpm workspace 10.34.9, Node.js 22+, TypeScript strict | [`package.json`](../package.json), [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) | 웹·모바일·공용 패키지의 빌드와 검증 |
 | 웹 | React 19, React Router 7 data router, Vite 8, Tailwind CSS 4 | [`apps/web`](../apps/web) | 화면, 라우팅, PWA, 오프라인 조합 |
 | 공용 UI | Radix Dialog/Toast, lucide-react, CSS 토큰 | [`packages/ui`](../packages/ui/src/index.ts) | 접근 가능한 공용 primitive와 박 시각화 |
 | 도메인 코어 | 순수 TypeScript | [`packages/core`](../packages/core/src/index.ts) | 템포맵 검증·전개, locate/seek, 시계·보정 수학 |
@@ -1390,7 +1390,7 @@ stateDiagram-v2
 
 ### 15.1 준비물과 기준 위치
 
-필수 도구는 Node.js 22+, pnpm 10.15, Python 3.13, uv다. 모든 아래 명령은 별도 표시가 없으면 저장소 root에서 실행한다.
+필수 도구는 Node.js 22+, pnpm 10.34.9, Python 3.13, uv다. 모든 아래 명령은 별도 표시가 없으면 저장소 root에서 실행한다.
 
 ```bash
 node --version
