@@ -30,13 +30,11 @@ enum NativeClickRenderTest {
         let framesPerBlock: AVAudioFrameCount = 512
         let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
         let engine = AVAudioEngine()
-        let renderer = try NativeClickRenderer(engine: engine, format: format, volume: 1)
         try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: framesPerBlock)
+        let renderer = try NativeClickRenderer(engine: engine, format: format, volume: 1)
         let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: framesPerBlock)!
         engine.prepare()
-        try engine.start()
         defer { engine.stop() }
-        for player in renderer.players { player.play() }
 
         let clicks: [NativeClickQueue.Click]
         let end: Double
@@ -96,6 +94,17 @@ enum NativeClickRenderTest {
                     count += 1
                 }
                 nextPump += 0.04
+            }
+            if frame == 0 {
+                // Manual rendering can advance faster than wall time. Prepare the
+                // first queue window and start all voices at the same sample.
+                try engine.start()
+                let origin = AVAudioTime(sampleTime: 0, atRate: rate)
+                for player in renderer.players {
+                    player.prepare(withFrameCount: framesPerBlock)
+                    player.play(at: origin)
+                }
+                precondition(engine.manualRenderingSampleTime == 0)
             }
             let size = min(Int(framesPerBlock), length - frame)
             let status = try engine.renderOffline(AVAudioFrameCount(size), to: block)
