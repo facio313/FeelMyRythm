@@ -257,13 +257,15 @@ FMR_ROLLBACK_BROWSER=webkit corepack pnpm test:e2e:rollback "$PREVIOUS_DEV_ROOT"
 
 두 명령은 로컬 인증·SQLite·메모리 합주방으로 웹과 서버의 동작을 대조한다. 실제 직전 운영 이미지, 중앙 로그인과 프록시, PostgreSQL·Redis, 서버 교체 전부터 진행하던 합주방의 보존은 별도 검증 대상이다. 시험 실패 시 해당 조합의 호환성을 전제로 복귀하지 않는다. DB와 서버를 유지하면서 호환되는 웹 또는 서버 수정본을 준비한다.
 
-Validate의 JavaScript job은 `@playwright/test`와 같은 버전의 digest 고정 Microsoft Playwright 이미지에서 실행하며, runner마다 `playwright install --with-deps`를 다시 수행하지 않는다. server·protocol job은 runtime image와 같은 Python patch를 먼저 설치하고 그 patch를 지원하는 동일한 uv 버전으로 lockfile을 동기화한다. 저장소 루트의 `.env.example`·`docker-compose.prod.yml`을 읽는 `repository_contract` 테스트는 전체 checkout을 가진 server job에서 반드시 실행한다. PostgreSQL migration gate는 fresh DB뿐 아니라 별도 임시 DB에 재현한 Alembic 이전 운영 schema의 row 보존 upgrade도 실행한다. `apps/server`만 컨텍스트로 받는 ARM64 서버 이미지의 test target은 이 두 저장소 계약만 제외하고 나머지 서버 suite를 다시 실행한다. Android·iOS job은 각 runner의 clean checkout에서 `pnpm build:workspace-libs`를 선행한 뒤 Capacitor sync와 native compile을 수행한다. Android job은 Gradle/Capacitor의 source level과 일치하는 Temurin JDK 21.0.13.1+2 및 고정 Android platform·NDK·CMake를 사용한다. main Validate가 실패하면 후속 `Build and deploy to RPi5` 실행이 `skipped`되는 것이 정상이며, 이 경우 운영 반영으로 보고하지 않는다.
+Validate의 JavaScript 및 브라우저 작업은 `@playwright/test`와 같은 버전의 digest 고정 Microsoft Playwright 이미지에서 실행하며, runner마다 `playwright install --with-deps`를 다시 수행하지 않는다. server·protocol job은 runtime image와 같은 Python patch를 먼저 설치하고 그 patch를 지원하는 동일한 uv 버전으로 lockfile을 동기화한다. 저장소 루트의 `.env.example`·`docker-compose.prod.yml`을 읽는 `repository_contract` 테스트는 전체 checkout을 가진 server job에서 반드시 실행한다. PostgreSQL migration gate는 fresh DB뿐 아니라 별도 임시 DB에 재현한 Alembic 이전 운영 schema의 row 보존 upgrade도 실행한다. `apps/server`만 컨텍스트로 받는 ARM64 서버 이미지의 test target은 이 두 저장소 계약만 제외하고 나머지 서버 suite를 다시 실행한다. Android·iOS job은 각 runner의 clean checkout에서 `pnpm build:workspace-libs`를 선행한 뒤 Capacitor sync와 native compile을 수행한다. Android job은 Gradle/Capacitor의 source level과 일치하는 Temurin JDK 21.0.13.1+2 및 고정 Android platform·NDK·CMake를 사용한다. main Validate가 실패하면 후속 `Build and deploy to RPi5` 실행이 `skipped`되는 것이 정상이며, 이 경우 운영 반영으로 보고하지 않는다.
+
+브라우저의 일반 시나리오는 독립된 세 실행 환경에 나눠 모두 시험한다. 설치형 웹의 갱신 검사는 첫 번째 환경에서 한 번 실행한다. iOS에서 Capacitor 실행에 실패해도 SwiftUI 검사 결과를 별도로 수집하며 모든 검사가 통과해야 배포한다.
 
 배포 완료 판정에는 다음 세 증거가 모두 필요하다.
 
 1. main의 `Validate`가 정확한 대상 SHA로 성공한다.
 2. 같은 SHA의 `Build and deploy to RPi5`에서 publish와 restricted deployment job이 모두 성공한다.
-3. 공개 health와 HTML/asset 응답이 새 배포 이후 값으로 바뀌고, 핵심 경로 smoke가 통과한다.
+3. 격리한 배포 이미지에서 HTML과 모든 진입 자원, Apple 연결 페이지를 확인하고 운영에서 웹·서버의 버전과 양쪽 로그인 복귀 주소가 일치해야 한다. 로그인 후 실제 계정 화면의 확인 여부는 별도로 남긴다.
 
 ### WebKit 연습 흐름 검사
 
@@ -405,10 +407,12 @@ DRILL_WEB_PORT=4173 corepack pnpm exec playwright test --config=e2e/storage-dril
 
 ```sh
 python -m scripts.verify_release --origin "http://127.0.0.1:$CANDIDATE_PORT" --revision "$TARGET_SHA"
-python -m scripts.verify_release --origin https://bonifacio.work --revision "$TARGET_SHA"
+python -m scripts.verify_release --origin https://bonifacio.work --public-sso --revision "$TARGET_SHA"
 ```
 
-첫 HTML의 모듈·스타일 파일을 실제 요청한다. 200 응답이어도 잘못된 커밋, 빈 파일, 자바스크립트 대신 돌아온 HTML, 중앙 로그인으로의 이동은 통과할 수 없다. 중앙 인증으로 접근이 제한된 경우 해당 경로를 검증하지 못한 것으로 남기고 인증 정책을 유지한다.
+격리된 이미지 검사는 첫 HTML의 모듈·스타일 파일을 실제 요청한다. 200 응답이어도 잘못된 커밋, 빈 파일, 자바스크립트 대신 돌아온 HTML, 중앙 로그인으로의 이동은 통과할 수 없다. 중앙 인증으로 접근이 제한된 경우 해당 경로를 검증하지 못한 것으로 남기고 인증 정책을 유지한다.
+
+운영의 공개 상태 경로는 서버가 반환하는 X-FMR-Revision과 nginx가 제공하는 X-FMR-Web-Revision을 따로 확인한다. 웹 이미지는 빌드 때 HTML의 버전과 Apple 페이지 표시를 검사한다. 시작할 때 정적 파일 전체의 SHA-256 검사를 통과해야 nginx를 실행한다. 공개 검사는 두 헤더가 승인한 커밋과 일치하고 웹 첫 화면과 Apple 연결 페이지가 각각 자신의 주소를 복귀 대상으로 넣어 중앙 로그인으로 이동할 때만 통과한다. 로그인 후 HTML과 자원을 공개 요청으로 읽었다고 기록하지 않는다.
 
 `.github/scripts/smoke-runtime-images.sh`는 일반 프로필 검사 뒤 관리형 SSO를 임시 환경에서 따로 실행한다. 전용 볼륨과 UID 10001, GID 0, 읽기 전용 테스트 키를 사용한다. `smoke-managed-api.py`는 합성 사용자로 그룹·프로젝트·곡을 만들고 악보 전송 및 확정 뒤 그 테스트 서버를 재시작한다. 내려받은 바이트와 원본을 대조하고 삭제 뒤 404를 확인한다. 이 시험은 설치된 운영 서버에 연결하지 않는다.
 

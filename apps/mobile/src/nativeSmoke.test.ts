@@ -29,6 +29,33 @@ it('does not start checking the bridge from the static startup placeholder', () 
   expect(available).not.toHaveBeenCalled();
 });
 
+it.each([
+  ['#root .startup-placeholder', 'booting:placeholder'],
+  ['#pwa-security-heading', 'booting:startup'],
+  ['#root .loading-panel', 'booting:session'],
+  ['#main-content .play-button:disabled', 'booting:map'],
+  ['#root .loading-panel [role="alert"]', 'failed:session-screen'],
+  ['[role="alert"] #pwa-security-heading', 'failed:startup-screen'],
+])('reports only the startup stage for %s', (match, result) => {
+  const context = createContext({
+    document: {
+      querySelector: (selector: string) => (selector === match ? { textContent: 'private' } : null),
+    },
+  });
+  expect(runInContext(script, context)).toBe(result);
+});
+
+it('reports an outstanding bridge call without repeating the request', () => {
+  const getInfo = vi.fn(() => new Promise(() => {}));
+  const context = createContext({
+    document: { querySelector: (selector: string) => selector.includes('.play-button') },
+    Capacitor: { Plugins: { App: { getInfo } }, isPluginAvailable: () => true },
+  });
+  expect(runInContext(script, context)).toBe('running:identity');
+  expect(runInContext(script, context)).toBe('running:identity');
+  expect(getInfo).toHaveBeenCalledTimes(1);
+});
+
 it.each<[string, string, typeof ios]>([
   ['normal', 'passed', ios],
   ['ios-central', 'passed', release],

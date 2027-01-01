@@ -8,6 +8,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 import uvicorn
@@ -76,6 +77,67 @@ def test_verify_the_shell_and_every_entry_even_when_the_proxy_returns_success() 
                     verify(origin, REVISION)
         finally:
             proxy.shutdown()
+            thread.join(5)
+
+
+def test_public_sso_requires_both_live_revisions_and_exact_central_returns() -> None:
+    mode = "ok"
+
+    class Edge(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/feelmyrythm/api/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-FMR-Revision", "b" * 40 if mode == "old-server" else REVISION)
+                if mode != "missing-web":
+                    self.send_header("X-FMR-Web-Revision", "c" * 40 if mode == "old-web" else REVISION)
+                if mode == "duplicate":
+                    self.send_header("X-FMR-Web-Revision", REVISION)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+                return
+            if self.path.endswith("apple-session.html") and mode == "unprotected":
+                self.send_response(200)
+                self.end_headers()
+                return
+            link = origin + ("/" if mode == "wrong-return" else self.path)
+            host = "untrusted.example" if mode == "foreign" else "bonifacio.work"
+            location = f"https://{host}/sso/?rd={quote(link, safe='')}"
+            self.send_response(302)
+            self.send_header("Location", location + ("&rd=other" if mode == "ambiguous" else ""))
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Edge) as edge:
+        thread = threading.Thread(target=edge.serve_forever, daemon=True)
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{edge.server_port}"
+            assert verify(origin, REVISION, public_sso=True) == {
+                "apiRevision": REVISION,
+                "webRevision": REVISION,
+                "protectedRedirectsChecked": 2,
+                "authenticatedScreensChecked": False,
+            }
+            with pytest.raises(ValueError, match="unexpected redirect"):
+                verify(origin, REVISION)
+            for variant in (
+                "old-server",
+                "old-web",
+                "missing-web",
+                "duplicate",
+                "unprotected",
+                "wrong-return",
+                "foreign",
+                "ambiguous",
+            ):
+                mode = variant
+                with pytest.raises(ValueError):
+                    verify(origin, REVISION, public_sso=True)
+        finally:
+            edge.shutdown()
             thread.join(5)
 
 

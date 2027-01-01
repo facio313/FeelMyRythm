@@ -45,6 +45,18 @@ COPY nginx/nginx.conf /etc/nginx/conf.d/default.conf
 COPY scripts/portfolio-auth-mode.sh /usr/local/bin/portfolio-auth-mode
 COPY apps/web/docker/40-validate-portfolio-auth.sh /docker-entrypoint.d/40-validate-portfolio-auth.sh
 COPY --from=build /workspace/apps/web/dist /usr/share/nginx/html/feelmyrythm
+# Bind the web revision reported at the SSO edge to this image's actual static files.
+RUN set -eu; \
+    FMR_SOURCE_REVISION="${FMR_SOURCE_REVISION:-}"; \
+    cd /usr/share/nginx/html/feelmyrythm; \
+    if [ -n "$FMR_SOURCE_REVISION" ]; then \
+      test "${#FMR_SOURCE_REVISION}" -eq 40; \
+      printf '%s' "$FMR_SOURCE_REVISION" | grep -Eq '^[a-f0-9]{40}$'; \
+      grep -Fq "name=\"fmr-revision\" content=\"$FMR_SOURCE_REVISION\"" index.html; \
+      grep -Fq 'name="fmr-apple-session" content="1"' apple-session.html; \
+      find . -type f -exec sha256sum '{}' + > /etc/fmr-web-files; \
+    fi; \
+    printf '/feelmyrythm/api/health "%s";\n' "$FMR_SOURCE_REVISION" > /etc/nginx/fmr-web-revision.map
 RUN portfolio-auth-mode check \
     && build_branch="${PORTFOLIO_BRANCH#refs/heads/}" \
     && printf '%s\n%s\n' "$build_branch" "$PORTFOLIO_AUTH_MODE" > /etc/portfolio-auth-build \

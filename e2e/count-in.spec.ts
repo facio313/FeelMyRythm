@@ -5,9 +5,10 @@ for (const viewport of [
   { width: 568, height: 320, scale: 1 },
   { width: 390, height: 844, scale: 2 },
   { width: 256, height: 640, scale: 2 },
+  { width: 256, height: 640, scale: 2, wide: true },
   { width: 1280, height: 800, scale: 1 },
 ]) {
-  test(`count-in popup fits ${viewport.width}×${viewport.height} at ${viewport.scale * 100}% text and keeps stop available`, async ({
+  test(`count-in popup fits ${viewport.width}×${viewport.height} at ${viewport.scale * 100}% text${viewport.wide ? ' with wide spacing' : ''} and keeps stop available`, async ({
     page,
   }, testInfo) => {
     await page.setViewportSize(viewport);
@@ -18,6 +19,12 @@ for (const viewport of [
     await page.goto('/feelmyrythm/');
     if (viewport.scale === 2) {
       await page.addStyleTag({ content: 'html { font-size: 200%; }' });
+    }
+    if (viewport.wide) {
+      await page.addStyleTag({
+        content:
+          '.fmr-count-in { font-family: serif; letter-spacing: 0.24em; word-spacing: 0.17em; }',
+      });
     }
     const start = page.getByRole('button', { name: '메트로놈 재생', exact: true });
     await expect(start).toBeEnabled();

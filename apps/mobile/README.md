@@ -138,6 +138,8 @@ corepack pnpm --filter @feelmyrythm/mobile run generate:association-files -- --o
 
 무음과 예비박의 조합만 확인하려면 저장소 루트에서 `corepack pnpm build:workspace-libs`를 실행한 뒤 `sh apps/mobile/scripts/verify-playback.sh --offline-clicks`를 실행한다. 이 선택 모드는 믹서와 오프라인 렌더러만 빌드하고 앱이 예약한 목록으로 출력 파형을 검사한다. [검사 조건과 결과](../../scripts/audio_quality/README.md#무음-박과-예비박의-오프라인-파형-검사)를 참고한다.
 
+Capacitor 시뮬레이터 검사는 Xcode 로컬 서명과 키체인용 앱 식별 권한, 재생 검사 파일의 일치 여부를 확인한다. 개발 팀의 실기기 서명은 사용하지 않는다. 앱 시작, 화면 생성, 웹뷰와 재생 단계는 고정된 상태 이름만 기록한다.
+
 iOS 기기 선택기는 `simctl`이 보내는 목록의 마지막 조각까지 받은 뒤 JSON을 해석한다. Android에서는 동기화할 때마다 다시 만드는 Cordova 모듈의 기기 테스트에만 Kotlin BOM 1.8.22를 적용해 표준 라이브러리의 중복 클래스를 방지한다.
 
 GitHub `Validate`의 iOS 작업은 PR과 push에서 기존대로 iPhone 한 대를 고른다. 수동 실행에서는 `ios_simulator`에서 iPhone 또는 iPad 한 종류를 선택한다. 두 기기는 같은 시뮬레이터용 빌드를 사용하며 한 번에 한 대만 검사한다. 앱이 선택한 기기를 지원하지 않거나, 실행 환경에 해당 종류의 iOS 15 이상 시뮬레이터가 없으면 다른 기기로 바꾸지 않고 실패한다. 선택한 종류와 런타임, 모델은 작업 로그에서 확인한다.

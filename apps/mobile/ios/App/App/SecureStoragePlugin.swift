@@ -2,6 +2,22 @@ import Capacitor
 import Security
 #if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
 import WebKit
+
+// Only the simulator test build writes checkpoints. Never include WebView contents,
+// auth data, URLs, or native error descriptions in the CI report.
+enum PlaybackSmoke {
+    static func write(_ value: String, final: Bool = false) {
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let file = directory.appendingPathComponent(final ? "fmr-playback-result" : "fmr-playback-stage")
+        // A subsequent web error screen must not replace the original native failure.
+        if final && FileManager.default.fileExists(atPath: file.path) { return }
+        do {
+            try value.write(to: file, atomically: true, encoding: .utf8)
+        } catch {
+            assertionFailure("Could not report the simulator playback check")
+        }
+    }
+}
 #endif
 
 @objc(SecureStoragePlugin)
@@ -31,6 +47,9 @@ public final class SecureStoragePlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         guard status == errSecSuccess else {
+#if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
+            PlaybackSmoke.write(status == errSecMissingEntitlement ? "failed:keychain-entitlement" : "failed:keychain-read", final: true)
+#endif
             call.reject("Secure value could not be read")
             return
         }
@@ -120,39 +139,44 @@ public final class FMRBridgeViewController: CAPBridgeViewController {
 #if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
     // Only built by the simulator CI job. Never accept a script from a URL or launch argument.
     private var checkingPlayback = false
+    private var lastStage: String?
     private func runPlaybackSmoke() {
         guard !checkingPlayback else { return }
         checkingPlayback = true
+        PlaybackSmoke.write("appeared")
         guard let source = Bundle.main.url(forResource: "playback", withExtension: "mjs", subdirectory: "public"),
               let script = try? String(contentsOf: source, encoding: .utf8) else {
-            reportSmoke("failed:fixture")
+            PlaybackSmoke.write("failed:fixture", final: true)
             return
         }
         checkPlayback(script)
     }
 
     private func checkPlayback(_ script: String) {
-        webView?.evaluateJavaScript(script) { [weak self] value, _ in
-            guard let self = self else { return }
-            if let result = value as? String, result == "passed" || result.hasPrefix("failed:") {
-                self.reportSmoke(result)
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.checkPlayback(script) }
-            }
+        guard let webView else {
+            PlaybackSmoke.write("failed:webview", final: true)
+            return
         }
-    }
-
-    private func reportSmoke(_ result: String) {
-        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        do {
-            try result.write(to: directory.appendingPathComponent("fmr-playback-result"), atomically: true, encoding: .utf8)
-        } catch {
-            assertionFailure("Could not report the simulator playback result")
+        webView.evaluateJavaScript(script) { [weak self] value, error in
+            guard let self = self else { return }
+            let stage = value as? String ?? (error == nil ? "empty-response" : "javascript-error")
+            if stage == "passed" || stage.hasPrefix("failed:") {
+                PlaybackSmoke.write(stage, final: true)
+                return
+            }
+            if self.lastStage != stage {
+                self.lastStage = stage
+                PlaybackSmoke.write(stage)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.checkPlayback(script) }
         }
     }
 #endif
 
     public override func capacitorDidLoad() {
+#if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
+        PlaybackSmoke.write("bridge")
+#endif
         bridge?.registerPluginInstance(SecureStoragePlugin())
         bridge?.registerPluginInstance(FileExportPlugin())
         if Bundle.main.bundleIdentifier == CentralLoginRequest.scheme {

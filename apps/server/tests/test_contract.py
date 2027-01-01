@@ -592,7 +592,12 @@ def test_portfolio_auth_contract_is_injected_into_builds_and_containers() -> Non
     alembic_environment = (repository_root / "apps/server/alembic/env.py").read_text()
     operations = (repository_root / "docs/OPERATIONS.md").read_text()
 
-    assert ci.count("name: Resolve portfolio auth contract") == 5
+    jobs = ("javascript", "browser", "android-native", "ios-native", "server", "protocol")
+    assert ci.count("name: Resolve portfolio auth contract") == len(jobs)
+    for job in jobs:
+        block = ci.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
+        assert block.count("name: Resolve portfolio auth contract") == 1
+        assert "sh scripts/portfolio-auth-mode.sh print" in block
     assert "PORTFOLIO_BRANCH: ${{ github.head_ref || github.ref_name }}" in ci
     assert "sh scripts/portfolio-auth-mode.sh print" in ci
     assert "PORTFOLIO_BRANCH: ${{ github.event.workflow_run.head_branch }}" in deploy

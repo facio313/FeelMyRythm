@@ -274,6 +274,11 @@ api_body="${temporary_directory}/api.json"
 curl --fail --silent --show-error --dump-header "$api_headers" \
   "${origin}/feelmyrythm/api/health" --output "$api_body"
 grep -Eiq '^cache-control:.*no-store' "$api_headers"
+grep -Eiq "^x-fmr-web-revision: $FMR_SOURCE_REVISION[[:space:]]*$" "$api_headers"
+curl --fail --silent --show-error --dump-header "$temporary_directory/apple.headers" \
+  "$origin/feelmyrythm/apple-session.html" --output "$temporary_directory/apple.html"
+grep -Eiq '^cache-control:.*no-store' "$temporary_directory/apple.headers"
+grep -Fq 'name="fmr-apple-session" content="1"' "$temporary_directory/apple.html"
 grep -Eiq '^x-content-type-options:.*nosniff' "$api_headers"
 grep -Eiq '^x-frame-options:.*deny' "$api_headers"
 python3 -c \
