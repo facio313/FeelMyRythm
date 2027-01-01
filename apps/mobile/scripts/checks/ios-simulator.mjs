@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { argv, stdout } from 'node:process';
+import { argv, stdin, stdout } from 'node:process';
+import { json } from 'node:stream/consumers';
 import { pathToFileURL } from 'node:url';
 
 const iosRuntime = /^com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+)(?:-\d+){0,2}$/;
@@ -32,10 +32,6 @@ export function selectSimulator(catalog, family, supportedFamilies) {
 }
 
 if (argv[1] && import.meta.url === pathToFileURL(argv[1]).href) {
-  const { runtime, model } = selectSimulator(
-    JSON.parse(readFileSync(0, 'utf8')),
-    argv[2],
-    JSON.parse(argv[3]),
-  );
+  const { runtime, model } = selectSimulator(await json(stdin), argv[2], JSON.parse(argv[3]));
   stdout.write(runtime + ' ' + model + '\n');
 }

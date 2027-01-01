@@ -503,7 +503,7 @@ it.each(['confirmed', 'response', 'cleanup'])(
       }
       expect(router.state.location.pathname).toBe('/settings');
       expect(screen.getByText(/단원 b · b@example.test/)).toBeVisible();
-      expect(JSON.parse(localStorage.getItem(key) ?? '{}').user?.id).toBe('b');
+      expect(JSON.parse(localStorage.getItem(key) ?? '{}')).toMatchObject({ user: { id: 'b' } });
       expect(screen.queryByRole('dialog')).toBeNull();
     }
     expect(

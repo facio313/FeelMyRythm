@@ -24,6 +24,16 @@ allprojects {
     }
 }
 
+// Capacitor regenerates this module on sync. Keep its instrumentation classpath
+// from combining Kotlin 1.8's merged stdlib with the old jdk7/jdk8 classes.
+project(':capacitor-cordova-android-plugins') {
+    pluginManager.withPlugin('com.android.library') {
+        dependencies {
+            androidTestImplementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+        }
+    }
+}
+
 task clean(type: Delete) {
     delete rootProject.buildDir
 }
