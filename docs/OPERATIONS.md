@@ -410,6 +410,8 @@ python -m scripts.verify_release --origin "http://127.0.0.1:$CANDIDATE_PORT" --r
 python -m scripts.verify_release --origin https://bonifacio.work --public-sso --revision "$TARGET_SHA"
 ```
 
+웹 이미지의 TypeScript 검사는 MusicXML 타악기 번호를 서버와 같은 기준으로 검증한다. 빌드 단계에 서버의 `tests/fixtures/musicxml/basic-gm-drum-keys.json`도 같은 상대 경로로 복사한다. 최종 nginx 이미지에는 웹 빌드 결과만 넣는다.
+
 격리된 이미지 검사는 첫 HTML의 모듈·스타일 파일을 실제 요청한다. 200 응답이어도 잘못된 커밋, 빈 파일, 자바스크립트 대신 돌아온 HTML, 중앙 로그인으로의 이동은 통과할 수 없다. 중앙 인증으로 접근이 제한된 경우 해당 경로를 검증하지 못한 것으로 남기고 인증 정책을 유지한다.
 
 운영의 공개 상태 경로는 서버가 반환하는 X-FMR-Revision과 nginx가 제공하는 X-FMR-Web-Revision을 따로 확인한다. 웹 이미지는 빌드 때 HTML의 버전과 Apple 페이지 표시를 검사한다. 시작할 때 정적 파일 전체의 SHA-256 검사를 통과해야 nginx를 실행한다. 공개 검사는 두 헤더가 승인한 커밋과 일치하고 웹 첫 화면과 Apple 연결 페이지가 각각 자신의 주소를 복귀 대상으로 넣어 중앙 로그인으로 이동할 때만 통과한다. 로그인 후 HTML과 자원을 공개 요청으로 읽었다고 기록하지 않는다.

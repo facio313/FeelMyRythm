@@ -25,6 +25,8 @@ RUN npm install --global pnpm@10.34.9 \
 
 COPY apps/web apps/web
 COPY apps/mobile/src apps/mobile/src
+# Web and server tests share this fixture during TypeScript compilation.
+COPY apps/server/tests/fixtures/musicxml/basic-gm-drum-keys.json apps/server/tests/fixtures/musicxml/basic-gm-drum-keys.json
 COPY packages packages
 
 ARG FMR_SOURCE_REVISION

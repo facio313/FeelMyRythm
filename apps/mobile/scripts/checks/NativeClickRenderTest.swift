@@ -80,7 +80,9 @@ enum NativeClickRenderTest {
         var frame = 0
         var count = 0
         var nextPump = 0.0
+        let tolerance: Float = 0.000_02
         var maxError: Float = 0
+        var firstMismatch: (frame: Int, channel: Int, expected: Float, actual: Float)?
         var peak: Float = 0
         var earlyFrames = Int.max
         while frame < length {
@@ -102,7 +104,12 @@ enum NativeClickRenderTest {
                 let observed = block.floatChannelData![channel]
                 for i in 0..<size {
                     peak = max(peak, abs(observed[i]))
-                    maxError = max(maxError, abs(observed[i] - reference[frame + i]))
+                    let expected = reference[frame + i]
+                    let error = abs(observed[i] - expected)
+                    if firstMismatch == nil && !(error < tolerance) {
+                        firstMismatch = (frame + i, channel, expected, observed[i])
+                    }
+                    maxError = max(maxError, error)
                 }
             }
             if batch != nil {
@@ -110,15 +117,21 @@ enum NativeClickRenderTest {
             }
             frame += size
         }
+        // Crash output survives buffered stdout on CI. Batch stdout contains only raw PCM.
+        if let first = firstMismatch {
+            preconditionFailure(
+                "Click mismatch at \(Int(rate)) Hz, frame \(first.frame), channel \(first.channel). " +
+                "Expected \(first.expected), rendered \(first.actual), max error \(maxError), " +
+                "scheduled \(count)/\(clicks.count), earliest \(earlyFrames) frames."
+            )
+        }
+        precondition(count == clicks.count && earlyFrames > 0 && maxError < tolerance)
         if batch != nil {
-            precondition(count == clicks.count && earlyFrames > 0 && maxError < 0.000_02)
             FileHandle.standardOutput.write(rendered)
             return
         }
         let subdivision = 60.0 / 400 / 4
         print("Offline mix \(Int(rate)) Hz, count-in 4 + 128, frames/sub \(rate * subdivision), scheduled \(count), mixed frames \(overlapCount), earliest \(earlyFrames), peak \(peak), max error \(maxError)")
-        precondition(count == clicks.count && earlyFrames > 0)
         precondition(peak < 1 && peak > 0.4)
-        precondition(maxError < 0.000_02, "A click was shifted, dropped or cut short")
     }
 }
