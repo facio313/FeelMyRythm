@@ -86,7 +86,7 @@ struct RoomTimeline {
         } else {
             for n in 0..<start.intro {
                 pulses.append(Pulse(time: Double(n) * (60 / first.bpm), measure: first.measure, index: n % first.count,
-                                    count: first.count, kind: 4, bpm: first.bpm, pass: first.pass))
+                                    count: first.count, signature: first.signature, kind: 4, bpm: first.bpm, pass: first.pass))
             }
         }
         if origin == 0 && offset == 0 && pulses.isEmpty {
@@ -95,7 +95,7 @@ struct RoomTimeline {
         pulses.reserveCapacity(pulses.count + score.pulses.count - offset)
         for beat in score.pulses[offset...] {
             pulses.append(Pulse(time: beat.time - origin, measure: beat.measure, index: beat.index,
-                                count: beat.count, kind: beat.kind, bpm: beat.bpm, pass: beat.pass))
+                                count: beat.count, signature: beat.signature, kind: beat.kind, bpm: beat.bpm, pass: beat.pass))
         }
         let plan = PlayPlan(pulses: pulses, duration: score.duration - origin, total: total, cycle: nil)
         return Schedule(plan: plan, hostTime: startTime + (origin - start.origin))

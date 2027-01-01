@@ -85,7 +85,87 @@ describe('tempo map playback journeys with persisted local data', () => {
 
   afterEach(() => {
     cleanup();
+    playback.playing = false;
     vi.unstubAllGlobals();
+  });
+
+  it('plays a saved song directly and returns to the filtered list without selecting a different map', async () => {
+    const original = { ...createDefaultTempoMap(), name: '첫 번째 곡' };
+    const song = { ...createDefaultTempoMap(), name: '다음 곡' };
+    song.sections[0]!.bpm = 120;
+    await localDb.putTempoMap(original);
+    await localDb.putTempoMap(song);
+    localStorage.setItem('fmr.activeTempoMap', original.id);
+    localStorage.setItem('fmr.countInEnabled', 'false');
+    renderJourney('/editor?library=1');
+    const filter = await screen.findByLabelText('이름 또는 연결 악보 찾기');
+    fireEvent.change(filter, { target: { value: '다음' } });
+    const play = await screen.findByRole('button', { name: '재생' });
+    playback.playing = true;
+    fireEvent.click(play);
+    const stage = await screen.findByRole('dialog', { name: song.name });
+    expect(playback.start).toHaveBeenCalledExactlyOnceWith(1, 1, false);
+    expect(playback.map?.id).toBe(song.id);
+    expect(stage).toHaveTextContent('120 BPM 4/4');
+    playback.playing = false;
+    fireEvent.click(within(stage).getByRole('button', { name: '메트로놈 정지' }));
+    expect(await screen.findByLabelText('이름 또는 연결 악보 찾기')).toHaveValue('다음');
+    expect(localStorage.getItem('fmr.activeTempoMap')).toBe(original.id);
+    playback.start.mockRejectedValueOnce(new Error('오디오 연결 실패'));
+    fireEvent.click(play);
+    expect(await screen.findByRole('alert')).toHaveTextContent('오디오 연결 실패');
+    expect(screen.queryByRole('dialog', { name: song.name })).toBeNull();
+  });
+
+  it('uses the new-map editor for independent sections, retains the song and recalls the exercise after switching to basic', async () => {
+    const song = createDefaultTempoMap();
+    song.sections[0]!.bpm = 120;
+    await localDb.putTempoMap(song);
+    localStorage.setItem('fmr.activeTempoMap', song.id);
+    authState.user = { id: 'local-player' };
+    const view = renderJourney();
+    const settings = () => screen.getByRole('button', { name: '현재 4/4박자, 눌러서 선택' });
+    await waitFor(() => expect(settings()).toBeEnabled());
+    fireEvent.click(settings());
+    fireEvent.keyDown(screen.getByRole('tab', { name: '기본' }), { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: '구간별' })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: '구간 설정' }));
+    expect(await screen.findByLabelText('BPM')).toHaveValue(120);
+    const length = screen.getByLabelText('총 마디 수');
+    fireEvent.change(length, { target: { value: '16' } });
+    fireEvent.blur(length);
+    fireEvent.click(screen.getByRole('button', { name: '구간 나누기' }));
+    const split = screen.getByRole('dialog', { name: '구간 나누기' });
+    fireEvent.change(within(split).getByRole('spinbutton'), { target: { value: '9' } });
+    fireEvent.click(within(split).getByRole('button', { name: '나누기' }));
+    fireEvent.change(screen.getByLabelText('BPM'), { target: { value: '60' } });
+    fireEvent.change(screen.getByLabelText('박자 분자'), { target: { value: '3' } });
+    fireEvent.click(editorAction('적용'));
+    await waitFor(() => expect(settings()).toBeEnabled());
+    const practice = playback.map!;
+    expect(practice.id).not.toBe(song.id);
+    const timeline = expandTimeline(practice);
+    expect(timeline.entries[7]?.beats).toHaveLength(4);
+    expect(timeline.entries[8]?.beats).toHaveLength(3);
+    expect(timeline.entries[8]?.beats[0]?.bpm).toBe(60);
+    expect(timeline.entries[8]?.startTimeSec).toBe(16);
+    expect(await localDb.listTempoMaps()).toHaveLength(1);
+    expect((await localDb.getTempoMap(song.id))?.sections).toEqual(song.sections);
+    expect(localStorage.getItem('fmr.activeTempoMap')).toBe(song.id);
+    view.unmount();
+    renderJourney('/');
+    await waitFor(() => expect(settings()).toBeEnabled());
+    expect(playback.map).toEqual(practice);
+    fireEvent.click(settings());
+    fireEvent.click(screen.getByRole('tab', { name: '기본' }));
+    fireEvent.click(screen.getByRole('button', { name: '기본으로 돌아가기' }));
+    await waitFor(() => expect(playback.map?.id).toBe(song.id));
+    fireEvent.click(settings());
+    fireEvent.click(screen.getByRole('tab', { name: '구간별' }));
+    fireEvent.click(screen.getByRole('button', { name: '구간 설정' }));
+    expect(await screen.findByLabelText('총 마디 수')).toHaveValue(16);
+    expect(screen.getByRole('button', { name: /9–16마디/ })).toBeEnabled();
+    expect(authState.client.put).not.toHaveBeenCalled();
   });
 
   it('renames, duplicates and opens an unlinked personal map by title', async () => {

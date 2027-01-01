@@ -5,6 +5,24 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.meter-dialog-trigger {
+  min-width: var(--fmr-touch-target, 48px);
+  min-height: var(--fmr-touch-target, 48px);
+  padding: 0 4px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  cursor: pointer;
+}
+.meter-dialog-trigger:hover {
+  background: var(--surface-raised);
+}
+.meter-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-block: 18px;
+}
 .rehearsal-info,
 .rehearsal-info .fmr-field {
   grid-template-columns: minmax(0, 1fr);

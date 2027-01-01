@@ -29,6 +29,12 @@
 
 [Apple 앱](../apps/apple/README.md)은 `FeelMyRythmApp`에서 `Studio` 한 개를 만들고 `Workspace`가 여덟 화면을 전환한다. `Timeline.swift`는 자유 연습 주기와 곡 재생 순서를 준비한다. 곡은 앱에 포함한 순수 코어 함수를 JavaScriptCore에서 호출해 웹과 마디 순서를 맞춘다. `Playback.swift`는 두 앱이 함께 사용하는 Swift 클릭 큐와 렌더러에 예약 시각을 넘긴다. `Ensemble.swift`는 근거리 합주의 참여 승인·시계·연주 버전을 관리한다.
 
+`Studio`는 보관함에서 곡 재생에 성공하면 메트로놈으로 전환하고, 그 화면에서 정지·완주 시 보관함으로 돌아간다. 악보 재생과 독립 구간 연습은 화면을 바꾸지 않는다. `MetronomeSettings`와 `PieceEditor`가 `SectionEditor`를 공유한다. 선택 필드인 `Library.pattern`에 구간·예비박·사용 여부를 저장하며 기존 보관함에는 기본 모드를 적용한다.
+
+`Clock/bridge.ts`는 각 박과 예비박에 실제 박 수와 원곡 박자표의 분자·분모를 따로 전달한다. `ScoreClock`은 이를 `Pulse`에 담고 `RoomTimeline`도 재시작과 늦은 합류에서 보존한다. `Metronome.swift`가 메트로놈의 더보기 메뉴와 재생 전환을 담당한다. `BeatDisplay.swift`는 한 프레임에 한 번 읽은 호스트 시각과 재생 계획에서 박 번호, 속도, 진행률을 구한다. `TempoDial.swift`가 눈금 회전과 숫자 끌기를 구분한다. `TempoDialScale`은 200 BPM에서 이어지는 두 구간의 각도와 속도를 양방향으로 변환한다. 조절점과 입력이 같은 변환을 사용하며 Mac의 스크롤은 다이얼이 열려 있을 때만 받는다. 3초 대기는 다이얼을 닫을 때만 쓰며 클릭 예약에는 관여하지 않는다.
+
+`MetronomeStage`는 재생·정지 버튼의 길게 누르기와 화면 읽기 동작으로 탭 입력판을 열고, 이때 손을 떼도 재생 상태를 바꾸지 않는다. `TapTempoPad`는 버튼을 누른 시각을 기록하고 정상적으로 입력을 마칠 때만 `Studio.tap(at:)`에 전달한다. 키보드 단축키도 같은 측정과 편집 가능 여부를 사용한다. `Timeline.swift`의 `TapTempo`는 평균 속도를 구하는 최근 7개 표본과 화면에 표시할 전체 입력 횟수를 따로 관리한다.
+
 `Library.swift`는 Application Support에 JSON과 PDF를 분리해 보관한다. `SheetRenderer.swift`가 PDFKit으로 표시와 필기 사본을 만들고, `InkInput.swift`가 UIKit 터치 한 개의 수명을 관리한다. SwiftUI 앱은 웹 번들이나 Capacitor 브리지를 로드하지 않는다.
 
 운영 앱의 CentralSession은 WebKit의 독립 세션을 로그인과 네트워크에 사용한다. AppleSession이 앱 토큰과 갱신을 관리하고 AppleWireSocket이 실시간 연결을 제공한다. CloudBook과 CloudView가 그룹부터 곡까지 탐색하며 SharedMaterialsStore에서 악보·필기·일지·할 일을 처리한다. ServerRoom은 방의 고정 버전과 서버 시각을 RoomTimeline으로 변환해 Studio에 넘긴다.
@@ -988,6 +994,8 @@ flowchart LR
 - 웹 번들 변경 뒤에는 `corepack pnpm --filter @feelmyrythm/mobile sync`로 세 복사본과 동적 chunk까지 검증한다.
 
 ## 9. 핵심 도메인과 데이터 흐름
+
+웹에서 개인 맵의 바로 재생과 구간 연습은 [MetronomePerformance](../apps/web/src/components/MetronomePerformance.tsx)를 공유한다. LocalTempoMaps는 검색 상태를 유지하며 선택한 기기 맵의 재생을 시작한다. MetronomePage는 곡을 지정하지 않은 홈에서 활성 구간 연습을 먼저 확인한다. EditorPage의 `practice=sections`는 곡 ID가 없는 경로에만 적용되고, [sectionPractice.ts](../apps/web/src/lib/sectionPractice.ts)는 연습 설정과 활성 여부를 별도 키로 저장한다.
 
 ### 템포맵
 

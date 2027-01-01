@@ -11,6 +11,14 @@ extension ColorScheme {
     var canvas: Color { self == .dark ? .charcoal : Color(white: 0.964) }
     var panel: Color { self == .dark ? Color(red: 0.098, green: 0.103, blue: 0.12) : .white }
     var gold: Color { self == .dark ? .brass : Color(red: 0.52, green: 0.34, blue: 0.05) }
+
+    // Amber to deep orange. Keep the high end bright enough against charcoal.
+    func tempoOrange(_ intensity: Double) -> Color {
+        if self == .dark {
+            return Color(red: 1, green: 0.70 - 0.42 * intensity, blue: 0.31 - 0.26 * intensity)
+        }
+        return Color(red: 0.81 - 0.22 * intensity, green: 0.43 - 0.28 * intensity, blue: 0.10 - 0.08 * intensity)
+    }
 }
 
 struct BrandMark: View {

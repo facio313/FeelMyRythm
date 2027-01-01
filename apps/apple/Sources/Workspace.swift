@@ -15,18 +15,19 @@ struct Workspace: View {
     var body: some View {
         GeometryReader { geo in
             let rail = geo.size.width >= 760 && geo.size.height >= 465
+            let metronome = studio.space == .click
             HStack(spacing: 0) {
-                if rail && !collapsed {
+                if !metronome && rail && !collapsed {
                     sidebar
                     Divider()
                 }
                 VStack(spacing: 0) {
-                    header(rail: rail)
+                    if !metronome { header(rail: rail) }
                     screen.frame(maxWidth: .infinity, maxHeight: .infinity)
                     if studio.playing != nil && studio.space != .click && studio.space != .band {
                         MiniPlayer(studio: studio)
                     }
-                    if !rail { phoneBar }
+                    if !metronome && !rail { phoneBar }
                 }
             }
             .background(scheme.canvas.ignoresSafeArea())

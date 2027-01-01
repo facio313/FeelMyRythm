@@ -50,6 +50,8 @@ import { useMetronome } from '../lib/useMetronome';
 import { createDefaultTempoMap } from '../lib/defaultTempoMap';
 import { measureTap } from '../lib/tapTempo';
 import { RouteHeadingReadyContext } from '../components/PageHeader';
+import { MetronomePerformance } from '../components/MetronomePerformance';
+import { readSectionPractice, saveSectionPractice } from '../lib/sectionPractice';
 
 const METER_OPTIONS = ['2/4', '3/4', '4/4', '5/4', '6/8', '9/8', '12/8'];
 
@@ -129,6 +131,8 @@ function Rehearsal() {
   const mobileFocus = mobileStage && focused;
   const [bpmDialogOpen, setBpmDialogOpen] = useState(false);
   const [meterDialogOpen, setMeterDialogOpen] = useState(false);
+  const [sectionPractice, setSectionPractice] = useState(false);
+  const [sectionTab, setSectionTab] = useState(false);
   const [bpmDraft, setBpmDraft] = useState('');
   const [bpmError, setBpmError] = useState<string>();
   const [tapFeedback, setTapFeedback] = useState('');
@@ -331,14 +335,37 @@ function Rehearsal() {
       draft.countIn.measures = readPracticeDefaults().countInMeasures ?? draft.countIn.measures;
       setMap(draft);
       setOriginal(undefined);
+      setSourceMap(undefined);
+      setSectionPractice(false);
       setModified(false);
       setSavedHere(false);
       setWriteError(undefined);
       setTempoMapLoadState({ status: 'local-loading' });
     });
-    void rehearsalMaps()
-      .then((maps) => {
+    void Promise.resolve()
+      .then(async () => {
         if (cancelled) return;
+        if (!requestedLocalMapId) {
+          try {
+            const practice = readSectionPractice();
+            if (practice?.enabled) {
+              setMap(practice.map);
+              setSectionPractice(true);
+              setTempoMapLoadState({ status: 'local-ready' });
+              return;
+            }
+          } catch (error) {
+            notify({
+              title: '구간 연습 설정을 읽지 못했습니다.',
+              description: storageErrorMessage(error),
+              tone: 'danger',
+            });
+          }
+        }
+        return rehearsalMaps();
+      })
+      .then((maps) => {
+        if (cancelled || !maps) return;
         const localMaps = maps.filter((candidate) => candidate.repertoireItemId === 'local');
         let activeId = requestedLocalMapId;
         if (!activeId) {
@@ -613,6 +640,18 @@ function Rehearsal() {
     }
     setMeterError(undefined);
     if (JSON.stringify(adjusted.sections) === JSON.stringify(map.sections)) return true;
+    if (sectionPractice) {
+      try {
+        setMap(saveSectionPractice(adjusted, map.revision));
+        return true;
+      } catch (error) {
+        const message = storageErrorMessage(error);
+        setMeterError(message);
+        setBpmError(message);
+        notify({ title: '구간 연습을 저장하지 못했습니다.', description: message, tone: 'danger' });
+        return false;
+      }
+    }
     setModified(true);
     if (usesRemoteMap) {
       setMap(adjusted);
@@ -632,6 +671,10 @@ function Rehearsal() {
 
   async function openEditor() {
     if (!mapReadyForPlayback || preparing) return;
+    if (sectionPractice) {
+      void navigate('/editor?practice=sections');
+      return;
+    }
     if (usesRemoteMap) {
       void navigate('/editor/' + encodeURIComponent(map.repertoireItemId));
       return;
@@ -747,6 +790,41 @@ function Rehearsal() {
       queueMicrotask(() => (meterTriggerRef.current ?? headingRef.current)?.focus());
     }
   }, []);
+
+  function openMeterSettings() {
+    setSectionTab(sectionPractice);
+    setMeterError(undefined);
+    setEditingId(currentSection.id);
+    handleMeterDialogOpenChange(true);
+  }
+
+  function editSectionPractice() {
+    const practiceDraft = createDefaultTempoMap();
+    const { timeSignature, beatUnit, bpm } = currentSection;
+    practiceDraft.sections[0] = {
+      ...practiceDraft.sections[0]!,
+      timeSignature,
+      beatUnit,
+      bpm,
+      accentPattern: Array.from(
+        { length: meterBeatCount(currentSection) },
+        (_, index) => currentSection.accentPattern?.[index] ?? (index ? 1 : 2),
+      ),
+    };
+    void navigate('/editor?practice=sections', { state: { practiceDraft } });
+  }
+
+  function leaveSectionPractice() {
+    try {
+      saveSectionPractice(map, map.revision, false);
+      handleMeterDialogOpenChange(false);
+      setStartMeasure('1');
+      setTempoMapLoadState({ status: 'local-loading' });
+      setTempoMapLoadAttempt((attempt) => attempt + 1);
+    } catch (error) {
+      setMeterError(storageErrorMessage(error));
+    }
+  }
 
   const toggleMobileFocus = () => {
     resetTapMeasurement();
@@ -1230,11 +1308,13 @@ function Rehearsal() {
         ) : null}
         {meterError && !meterDialogOpen && !bpmDialogOpen ? <p role="alert">{meterError}</p> : null}
         <p>
-          {usesRemoteMap
-            ? '프로젝트 원본은 유지됩니다. 변경은 이번 연습에만 적용됩니다.'
-            : original
-              ? '조절한 값은 연습 사본에 저장됩니다. 악보에 연결된 원본은 바뀌지 않습니다.'
-              : '개인 맵을 이 기기에 저장합니다.'}
+          {sectionPractice
+            ? '구간 연습은 개인 맵과 별도로 이 기기에 저장됩니다.'
+            : usesRemoteMap
+              ? '프로젝트 원본은 유지됩니다. 변경은 이번 연습에만 적용됩니다.'
+              : original
+                ? '조절한 값은 연습 사본에 저장됩니다. 악보에 연결된 원본은 바뀌지 않습니다.'
+                : '개인 맵을 이 기기에 저장합니다.'}
         </p>
         <div className="cluster">
           {sourceMap && !modified ? (
@@ -1359,7 +1439,7 @@ function Rehearsal() {
             {!workspaceStage ? <span className="eyebrow">Local performance</span> : null}
             <div className="cluster">
               <Music2 size={16} aria-hidden />
-              <strong>개인 연습</strong>
+              <strong>{sectionPractice ? '구간 연습' : '개인 연습'}</strong>
               <StatusBadge>{currentSection.label?.trim() || '구간'}</StatusBadge>
             </div>
           </div>
@@ -1577,11 +1657,7 @@ function Rehearsal() {
               aria-label={`현재 ${displayedSection.timeSignature.num}/${displayedSection.timeSignature.denom}박자, 눌러서 선택`}
               aria-haspopup="dialog"
               disabled={controlsLocked}
-              onClick={() => {
-                setMeterError(undefined);
-                setEditingId(currentSection.id);
-                handleMeterDialogOpenChange(true);
-              }}
+              onClick={openMeterSettings}
             >
               <span>
                 {displayedSection.timeSignature.num}/{displayedSection.timeSignature.denom}
@@ -1591,9 +1667,23 @@ function Rehearsal() {
             <div>
               <span>{unitLabel} BPM</span>
               <span aria-hidden>·</span>
-              <strong>
-                {displayedSection.timeSignature.num}/{displayedSection.timeSignature.denom}
-              </strong>
+              {fullscreen ? (
+                <strong>
+                  {displayedSection.timeSignature.num}/{displayedSection.timeSignature.denom}
+                </strong>
+              ) : (
+                <button
+                  type="button"
+                  ref={meterTriggerRef}
+                  className="meter-dialog-trigger"
+                  aria-haspopup="dialog"
+                  aria-label={`현재 ${meterOf(displayedSection)}박자, 눌러서 선택`}
+                  disabled={controlsLocked}
+                  onClick={openMeterSettings}
+                >
+                  <strong>{meterOf(displayedSection)}</strong>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1816,32 +1906,105 @@ function Rehearsal() {
         </form>
       </Modal>
 
+      {sectionPractice && metronome.playing && !fullscreen && !mobileFocus && (
+        <MetronomePerformance map={map} title="구간 연습" player={metronome} onStop={cancelStart} />
+      )}
       <Modal open={meterDialogOpen} onOpenChange={handleMeterDialogOpenChange} title="박자 선택">
-        <p>
-          {sectionHeading(targetSection)} · {NOTE_VALUE_LABELS[targetSection.beatUnit]} 기준
-        </p>
-        {meterError ? <p role="alert">{meterError}</p> : null}
-        <div className="meter-options">
-          {meterOptions(targetSection).map((meter) => (
-            <Button
-              key={meter}
-              aria-label={`${meter}박자`}
-              aria-pressed={
-                meter === `${targetSection.timeSignature.num}/${targetSection.timeSignature.denom}`
-              }
-              variant={
-                meter === `${targetSection.timeSignature.num}/${targetSection.timeSignature.denom}`
-                  ? 'primary'
-                  : 'secondary'
-              }
-              disabled={controlsLocked}
-              onClick={() => {
-                if (setMeter(meter, targetSection)) handleMeterDialogOpenChange(false);
-              }}
-            >
-              {meter}
-            </Button>
-          ))}
+        {!usesRemoteMap && !requestedLocalMapId && (
+          <div className="meter-tabs" role="tablist" aria-label="박자 설정">
+            {['기본', '구간별'].map((label, index) => (
+              <Button
+                key={label}
+                role="tab"
+                id={'meter-tab-' + index}
+                aria-controls="meter-settings-panel"
+                variant={sectionTab === Boolean(index) ? 'primary' : 'secondary'}
+                aria-selected={sectionTab === Boolean(index)}
+                tabIndex={sectionTab === Boolean(index) ? 0 : -1}
+                onClick={() => setSectionTab(Boolean(index))}
+                onKeyDown={(event) => {
+                  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                  event.preventDefault();
+                  const next =
+                    event.key === 'Home' ? false : event.key === 'End' ? true : !sectionTab;
+                  setSectionTab(next);
+                  document.getElementById('meter-tab-' + Number(next))?.focus();
+                }}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+        )}
+        <div
+          id="meter-settings-panel"
+          role={!usesRemoteMap && !requestedLocalMapId ? 'tabpanel' : undefined}
+          aria-labelledby={
+            !usesRemoteMap && !requestedLocalMapId ? 'meter-tab-' + Number(sectionTab) : undefined
+          }
+        >
+          {meterError ? <p role="alert">{meterError}</p> : null}
+          {sectionTab ? (
+            <div className="stack">
+              <p>
+                새 맵과 같은 편집기에서 마디별 박자와 BPM을 정하세요. 곡과 별도로 이 기기에
+                저장합니다.
+              </p>
+              {sectionPractice && (
+                <p>
+                  총 {map.totalMeasures}마디 · 구간 {map.sections.length}개
+                </p>
+              )}
+              <Button
+                variant="primary"
+                onClick={editSectionPractice}
+                disabled={preparing || metronome.playing || !mapReadyForPlayback}
+              >
+                구간 설정
+              </Button>
+            </div>
+          ) : sectionPractice ? (
+            <div className="stack">
+              <p>기본으로 돌아가도 설정한 구간은 이 기기에 남습니다.</p>
+              <Button
+                variant="primary"
+                onClick={leaveSectionPractice}
+                disabled={preparing || metronome.playing}
+              >
+                기본으로 돌아가기
+              </Button>
+            </div>
+          ) : (
+            <>
+              <p>
+                {sectionHeading(targetSection)} · {NOTE_VALUE_LABELS[targetSection.beatUnit]} 기준
+              </p>
+              <div className="meter-options">
+                {meterOptions(targetSection).map((meter) => (
+                  <Button
+                    key={meter}
+                    aria-label={`${meter}박자`}
+                    aria-pressed={
+                      meter ===
+                      `${targetSection.timeSignature.num}/${targetSection.timeSignature.denom}`
+                    }
+                    variant={
+                      meter ===
+                      `${targetSection.timeSignature.num}/${targetSection.timeSignature.denom}`
+                        ? 'primary'
+                        : 'secondary'
+                    }
+                    disabled={controlsLocked}
+                    onClick={() => {
+                      if (setMeter(meter, targetSection)) handleMeterDialogOpenChange(false);
+                    }}
+                  >
+                    {meter}
+                  </Button>
+                ))}
+              </div>
+            </>
+          )}
         </div>
       </Modal>
 

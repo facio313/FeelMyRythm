@@ -29,11 +29,15 @@ struct Meter: Codable, Equatable {
 
 struct TapTempo {
     private var taps: [Double] = []
+    private(set) var count = 0
+    var lastTap: Double? { taps.last }
+
     mutating func tap(_ now: Double) -> Int? {
         if let last = taps.last {
             if now - last < 0.15 { return nil }
-            if now - last > 3.1 { taps.removeAll() }
+            if now - last > 3.1 { self = TapTempo() }
         }
+        count += 1
         taps.append(now)
         if taps.count > 7 { taps.removeFirst() }
         guard taps.count > 1, let first = taps.first else { return nil }
@@ -104,6 +108,7 @@ struct Pulse: Equatable {
     let measure: Int
     let index: Int
     let count: Int
+    let signature: String
     let kind: Int
     let bpm: Double
     let pass: Int
@@ -136,7 +141,7 @@ struct PlayPlan {
                     let position = Double(bar * meter.beats + index) + Double(sub) / Double(meter.division)
                     let kind = intro ? 4 : sub == 0 ? meter.accents[index] : 3
                     events.append(Pulse(time: position * seconds, measure: 1, index: index,
-                                        count: meter.beats, kind: kind, bpm: Double(meter.bpm), pass: 1))
+                                        count: meter.beats, signature: meter.signature, kind: kind, bpm: Double(meter.bpm), pass: 1))
                 }
             }
         }
@@ -196,13 +201,15 @@ enum ScoreClock {
         var events: [Pulse] = []
         events.reserveCapacity(output.events.count)
         for row in output.events {
-            guard row.count == 7, row.allSatisfy({ $0.isFinite && abs($0) < 1e9 }),
+            guard row.count == 9, row.allSatisfy({ $0.isFinite && abs($0) < 1e9 }),
+                  row[7] > 0, row[8] > 0,
                   row[0] >= 0, row[0] < output.duration, row[3] > 0, row[5] > 0,
                   row[0] / speed >= (events.last?.time ?? -1) + 0.012 else {
                 throw RehearsalError("클릭 간격이 너무 짧거나 잘못된 박자입니다. 연습 속도를 낮춰 보세요.")
             }
             events.append(Pulse(time: row[0] / speed, measure: Int(row[1]), index: Int(row[2]),
-                                count: Int(row[3]), kind: Int(row[4]), bpm: row[5] * speed, pass: Int(row[6])))
+                                count: Int(row[3]), signature: "\(Int(row[7]))/\(Int(row[8]))",
+                                kind: Int(row[4]), bpm: row[5] * speed, pass: Int(row[6])))
         }
         return PlayPlan(pulses: events, duration: output.duration / speed, total: output.total, cycle: nil)
     }

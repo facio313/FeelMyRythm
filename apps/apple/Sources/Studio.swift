@@ -32,6 +32,7 @@ final class Studio: ObservableObject {
                 message = "전송 중인 자료가 있습니다. 저장 결과를 확인한 뒤 이동하세요."
                 return
             }
+            if destination == .click { returnToSongs = false }
             destination = newValue
         }
     }
@@ -54,8 +55,9 @@ final class Studio: ObservableObject {
     let store: LibraryStore
     let output = ClickOutput()
     let power = PracticePower()
-    private var taps = TapTempo()
+    @Published private(set) var tapTempo = TapTempo()
     private var request = UUID()
+    private var returnToSongs = false
     private var writable = true
 
     var piece: Piece? { library.pieces.first { $0.id == library.selected } }
@@ -63,6 +65,10 @@ final class Studio: ObservableObject {
     var meter: Meter { library.meter }
     var mode: ColorScheme? { library.theme == 0 ? nil : library.theme == 1 ? .dark : .light }
     var locked: Bool { memberPlayback || sharing }
+    var activePattern: MetronomePattern? { library.pattern?.enabled == true ? library.pattern : nil }
+    var canEditTempo: Bool {
+        space == .click && activePattern == nil && !locked && !preparing && playing?.plan.repeats != false
+    }
     var showPiece: Bool { piece != nil && space != .click && space != .tuner }
     var elapsedSeconds: Int { noteSeconds + max(0, Int(runningSince.map { -$0.timeIntervalSinceNow } ?? 0)) }
 
@@ -103,8 +109,29 @@ final class Studio: ObservableObject {
         if adjust { playing = output.adjust(live) }
     }
 
-    func tap() {
-        if let bpm = taps.tap(mediaTime()) { updateMeter { $0.bpm = bpm } }
+    func resetTaps() {
+        if tapTempo.count > 0 { tapTempo = TapTempo() }
+    }
+
+    func applyPattern(_ draft: MetronomePattern?) async throws {
+        if let draft {
+            try await Task.detached {
+                _ = try ScoreClock.compile(draft.piece.json(), countIn: draft.countIn > 0)
+            }.value
+        }
+        guard space == .click, !locked, !preparing, playing == nil else {
+            throw RehearsalError("재생을 멈춘 뒤 구간 설정을 적용하세요.")
+        }
+        guard save({ shelf in
+            if let draft { shelf.pattern = draft }
+            shelf.pattern?.enabled = draft != nil
+        }) else { throw RehearsalError(message ?? "박자 설정을 저장할 수 없습니다.") }
+        resetTaps()
+    }
+
+    func tap(at time: Double = mediaTime()) {
+        guard canEditTempo else { return }
+        if let bpm = tapTempo.tap(time) { updateMeter { $0.bpm = bpm } }
     }
 
     func volume(_ value: Double) {
@@ -202,14 +229,20 @@ final class Studio: ObservableObject {
     func toggle() {
         guard !locked else { space = .band; return }
         if playing != nil || preparing { stop(); return }
-        guard showPiece, let piece else {
+        if space == .click, let pattern = activePattern {
+            prepare(pattern.piece, from: 1, loop: nil, intro: pattern.countIn > 0, factor: 1)
+        } else if showPiece, let piece {
+            prepare(piece, from: start, loop: looping ? range : nil, intro: countIn, factor: Double(speed) / 100)
+        } else {
             play(.continuous(meter), title: "자유 연습")
-            return
         }
+    }
+
+    private func prepare(_ piece: Piece, from: Int, loop: PracticeRange?, intro: Bool, factor: Double) {
+        let fromSongs = space == .songs
         let token = UUID()
         request = token
         preparing = true
-        let from = start, loop = looping ? range : nil, intro = countIn, factor = Double(speed) / 100
         Task {
             do {
                 let plan = try await Task.detached {
@@ -217,6 +250,10 @@ final class Studio: ObservableObject {
                 }.value
                 guard request == token else { return }
                 play(plan, title: piece.title)
+                if fromSongs && space == .songs && playing != nil {
+                    returnToSongs = true
+                    space = .click
+                }
             } catch {
                 if request == token { preparing = false; message = error.localizedDescription }
             }
@@ -225,6 +262,7 @@ final class Studio: ObservableObject {
 
     func play(_ plan: PlayPlan, title: String, anchor: Double? = nil, ended: ((String?) -> Void)? = nil) {
         request = UUID()
+        returnToSongs = false
         tuner.stop()
         preparing = false
         do {
@@ -251,6 +289,7 @@ final class Studio: ObservableObject {
         playing = nil
         output.stop()
         power.set(false)
+        if returnToSongs { space = .songs }
     }
 
     func pauseNotes() {

@@ -1,9 +1,14 @@
+import { assertPlayableTempoMap } from '@feelmyrythm/core';
 import { Button, Field, Modal } from '@feelmyrythm/ui';
-import { useState } from 'react';
+import { Play } from 'lucide-react';
+import { useEffectEvent, useLayoutEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { localDb, type LocalTempoMap } from '../lib/localDb';
 import { useAsync } from '../lib/useAsync';
 import { localPracticeCopy } from '../lib/tempoRehearsal';
+import { createDefaultTempoMap } from '../lib/defaultTempoMap';
+import { useMetronome } from '../lib/useMetronome';
+import { MetronomePerformance } from './MetronomePerformance';
 
 function title(map: LocalTempoMap) {
   return map.name?.trim() || map.sections[0]?.label?.trim() || '이름 없는 맵';
@@ -30,6 +35,49 @@ export function LocalTempoMaps({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [request, setRequest] = useState<{ map: LocalTempoMap; withCountIn: boolean }>();
+  const [idle] = useState(() => createDefaultTempoMap());
+  const [preparing, setPreparing] = useState(false);
+  const player = useMetronome(request?.map ?? idle, 'score');
+  function play(map: LocalTempoMap) {
+    setError('');
+    try {
+      assertPlayableTempoMap(map);
+    } catch {
+      setError('재생할 수 없는 맵입니다. 편집기에서 마디와 구간을 확인해 주세요.');
+      return;
+    }
+    let withCountIn = true;
+    try {
+      withCountIn = localStorage.getItem('fmr.countInEnabled') !== 'false';
+    } catch {
+      setNotice('예비박 설정을 읽지 못해 곡 설정을 사용합니다.');
+    }
+    setPreparing(true);
+    setRequest({ map, withCountIn });
+  }
+  const start = useEffectEvent((withCountIn: boolean) => player.start(1, 1, withCountIn));
+  // Start after the selected timeline is bound, still within the user's click.
+  useLayoutEffect(() => {
+    if (!request) return;
+    let cancelled = false;
+    void start(request.withCountIn)
+      .catch((reason: unknown) => {
+        if (!cancelled)
+          setError(reason instanceof Error ? reason.message : '오디오를 시작하지 못했습니다.');
+      })
+      .finally(() => {
+        if (!cancelled) setPreparing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [request]);
+  function stop() {
+    player.stop();
+    setRequest(undefined);
+    setPreparing(false);
+  }
   const library = useAsync(() => localDb.listLocalTempoLibrary(), []);
   const rows = library.data?.filter(({ map, linked }) =>
     [title(map), map.id, ...linked]
@@ -114,7 +162,16 @@ export function LocalTempoMaps({
           새 맵 만들기
         </Button>
       </div>
-      {error && <p role="alert">{error}</p>}
+      {request && player.playing && (
+        <MetronomePerformance
+          map={request.map}
+          title={title(request.map)}
+          player={player}
+          onStop={stop}
+        />
+      )}
+      {preparing && !player.playing && <Button onClick={stop}>재생 준비 취소</Button>}
+      {(error || player.playbackError) && <p role="alert">{error || player.playbackError}</p>}
       {notice && <p role="status">{notice}</p>}
       {library.loading && <p role="status">저장한 템포맵을 불러오는 중…</p>}
       {library.error && <p role="alert">목록을 열지 못했습니다. {library.error.message}</p>}
@@ -171,6 +228,9 @@ export function LocalTempoMaps({
               </div>
             ) : (
               <div className="cluster">
+                <Button variant="primary" disabled={busy || preparing} onClick={() => play(map)}>
+                  <Play size={16} aria-hidden /> 재생
+                </Button>
                 <Button
                   disabled={busy}
                   onClick={() => open('/editor/' + encodeURIComponent(map.id) + '?source=local')}

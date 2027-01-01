@@ -30,7 +30,7 @@ struct PracticeCommands: Commands {
             Button(studio.playing == nil ? "재생" : "정지") { studio.toggle() }
                 .keyboardShortcut(.return, modifiers: .command)
             Button("탭 템포") { studio.tap() }.keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(studio.space != .click || studio.locked)
+                .disabled(!studio.canEditTempo)
             Divider()
             ForEach(Array(Space.allCases.enumerated()), id: \.element.id) { n, item in
                 Button(item.rawValue) { studio.space = item }

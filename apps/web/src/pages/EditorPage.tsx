@@ -51,6 +51,7 @@ import {
 import {
   useBeforeUnload,
   useBlocker,
+  useLocation,
   useNavigate,
   useParams,
   useSearchParams,
@@ -73,6 +74,7 @@ import { PageHeader } from '../components/PageHeader';
 import { ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { createDefaultTempoMap } from '../lib/defaultTempoMap';
+import { readSectionPractice, saveSectionPractice } from '../lib/sectionPractice';
 import { downloadBlob, fileSaveError } from '../lib/download';
 import { localDb } from '../lib/localDb';
 import {
@@ -1207,7 +1209,13 @@ export function EditorPage() {
   const { user } = useAuth();
   const { tempoMapId } = useParams();
   const [query] = useSearchParams();
-  return <EditorWorkspace key={JSON.stringify([user?.id, tempoMapId, query.get('source')])} />;
+  const practice = !tempoMapId && query.get('practice') === 'sections';
+  return (
+    <EditorWorkspace
+      key={JSON.stringify([user?.id, tempoMapId, query.get('source'), practice])}
+      practice={practice}
+    />
+  );
 }
 
 interface TemporaryTempoDraft {
@@ -1215,13 +1223,15 @@ interface TemporaryTempoDraft {
   base: TempoMap;
 }
 
-function EditorWorkspace() {
+function EditorWorkspace({ practice }: { practice: boolean }) {
   const { tempoMapId } = useParams();
   const { user, client } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const localSource = searchParams.get('source') === 'local';
-  const scoreId = searchParams.get('score');
+  const location = useLocation();
+  const seed: unknown = practice ? location.state : undefined;
+  const localSource = practice || searchParams.get('source') === 'local';
+  const scoreId = practice ? null : searchParams.get('score');
   const recoveryKey =
     user && !localSource && tempoMapId
       ? 'fmr.tempoDraft.v1.' + JSON.stringify([user.id, tempoMapId])
@@ -1243,7 +1253,9 @@ function EditorWorkspace() {
   const [selectedId, setSelectedId] = useState(map.sections[0]?.id ?? '');
   const [zoom, setZoom] = useState(1);
   const [tableMode, setTableMode] = useState(false);
-  const [libraryOpen, setLibraryOpen] = useState(() => searchParams.get('library') === '1');
+  const [libraryOpen, setLibraryOpen] = useState(
+    () => !practice && searchParams.get('library') === '1',
+  );
   const [historyOpen, setHistoryOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitMeasure, setSplitMeasure] = useState('2');
@@ -1395,8 +1407,14 @@ function EditorWorkspace() {
 
       try {
         if (!tempoMapId) {
-          const next = createDefaultTempoMap();
+          const saved = practice ? readSectionPractice()?.map : undefined;
+          let next = saved ?? createDefaultTempoMap();
+          if (practice && !saved && seed && typeof seed === 'object' && 'practiceDraft' in seed) {
+            assertValidTempoMap(seed.practiceDraft);
+            if (seed.practiceDraft.repertoireItemId === 'local') next = seed.practiceDraft;
+          }
           if (cancelled) return;
+          storedMap.current = saved;
           setMap(next);
           setSelectedId(next.sections[0]?.id ?? '');
           setServerSnapshot(undefined);
@@ -1550,6 +1568,8 @@ function EditorWorkspace() {
     fetchProjectAccess,
     fetchServerMap,
     localSource,
+    practice,
+    seed,
     reloadKey,
     recoveryKey,
     remoteCacheScope,
@@ -1754,7 +1774,13 @@ function EditorWorkspace() {
     }
     if (pendingOperation.current || shortenTo !== undefined || lengthText !== undefined)
       return false;
-    if (!isDirty && !rebasedPending && storedMap.current && storedMap.current.revision > 0) {
+    if (
+      !practice &&
+      !isDirty &&
+      !rebasedPending &&
+      storedMap.current &&
+      storedMap.current.revision > 0
+    ) {
       notify({ title: '저장할 변경이 없습니다.', tone: 'info' });
       return true;
     }
@@ -1772,6 +1798,15 @@ function EditorWorkspace() {
     const draft = map;
     let recentUpdateFailed = false;
     try {
+      if (practice) {
+        const saved = saveSectionPractice(draft, storedMap.current?.revision ?? null);
+        storedMap.current = saved;
+        setMap(saved);
+        setSavedFingerprint(fingerprint(saved));
+        if (blocker.state === 'unblocked') setNewMapPath('/');
+        notify({ title: '구간 연습을 적용했습니다.', tone: 'success' });
+        return true;
+      }
       if (isRemote) {
         const prepared = draft;
         const response = await client.put<ServerTempoMap>(
@@ -2082,7 +2117,13 @@ function EditorWorkspace() {
     setSaveConflict(undefined);
     if (blocker.state === 'blocked') blocker.reset();
   };
-  const saveLabel = rebasedPending ? '재기준 초안 저장' : isSaving ? '저장 중…' : '저장';
+  const saveLabel = practice
+    ? '적용'
+    : rebasedPending
+      ? '재기준 초안 저장'
+      : isSaving
+        ? '저장 중…'
+        : '저장';
   const editorActions =
     loadState === 'ready' ? (
       <>
@@ -2098,7 +2139,7 @@ function EditorWorkspace() {
             if (file) void importJson({ file });
           }}
         />
-        {!isRemote && (
+        {!isRemote && !practice && (
           <Button
             disabled={isSaving || isImporting}
             onClick={() => setLibraryOpen(true)}
@@ -2127,12 +2168,18 @@ function EditorWorkspace() {
         >
           <Save size={17} aria-hidden /> {saveLabel}
         </Button>
-        <Button
-          onClick={() => void navigate(playbackPath)}
-          disabled={needsFirstSave || isSaving || isImporting}
-        >
-          <Play size={17} aria-hidden /> 메트로놈에서 열기
-        </Button>
+        {practice ? (
+          <Button onClick={() => void navigate('/')} disabled={isSaving || isImporting}>
+            메트로놈으로 돌아가기
+          </Button>
+        ) : (
+          <Button
+            onClick={() => void navigate(playbackPath)}
+            disabled={needsFirstSave || isSaving || isImporting}
+          >
+            <Play size={17} aria-hidden /> 메트로놈에서 열기
+          </Button>
+        )}
         {isRemote && !isOfflineReadOnly && serverSnapshot && serverSnapshot.revision > 0 ? (
           <Button
             onClick={() => setHistoryOpen(true)}
@@ -2162,8 +2209,12 @@ function EditorWorkspace() {
       )}
       <PageHeader
         eyebrow="Tempo map"
-        title="템포맵 편집기"
-        description="마디별 박자와 템포, 페르마타와 쉼표, 반복 진행을 연주 순서로 설계합니다."
+        title={practice ? '구간 연습' : '템포맵 편집기'}
+        description={
+          practice
+            ? '구간을 나누고 각 구간의 박자와 BPM을 정하세요. 적용하면 곡과 별도로 이 기기에 저장됩니다.'
+            : '마디별 박자와 템포, 페르마타와 쉼표, 반복 진행을 연주 순서로 설계합니다.'
+        }
         actions={editorActions}
       />
 
@@ -2175,7 +2226,9 @@ function EditorWorkspace() {
       {loadState === 'error' ? (
         <Card className="error-panel" role="alert">
           <strong>템포맵을 불러오지 못했습니다.</strong>
-          {localSource && <Button onClick={() => setLibraryOpen(true)}>개인 맵 목록</Button>}
+          {localSource && !practice && (
+            <Button onClick={() => setLibraryOpen(true)}>개인 맵 목록</Button>
+          )}
           <p>{loadError}</p>
           {legacyRevision && tempoMapId && remoteRole !== 'member' ? (
             <>
@@ -2310,16 +2363,18 @@ function EditorWorkspace() {
               <header>
                 <div>
                   <span className="eyebrow">Whole score</span>
-                  <h2>곡 전체 설정</h2>
+                  <h2>{practice ? '연습 전체 설정' : '곡 전체 설정'}</h2>
                 </div>
                 <div className="cluster">
                   <StatusBadge tone={isDirty ? 'warning' : 'success'}>
                     {isDirty ? '저장 안 됨' : needsFirstSave ? '새 초안' : '저장됨'}
                   </StatusBadge>
                   <span className="revision-label">
-                    {needsFirstSave
-                      ? '저장한 뒤 메트로놈에서 열 수 있습니다.'
-                      : 'revision ' + map.revision}
+                    {practice
+                      ? '구간을 나눌 마디에서 박자와 BPM을 바꿀 수 있습니다.'
+                      : needsFirstSave
+                        ? '저장한 뒤 메트로놈에서 열 수 있습니다.'
+                        : 'revision ' + map.revision}
                   </span>
                 </div>
               </header>
@@ -3234,9 +3289,11 @@ function EditorWorkspace() {
                   ? `${isRemote ? '서버' : '기기'} revision ${map.revision}에 재기준했습니다. 검토 후 명시적으로 저장하세요.`
                   : isDirty
                     ? '저장되지 않은 변경이 있습니다.'
-                    : needsFirstSave
-                      ? '처음 저장하면 재생할 수 있습니다.'
-                      : `revision ${map.revision} 저장됨`}
+                    : practice
+                      ? '적용하면 메트로놈으로 돌아갑니다.'
+                      : needsFirstSave
+                        ? '처음 저장하면 재생할 수 있습니다.'
+                        : `revision ${map.revision} 저장됨`}
               </span>
               <Button
                 variant="primary"

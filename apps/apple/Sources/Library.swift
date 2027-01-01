@@ -47,6 +47,22 @@ struct Part: Codable, Identifiable, Equatable {
     }
 }
 
+// The standalone metronome's sections never become a song or change the selected score.
+struct MetronomePattern: Codable, Equatable {
+    var enabled = true
+    var sections: [SectionDraft]
+    var countIn: Int
+
+    init(meter: Meter) {
+        sections = [SectionDraft(meter: meter)]
+        countIn = meter.countIn
+    }
+
+    var piece: Piece {
+        Piece(title: "구간 연습", sections: sections, countMeasures: max(1, countIn))
+    }
+}
+
 struct Library: Codable {
     var version = 1
     var pieces: [Piece] = []
@@ -54,6 +70,7 @@ struct Library: Codable {
     var parts: [Part] = []
     var notes: [PracticeNote] = []
     var meter = Meter()
+    var pattern: MetronomePattern?
     var selected: UUID?
     var lastPart: UUID?
     var volume = 0.65
@@ -68,11 +85,13 @@ struct Library: Codable {
     }
 
     func validate() throws {
+        func validSections(_ sections: [SectionDraft]) -> Bool {
+            !sections.isEmpty && sections.allSatisfy { $0.meter.isValid && (1...999).contains($0.measures) }
+        }
         guard version == 1, meter.isValid, (0...1).contains(volume), (415...466).contains(reference),
               presets.allSatisfy({ $0.meter.isValid }),
-              pieces.allSatisfy({ piece in
-                  !piece.sections.isEmpty && piece.sections.allSatisfy { $0.meter.isValid && (1...999).contains($0.measures) }
-              }),
+              pieces.allSatisfy({ validSections($0.sections) }),
+              pattern.map({ (0...2).contains($0.countIn) && validSections($0.sections) }) ?? true,
               parts.allSatisfy({ $0.pages > 0 && (0..<$0.pages).contains($0.page) }) else {
             throw RehearsalError("보관함 형식을 확인할 수 없어 기존 자료를 보호했습니다.")
         }

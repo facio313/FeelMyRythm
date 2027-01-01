@@ -15,35 +15,49 @@ export function compile(json: string, start: number, loopJSON: string, countIn: 
   const timeline = expandTimeline(map, practiceLoop ? { practiceLoop } : {});
   const anchor = practiceLoop ? 0 : seekPoint(timeline, start);
   const intro = countIn ? buildCountIn(map, anchor, timeline) : [];
+  // A written 6/8 may have two dotted-quarter clicks. Keep both quantities.
   const meters = new Map(
-    map.sections.map((section) => [section.id, Math.round(beatsPerMeasure(section))]),
+    map.sections.map((section) => [
+      section.id,
+      { ...section.timeSignature, count: Math.round(beatsPerMeasure(section)) },
+    ]),
   );
   const events: number[][] = [];
   const origin = intro[0]?.timeSec ?? anchor;
   const entries = timeline.entries.filter((entry) => entry.startTimeSec >= anchor);
-  function cue(time: number, index: number, entry: (typeof entries)[number]) {
+  function emit(
+    entry: (typeof entries)[number],
+    time: number,
+    index: number,
+    kind: number,
+    bpm: number,
+  ) {
+    const meter = required(meters.get(entry.sectionId));
     events.push([
       time - origin,
       entry.measureNumber,
       index,
-      required(meters.get(entry.sectionId)),
-      4,
-      required(entry.beats[0]?.bpm),
+      meter.count,
+      kind,
+      bpm,
       entry.pass,
+      meter.num,
+      meter.denom,
     ]);
+  }
+  function cue(time: number, index: number, entry: (typeof entries)[number]) {
+    emit(entry, time, index, 4, required(entry.beats[0]?.bpm));
   }
   for (const beat of intro) cue(beat.timeSec, beat.beatIndex, required(entries[0]));
   entries.forEach((entry, i) => {
     for (const beat of entry.beats) {
-      events.push([
-        beat.timeSec - origin,
-        entry.measureNumber,
+      emit(
+        entry,
+        beat.timeSec,
         beat.beatIndex,
-        required(meters.get(entry.sectionId)),
         beat.isSubdivision ? 3 : beat.accent,
         required(beat.bpm),
-        entry.pass,
-      ]);
+      );
     }
     for (const beat of entry.resumeCountIn ?? [])
       cue(beat.timeSec, beat.beatIndex, required(entries[i + 1]));
