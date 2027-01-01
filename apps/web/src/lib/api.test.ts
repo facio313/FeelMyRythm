@@ -150,6 +150,9 @@ describe('ApiClient', () => {
     expect(
       fetchMock.mock.calls.filter(([input]) => requestUrl(input).endsWith('/auth/refresh')),
     ).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.filter(([input]) => requestUrl(input).endsWith('/slow')),
+    ).toHaveLength(2);
     expect(writeTokens).toHaveBeenCalledOnce();
     expect(readTokens()).toEqual(newTokens);
   });
@@ -197,11 +200,62 @@ describe('ApiClient', () => {
       replaceTokens(replacementTokens);
       releaseRefresh?.(refreshResponse());
 
-      await expect(request).resolves.toEqual({ account: 'replacement' });
+      await expect(request).rejects.toThrow('Authentication session changed');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(readTokens()).toEqual(replacementTokens);
       expect(writeTokens).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    { status: 200, after: 'logout', next: null },
+    { status: 401, after: 'logout', next: null },
+    { status: 200, after: 'account switch', next: newTokens },
+    { status: 401, after: 'account switch', next: newTokens },
+  ])(
+    'discards an old mutation response ($status) without replay after $after',
+    async ({ status, next }) => {
+      let finish!: (value: Response) => void;
+      const response = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockReturnValueOnce(response)
+        .mockResolvedValue(jsonResponse({ id: 'wrong' }));
+      vi.stubGlobal('fetch', fetchMock);
+      const { client, replaceTokens, readTokens, writeTokens } = createClient();
+      const request = client.post('/groups', { name: 'first account' });
+      replaceTokens(next);
+      finish(jsonResponse({ id: 'stale' }, status));
+      await expect(request).rejects.toThrow('Authentication session changed');
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(readTokens()).toBe(next);
+      expect(writeTokens).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows value copies of the same tokens through a rotation and blob download', async () => {
+    let tokens = oldTokens;
+    const client = new ApiClient(
+      () => ({ ...tokens }),
+      (next) => {
+        if (next) tokens = { ...next };
+      },
+    );
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({}, 401))
+      .mockResolvedValueOnce(jsonResponse(newTokens))
+      .mockResolvedValueOnce(new Response('score'));
+    vi.stubGlobal('fetch', fetchMock);
+    const file = await client.getBlob('/score', 'application/pdf', new AbortController().signal);
+    expect(file.size).toBe(5);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('Authorization')).toBe(
+      'Bearer access-new',
+    );
+  });
 
   it('clears tokens when refresh fails', async () => {
     const fetchMock = vi
@@ -298,5 +352,79 @@ describe('ApiClient', () => {
     const { client } = createClient();
 
     await expect(client.delete('/practice/logs/log-1')).resolves.toBeUndefined();
+  });
+});
+
+describe('read deadlines and snapshot eligibility', () => {
+  it.each(['Failed to fetch', '연결이 끊겼습니다', ''])(
+    'marks a transport failure with message %j',
+    async (message) => {
+      const { isNetworkFailure } = await import('./requestTransport');
+      const { client } = createClient();
+      const reason = new TypeError(message);
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(reason));
+      expect(isNetworkFailure(reason)).toBe(false);
+      await expect(client.get('/groups')).rejects.toBe(reason);
+      expect(isNetworkFailure(reason)).toBe(true);
+    },
+  );
+
+  it('rejects stalled and cancelled reads without opening a snapshot or accepting late responses', async () => {
+    const { isNetworkFailure, ReadTimeoutError } = await import('./requestTransport');
+    vi.useFakeTimers();
+    try {
+      const { client } = createClient();
+      let resolveLate: ((response: Response) => void) | undefined;
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveLate = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(jsonResponse({ version: 2 }))
+        .mockImplementationOnce(() => new Promise(() => {}));
+      vi.stubGlobal('fetch', fetchMock);
+      const onHeaders = vi.fn();
+      const timedOut = client
+        .request('/groups', {}, { onHeaders })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(await timedOut).toBeInstanceOf(ReadTimeoutError);
+      expect(isNetworkFailure(await timedOut)).toBe(false);
+      expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      await expect(client.get('/groups')).resolves.toEqual({ version: 2 });
+      resolveLate?.(jsonResponse({ version: 1 }));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onHeaders).not.toHaveBeenCalled();
+      const cancelled = new AbortController();
+      const pending = client.get('/groups', cancelled.signal).catch((error: unknown) => error);
+      cancelled.abort();
+      expect(await pending).toMatchObject({ name: 'AbortError' });
+      expect(isNetworkFailure(await pending)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps response decoding and permission failures distinct from connection loss', async () => {
+    const { isNetworkFailure } = await import('./requestTransport');
+    const { client } = createClient();
+    const bodyError = new TypeError('Failed to fetch');
+    const response = jsonResponse({});
+    vi.spyOn(response, 'json').mockRejectedValueOnce(bodyError);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(response)
+        .mockResolvedValueOnce(jsonResponse({ detail: 'denied' }, 403)),
+    );
+    await expect(client.get('/groups')).rejects.toBe(bodyError);
+    expect(isNetworkFailure(bodyError)).toBe(false);
+    const forbidden = await client.get('/groups').catch((error: unknown) => error);
+    expect(forbidden).toMatchObject({ status: 403 });
+    expect(isNetworkFailure(forbidden)).toBe(false);
   });
 });

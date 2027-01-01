@@ -33,6 +33,17 @@ def upgrade() -> None:
         versions.name, sa.Column("with_beat_clicks", sa.Boolean, nullable=False, server_default=sa.true())
     )
     db = op.get_bind()
+    if db.dialect.name == "postgresql":
+        # The revision commits before decoding any historical file. env.py
+        # resumes from this cursor even if a process exits after the commit.
+        op.create_table(
+            "fmr_part_name_backfill",
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("after_source", sa.String(36), nullable=False),
+            sa.Column("after_version", sa.String(36), nullable=False),
+        )
+        op.execute(sa.text("INSERT INTO fmr_part_name_backfill VALUES (1, '', '')"))
+        return
     # Only immutable sources referenced by the version in this database are eligible.
     # Stream a single compressed source at a time, even when many versions share one file.
     source_query = sa.select(sources).execution_options(yield_per=1)
@@ -58,5 +69,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute(sa.text("DROP TABLE IF EXISTS fmr_part_name_backfill"))
     op.drop_column("shared_practice_versions", "with_beat_clicks")
     op.drop_column("shared_practice_versions", "selected_part_names")

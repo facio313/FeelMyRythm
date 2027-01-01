@@ -61,5 +61,9 @@ export function createPlatformStorage({
 export const platformStorage = createPlatformStorage({
   native: Capacitor.isNativePlatform(),
   plugin: SecureStorage,
-  ...(typeof window === 'undefined' ? {} : { webStorage: window.localStorage }),
+  webStorage: {
+    getItem: (key) => window.localStorage.getItem(key),
+    setItem: (key, value) => window.localStorage.setItem(key, value),
+    removeItem: (key) => window.localStorage.removeItem(key),
+  },
 });

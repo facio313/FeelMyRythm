@@ -1,4 +1,61 @@
-import { expect, test } from '@playwright/test';
+import { setScoreTools } from './score-tools';
+import { expect, test, type Page, type Locator } from '@playwright/test';
+
+async function mapVisibleSystem(page: Page, surface: Locator) {
+  await surface.evaluate((node) => node.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  const positions = await surface.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    const left = box.x + box.width * 0.12,
+      right = box.x + box.width * 0.88,
+      top = box.y + box.height * 0.15,
+      bottom = box.y + box.height * 0.42;
+    const hits = [
+      { x: left, y: top },
+      { x: right, y: bottom },
+      { x: (left + right) / 2, y: (top + bottom) / 2 },
+    ].map((p) => node.contains(document.elementFromPoint(p.x, p.y)));
+    return { left, right, top, bottom, hits };
+  });
+  await test.info().attach('mapping-targets', {
+    body: JSON.stringify(positions),
+    contentType: 'application/json',
+  });
+  expect(
+    positions.hits,
+    'The system corners and divider must hit the visible score at ' + JSON.stringify(positions),
+  ).toEqual([true, true, true]);
+  const { left, right, top, bottom } = positions;
+  await page.mouse.move(left, top);
+  await page.mouse.down();
+  await page.mouse.move(right, bottom, { steps: 4 });
+  await page.mouse.up();
+  await page.mouse.click((left + right) / 2, (top + bottom) / 2);
+  await setScoreTools(page, true);
+  await page.getByRole('button', { name: '시스템 완료' }).click();
+  await expect(page.getByText('2마디 매핑됨')).toBeVisible();
+}
+
+async function expectToolFocus(button: Locator) {
+  await button.focus();
+  await expect(button).toBeFocused();
+  await expect
+    .poll(() =>
+      button.evaluate((node) => {
+        const box = node.getBoundingClientRect();
+        const toolbar = node.closest('.score-toolbar')?.getBoundingClientRect();
+        const ring = 3;
+        return (
+          !!toolbar &&
+          box.top - ring >= Math.max(toolbar.top, 0) &&
+          box.bottom + ring <= Math.min(toolbar.bottom, innerHeight) &&
+          [box.top + 1, box.bottom - 1].every((y) =>
+            node.contains(document.elementFromPoint(box.left + box.width / 2, y)),
+          )
+        );
+      }),
+    )
+    .toBe(true);
+}
 
 const scoreSvg = `
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
@@ -37,7 +94,9 @@ test('shows a recoverable error when a PDF cannot be rendered', async ({ page })
     buffer: Buffer.from('not-a-pdf'),
   });
 
-  await expect(page.getByRole('alert')).toContainText('PDF 페이지를 표시하지 못했습니다.');
+  await expect(page.locator('.score-render-error[role="alert"]')).toContainText(
+    'PDF 페이지를 표시하지 못했습니다.',
+  );
   await expect(page.getByRole('button', { name: '다시 시도' })).toBeVisible();
 });
 
@@ -48,6 +107,11 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
   let attempts = 0;
   let retryPolls = 0;
   let savedBody: Record<string, unknown> | undefined;
+  let saveCount = 0;
+  let finishWrite!: () => void;
+  const writing = new Promise<void>((resolve) => {
+    finishWrite = resolve;
+  });
   const regions = [
     { page: 1, measureNumber: 1, rect: { x: 0.1, y: 0.2, w: 0.35, h: 0.12 } },
     { page: 1, measureNumber: 2, rect: { x: 0.5, y: 0.2, w: 0.35, h: 0.12 } },
@@ -170,6 +234,10 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
       await route.fulfill({ json: score });
       return;
     }
+    if (request.method() === 'GET' && path === `/scores/${remoteScoreId}/settings`) {
+      await route.fulfill({ json: { score, measureMap: null, omrEnabled: true } });
+      return;
+    }
     if (request.method() === 'GET' && path === `/scores/${remoteScoreId}/download`) {
       await route.fulfill({
         json: {
@@ -219,11 +287,11 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
         return;
       }
       retryPolls++;
-      if (retryPolls === 1) {
+      if (retryPolls <= 2) {
         await route.fulfill({ status: 503, json: { detail: 'temporary interruption' } });
         return;
       }
-      if (retryPolls === 2) {
+      if (retryPolls === 3) {
         await route.fulfill({ json: { ...job, status: 'running' } });
         return;
       }
@@ -233,6 +301,8 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
     }
     if (request.method() === 'PUT' && path === `/scores/${remoteScoreId}/measure-map`) {
       savedBody = request.postDataJSON() as Record<string, unknown>;
+      saveCount++;
+      await writing;
       await route.fulfill({
         json: {
           id: 'saved-omr-map',
@@ -252,6 +322,11 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
   );
 
   await page.goto(`/feelmyrythm/repertoire/${remoteRepertoireId}/scores/${remoteScoreId}`);
+  const openTools = async () => {
+    await expect(page.locator('.score-page-surface')).toBeVisible();
+    await setScoreTools(page, true);
+  };
+  await openTools();
   await expect(page.getByText('Audiveris OMR 초안')).toBeVisible();
   await expect(page.getByText('공동 필기 실시간 연결됨')).toBeVisible();
   await page.evaluate(
@@ -312,24 +387,55 @@ test('previews a persistent Audiveris draft and saves it with its pinned map rev
     });
   }, remoteRepertoireId);
   await expect(page.getByText('실시간 포르테')).toHaveCount(0);
-  await page.getByRole('button', { name: 'OMR 초안 생성' }).click();
+  const requestDraft = page.getByRole('button', { name: 'OMR 초안 생성' });
+  await expectToolFocus(requestDraft);
+  await requestDraft.click();
   await expect(page.getByText('악보 분석 중…')).toBeVisible();
+  await expect(page.getByText(/마지막 확인 .*요청 후 \d+초/)).toBeVisible();
   await page.reload();
+  await openTools();
   await expect(page.getByText(/제한 시간 안에 악보 인식을 마치지 못했습니다/)).toBeVisible();
+  const compact = await page.getByRole('button', { name: '악보 도구', exact: true }).isVisible();
   await page.getByRole('button', { name: '마디 직접 지정' }).click();
-  await expect(page.getByRole('button', { name: '마디 매핑' })).toBeFocused();
+  if (compact) {
+    await expect(page.locator('.score-page-surface')).toBeFocused();
+    await openTools();
+  } else await expect(page.getByRole('button', { name: '마디 매핑' })).toBeFocused();
   await expect(page.getByText('한 시스템(단) 전체를 드래그하세요.')).toBeVisible();
   await page.getByRole('button', { name: '그룹 반주 열기' }).click();
   await expect(page.getByRole('button', { name: '반주 파일 선택' })).toBeVisible();
   expect(attempts).toBe(1);
   expect(savedBody).toBeUndefined();
+  if (compact) await page.getByRole('button', { name: '인식 결과로 돌아가기' }).click();
   await page.getByRole('button', { name: '다시 분석', exact: true }).click();
-  await page.getByRole('button', { name: '상태 다시 확인', exact: true }).click();
+  const retryDraft = page.getByRole('button', { name: '상태 다시 확인', exact: true });
+  await expectToolFocus(retryDraft);
+  await retryDraft.click();
+  // The next 503 should recover unattended, on the same job ID.
   await expect(page.getByText('2개 마디 영역을 인식했습니다.')).toBeVisible();
+  expect(retryPolls).toBe(4);
+  const applyDraft = page.getByRole('button', { name: '초안을 마디 맵으로 저장' });
+  await expect(applyDraft).toBeDisabled();
   await page.getByRole('button', { name: '초안 영역 미리보기' }).click();
   await expect(page.locator('.measure-region--omr-draft')).toHaveCount(2);
-  await page.getByRole('button', { name: '초안을 마디 맵으로 저장' }).click();
+  await page.locator('.score-page-surface').press('ArrowRight');
+  await expect(page.getByText(/인식 초안 · 1쪽 · 악보 2마디/)).toBeVisible();
+  await page.getByRole('button', { name: '인식 결과로 돌아가기' }).click();
+  await expect(applyDraft).toBeDisabled();
+  await page.getByRole('checkbox', { name: /원본과 초안 위치/ }).check();
+  await applyDraft.click();
+  try {
+    await expect.poll(() => saveCount).toBe(1);
+    await expect(
+      page.locator('.omr-draft-result').getByRole('button', { name: '저장 중…' }),
+    ).toBeDisabled();
+    await expect(page.getByRole('button', { name: '다시 분석', exact: true })).toBeDisabled();
+  } finally {
+    finishWrite();
+  }
   await expect(page.getByText(/2마디 매핑됨/)).toBeVisible();
+  await expect(page.getByText(/현재 마디 맵 r1에 초안과 같은 영역이 적용/)).toBeVisible();
+  expect(saveCount).toBe(1);
   expect(savedBody).toMatchObject({ expectedRevision: 0, regions });
   await expect(page.getByRole('button', { name: '초안을 마디 맵으로 저장' })).toBeDisabled();
   expect(attempts).toBe(2);
@@ -350,24 +456,16 @@ test('maps a score, preserves canonical measure across parts, and persists pract
   const scoreId = scoreUrl.match(/\/scores\/([^?]+)/)?.[1];
   expect(scoreId).toBeTruthy();
 
+  await setScoreTools(page, true);
   await page.getByRole('button', { name: '마디 매핑' }).click();
   const stage = page.locator('.score-page-surface');
-  const stageBox = await stage.boundingBox();
-  expect(stageBox).not.toBeNull();
-  const left = stageBox!.x + stageBox!.width * 0.12;
-  const right = stageBox!.x + stageBox!.width * 0.88;
-  const top = stageBox!.y + stageBox!.height * 0.15;
-  const bottom = stageBox!.y + stageBox!.height * 0.42;
-  await page.mouse.move(left, top);
-  await page.mouse.down();
-  await page.mouse.move(right, bottom);
-  await page.mouse.up();
-  await page.mouse.click((left + right) / 2, (top + bottom) / 2);
-  await page.getByRole('button', { name: '시스템 완료' }).click();
-  await expect(page.getByText('2마디 매핑됨')).toBeVisible();
+  await setScoreTools(page, false);
+  await mapVisibleSystem(page, stage);
 
+  await setScoreTools(page, true);
   await page.getByRole('button', { name: '펜', exact: true }).click();
-  await page.getByLabel('프로젝트 공유').check();
+  await expect(page.getByLabel('프로젝트 공유')).toHaveCount(0);
+  await expect(page.getByText('이 기기에서 나만 보는 필기입니다.')).toBeVisible();
   const drawPenStroke = async (verticalRatio: number) => {
     await stage.scrollIntoViewIfNeeded();
     const currentBox = await stage.boundingBox();
@@ -390,13 +488,14 @@ test('maps a score, preserves canonical measure across parts, and persists pract
     await page.mouse.move(x + 96, y + 24, { steps: 8 });
     await page.mouse.up();
   };
+  await setScoreTools(page, false);
   await drawPenStroke(0.25);
-  await expect(page.locator('.annotation-pen--project')).toHaveCount(1);
+  await expect(page.locator('.annotation-pen--private')).toHaveCount(1);
 
   await drawPenStroke(0.4);
-  await expect(page.locator('.annotation-pen--project')).toHaveCount(2);
+  await expect(page.locator('.annotation-pen--private')).toHaveCount(2);
   const penStyle = await page
-    .locator('.annotation-pen--project')
+    .locator('.annotation-pen--private')
     .first()
     .evaluate((stroke) => {
       const style = getComputedStyle(stroke);
@@ -406,38 +505,48 @@ test('maps a score, preserves canonical measure across parts, and persists pract
   expect(penStyle.vectorEffect).toBe('non-scaling-stroke');
   await page.screenshot({ path: testInfo.outputPath('score-editing-two-pen-strokes.png') });
   page.once('dialog', (dialog) => void dialog.accept());
+  await setScoreTools(page, true);
   await page.getByRole('button', { name: '필기 삭제: 펜 스트로크' }).first().click();
-  await expect(page.locator('.annotation-pen--project')).toHaveCount(1);
+  await expect(page.locator('.annotation-pen--private')).toHaveCount(1);
 
   await page.getByText('악보 정보 · 번호 보정').click();
   await page.getByLabel('악보 종류').selectOption('part');
-  await page.getByLabel('악기').fill('Violin 1');
+  await page.getByLabel('악기', { exact: true }).fill('Violin 1');
   await page.getByLabel('공통 마디 번호 오프셋').fill('10');
   await page.getByRole('button', { name: '정보 저장' }).click();
   await expect(page.getByRole('tab', { name: 'Violin 1' })).toBeVisible();
 
   await page.getByRole('button', { name: '보기', exact: true }).click();
-  const firstMeasureButton = page.getByRole('button', { name: '11마디' });
+  await setScoreTools(page, false);
+  const firstMeasureButton = page.getByRole('button', { name: '11마디', exact: true });
   await firstMeasureButton.focus();
   await page.keyboard.press('Enter');
   await expect(page.getByLabel('현재 마디')).toHaveValue('11');
 
+  await setScoreTools(page, true);
   await page.getByRole('button', { name: '텍스트', exact: true }).click();
   await page.getByLabel('필기 내용').fill('shared bowing');
   await page.getByRole('button', { name: '현재 마디 중앙에 추가' }).click();
   await expect(page.locator('.annotation-text')).toContainText('shared bowing');
-  await page.getByRole('button', { name: '12마디' }).click();
+  await setScoreTools(page, false);
+  await page.getByRole('button', { name: '12마디', exact: true }).click();
+  await setScoreTools(page, true);
   await page.getByLabel('필기 내용').fill('second phrase');
   await page.getByRole('button', { name: '현재 마디 중앙에 추가' }).click();
   await expect(page.locator('.annotation-text')).toHaveCount(2);
-  await page.getByRole('button', { name: '11마디' }).click();
+  await setScoreTools(page, false);
+  await page.getByRole('button', { name: '11마디', exact: true }).click();
 
+  await page.getByText(/가져오기 설정/).click();
+  await page.getByLabel('가져올 곡').selectOption({ label: 'violin.svg와 같은 곡' });
+  await expect(page.getByLabel('가져올 파일의 종류')).toHaveValue('part');
+  await page.getByLabel('가져올 파일의 악기').fill('Cello I');
   await page.getByLabel('가져올 악보 파일').setInputFiles({
     name: 'cello.svg',
     mimeType: 'image/svg+xml',
     buffer: Buffer.from(scoreSvg),
   });
-  await expect(page.getByRole('tab', { name: 'cello.svg' })).toHaveAttribute(
+  await expect(page.getByRole('tab', { name: 'Cello I', exact: true })).toHaveAttribute(
     'aria-selected',
     'true',
   );
@@ -450,25 +559,18 @@ test('maps a score, preserves canonical measure across parts, and persists pract
     )
     .toBe(true);
   await expect(secondScoreImage).toHaveAttribute('draggable', 'false');
+  await setScoreTools(page, true);
   await page.getByRole('button', { name: '마디 매핑' }).click();
   const secondStage = page.locator('.score-page-surface');
-  const secondBox = await secondStage.boundingBox();
-  expect(secondBox).not.toBeNull();
-  const secondLeft = secondBox!.x + secondBox!.width * 0.12;
-  const secondRight = secondBox!.x + secondBox!.width * 0.88;
-  const secondTop = secondBox!.y + secondBox!.height * 0.15;
-  const secondBottom = secondBox!.y + secondBox!.height * 0.42;
-  await page.mouse.move(secondLeft, secondTop);
-  await page.mouse.down();
-  await page.mouse.move(secondRight, secondBottom);
-  await page.mouse.up();
-  await page.mouse.click((secondLeft + secondRight) / 2, (secondTop + secondBottom) / 2);
-  await page.getByRole('button', { name: '시스템 완료' }).click();
+  await setScoreTools(page, false);
+  await mapVisibleSystem(page, secondStage);
   await page.getByText('악보 정보 · 번호 보정').click();
-  await page.getByLabel('악기').fill('Cello');
+  await expect(page.getByLabel('악기', { exact: true })).toHaveValue('Cello I');
+  await page.getByLabel('악기', { exact: true }).fill('Cello');
   await page.getByLabel('공통 마디 번호 오프셋').fill('10');
   await page.getByRole('button', { name: '정보 저장' }).click();
   await page.getByRole('button', { name: '보기', exact: true }).click();
+  await setScoreTools(page, false);
   const transferredAnnotations = page.locator('.annotation-transferred');
   await expect(transferredAnnotations).toHaveCount(2);
   await expect(transferredAnnotations.filter({ hasText: 'shared bowing' })).toHaveCount(1);
@@ -545,7 +647,7 @@ test('maps a score, preserves canonical measure across parts, and persists pract
   await page.goto(`${scoreUrl}?measure=11`);
   await expect(page.getByText('11마디 연습 메모')).toBeVisible();
   await expect(page.getByText('crescendo', { exact: true })).toBeVisible();
-  await expect(page.locator('.annotation-pen--project')).toHaveCount(1);
+  await expect(page.locator('.annotation-pen--private')).toHaveCount(1);
   await expect(page.getByRole('button', { name: '이 마디부터 재생' })).toBeEnabled();
 
   for (const viewport of [

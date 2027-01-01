@@ -1,5 +1,6 @@
 import {
-  assertValidTempoMap,
+  assertPlayableTempoMap,
+  validateEditableTempoMap,
   type JumpDirective,
   type MeasureExpression,
   type TempoMap,
@@ -24,13 +25,16 @@ export const NOTE_VALUE_LABELS: Record<TempoSection['beatUnit'], string> = {
 };
 
 export function tempoMapFromServer(response: ServerTempoMap, repertoireItemId: string): TempoMap {
+  if (!response?.data || typeof response.data !== 'object') {
+    throw new Error('서버 응답에 템포맵이 없습니다. 다시 시도하세요.');
+  }
   const candidate: unknown = {
     ...response.data,
     id: response.data.id || response.id,
     repertoireItemId,
     revision: response.revision,
   };
-  assertValidTempoMap(candidate);
+  assertPlayableTempoMap(candidate);
   return candidate;
 }
 
@@ -102,4 +106,14 @@ export function tempoMapRevisionRows(map: TempoMap): Map<string, string> {
   }
   map.jumps.forEach((jump, index) => rows.set(`반복·이동 ${index + 1}`, jumpText(jump)));
   return rows;
+}
+
+export function assertWritableTempoMap(input: unknown): asserts input is TempoMap {
+  assertPlayableTempoMap(input);
+  const result = validateEditableTempoMap(input);
+  if (!result.valid)
+    throw new Error(
+      '편집 지원 범위를 확인하세요. ' +
+        result.issues.map((i) => i.path + ' ' + i.message).join(' '),
+    );
 }

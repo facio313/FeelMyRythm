@@ -26,11 +26,17 @@ import {
 } from 'react-router-dom';
 import { cn, Modal } from '@feelmyrythm/ui';
 import { nativeBridge } from '@feelmyrythm/mobile';
+import { StoragePressureNotice } from './StoragePressureNotice';
 import { useAuth } from '../lib/auth';
 import { managedLocalSsoModeEnabled, portfolioSsoEnabled } from '../lib/runtimeMode';
 import { applyTheme, readStoredTheme, type AppTheme } from '../lib/theme';
 import { TemporaryOperationsNotice } from './TemporaryOperationsNotice';
 import { RouteHeadingReadyContext } from './PageHeader';
+import {
+  restoreRouteScroll,
+  trackKeyboardViewport,
+  trackRemoteNavigation,
+} from '../lib/shellViewport';
 
 const navigation = [
   { to: '/', label: '메트로놈', icon: Tally4, end: true },
@@ -39,16 +45,18 @@ const navigation = [
   { to: '/scores', label: '악보', icon: BookOpen },
   { to: '/practice', label: '연습', icon: ListMusic },
   { to: '/tuner', label: '튜너', icon: Gauge },
+  { to: '/calibration', label: '출력 보정', icon: AudioLines },
   { to: '/dashboard', label: '프로젝트', icon: LayoutDashboard },
 ];
 
-const mobilePrimary = navigation.filter(({ to }) =>
-  ['/', '/scores', '/session', '/practice'].includes(to),
+const mobilePrimary = ['/', '/scores', '/session', '/practice'].flatMap(
+  (path) => navigation.find((item) => item.to === path) ?? [],
 );
 
 const mobileMore = [
-  ...navigation.filter(({ to }) => ['/editor', '/tuner', '/dashboard'].includes(to)),
-  { to: '/calibration', label: '출력 보정', icon: AudioLines },
+  ...navigation.filter(({ to }) =>
+    ['/editor', '/tuner', '/dashboard', '/calibration'].includes(to),
+  ),
   { to: '/settings', label: '설정', icon: Settings },
 ];
 
@@ -69,14 +77,20 @@ export function isNavigationPathActive(pathname: string, destination: string): b
   return pathname === destination || pathname.startsWith(`${destination}/`);
 }
 
-export function navigationDestination(destination: string, authenticated: boolean): string {
-  return destination === '/practice' && authenticated ? '/dashboard' : destination;
-}
-
-export function RouteLoadingFallback() {
+const waitingMessage = '화면을 준비하는 중…';
+export function RouteLoadingFallback({ onLoading }: { onLoading?: (busy: boolean) => void }) {
+  useLayoutEffect(() => {
+    onLoading?.(true);
+    return () => onLoading?.(false);
+  }, [onLoading]);
   return (
-    <div className="loading-panel" role="status" aria-live="polite" aria-busy="true">
-      화면을 준비하는 중…
+    <div
+      className="loading-panel"
+      {...(onLoading
+        ? { 'aria-hidden': true }
+        : { role: 'status', 'aria-live': 'polite' as const })}
+    >
+      {waitingMessage}
     </div>
   );
 }
@@ -96,7 +110,54 @@ export function AppShell() {
   const location = useLocation();
   const navigationType = useNavigationType();
   const { pathname } = location;
-  const [moreOpen, setMoreOpen] = useState(false);
+  const accountActive = Boolean(user && pathname === '/settings' && location.hash === '#account');
+  const accountDestination = user ? '/settings#account' : '/login';
+  const accountSelected = user ? accountActive : pathname === '/login';
+  const [routeLoading, setRouteLoading] = useState(false);
+  useEffect(trackKeyboardViewport, []);
+  useEffect(trackRemoteNavigation, []);
+  const [moreEntry, setMoreEntry] = useState<string | null>(null);
+  const moreOpen = moreEntry === location.key;
+  // Only a committed route change owns a new key. A cancelled blocker keeps the menu.
+  if (moreEntry !== null && !moreOpen) setMoreEntry(null);
+  const setMoreOpen = (open: boolean) => setMoreEntry(open ? location.key : null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!moreOpen || !window.matchMedia) return;
+    const wide = window.matchMedia('(min-width: 840px)');
+    let frame: number | undefined;
+    const closeMore = () => {
+      if (!wide.matches) return;
+      const active = document.activeElement;
+      const href = active?.closest('a')?.getAttribute('href');
+      const desktopLinks = document.querySelectorAll<HTMLElement>(
+        '.sidebar a,.topbar__actions a,.topbar__identity a',
+      );
+      const alternative = href
+        ? Array.from(desktopLinks).find((link) => link.getAttribute('href') === href)
+        : active?.closest('.mobile-more__theme')
+          ? document.querySelector<HTMLElement>('.topbar .app-theme-toggle')
+          : active?.closest('.mobile-more__operations,.temporary-operations')
+            ? document.querySelector<HTMLElement>('.topbar .temporary-operations-trigger')
+            : null;
+      setMoreEntry(null);
+      frame = window.requestAnimationFrame(() => {
+        const destination =
+          alternative ??
+          document.querySelector<HTMLElement>(
+            '.sidebar [aria-current="page"],.topbar__actions [aria-current="page"]',
+          ) ??
+          document.querySelector<HTMLElement>('.sidebar a');
+        if (destination?.isConnected) destination.focus();
+      });
+    };
+    wide.addEventListener?.('change', closeMore);
+    return () => {
+      wide.removeEventListener?.('change', closeMore);
+      if (frame !== undefined && !wide.matches) window.cancelAnimationFrame(frame);
+    };
+  }, [moreOpen]);
+  const calibrationState = /^\/session\/[^/]+$/.test(pathname) ? { returnTo: pathname } : undefined;
   const [theme, setTheme] = useState<AppTheme>(() => readStoredTheme());
   const themeToggleLabel = theme === 'dark' ? '라이트 테마로 전환' : '다크 테마로 전환';
   const operationsNoticeEnabled = managedLocalSsoModeEnabled();
@@ -115,12 +176,6 @@ export function AppShell() {
     pathname.startsWith('/login') ||
     mobileMore.some(({ to }) => isNavigationPathActive(pathname, to)) ||
     visibleLegalNavigation.some(({ to }) => isNavigationPathActive(pathname, to));
-
-  useEffect(() => {
-    const closeTransientNavigation = () => setMoreOpen(false);
-    window.addEventListener('popstate', closeTransientNavigation);
-    return () => window.removeEventListener('popstate', closeTransientNavigation);
-  }, []);
 
   useEffect(() => {
     const syncTheme = () => {
@@ -142,6 +197,16 @@ export function AppShell() {
     if (document.activeElement !== expected) return;
     const mainContent = document.getElementById('main-content');
     if (!mainContent) return;
+    const account = accountActive
+      ? mainContent.querySelector<HTMLElement>('#account')
+      : pathname === '/settings' && location.hash === '#offline'
+        ? mainContent.querySelector<HTMLElement>('#offline')
+        : null;
+    if (account) {
+      account.focus({ preventScroll: true });
+      account.scrollIntoView?.({ block: 'center' });
+      return;
+    }
     const heading = mainContent.querySelector<HTMLElement>('h1');
     if (heading) {
       if (!heading.hasAttribute('tabindex')) heading.tabIndex = -1;
@@ -151,7 +216,7 @@ export function AppShell() {
       mainContent.focus({ preventScroll: true });
       pendingFocusOriginRef.current = mainContent;
     }
-  }, []);
+  }, [accountActive, pathname, location.hash]);
 
   useLayoutEffect(() => {
     const mainContent = document.getElementById('main-content');
@@ -159,32 +224,36 @@ export function AppShell() {
     const previousLocationKey = activeLocationKeyRef.current;
     const isEntryChange = previousLocationKey !== null && previousLocationKey !== location.key;
     activeLocationKeyRef.current = location.key;
+    const active = document.activeElement;
+    // Moving between URL-backed parts is still navigation inside the same tablist.
+    // Only carry the previous entry forward when its selected tab retained focus.
+    const partSwitch =
+      isEntryChange &&
+      mainContent?.contains(active) &&
+      active?.matches('[role="tab"][aria-selected="true"][data-preserve-scroll]');
     const restored =
       navigationType === NavigationType.Pop && isEntryChange
         ? scrollPositions.get(location.key)
-        : undefined;
-    const active = document.activeElement;
+        : partSwitch
+          ? scrollPositions.get(previousLocationKey)
+          : undefined;
     const hasFocusedRouteControl =
       active !== mainContent &&
       active !== mainContent?.querySelector('h1') &&
       mainContent?.contains(active);
     pendingFocusOriginRef.current = restored || hasFocusedRouteControl ? null : active;
     let lastPosition = restored;
-    const rememberScroll = () => {
-      if (mainContent) lastPosition = { left: mainContent.scrollLeft, top: mainContent.scrollTop };
-    };
-    if (mainContent) {
-      mainContent.scrollTop = restored?.top ?? 0;
-      mainContent.scrollLeft = restored?.left ?? 0;
-      // A shorter destination can clamp the scroller before layout cleanup reads it.
-      mainContent.addEventListener('scroll', rememberScroll, { passive: true });
-    }
+    const stopTracking = mainContent
+      ? restoreRouteScroll(mainContent, restored, (position) => {
+          lastPosition = position;
+        })
+      : undefined;
     if (restored && !hasFocusedRouteControl) mainContent?.focus({ preventScroll: true });
     const frame = restored ? undefined : window.requestAnimationFrame(focusReadyRoute);
     return () => {
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       if (mainContent) {
-        mainContent.removeEventListener('scroll', rememberScroll);
+        stopTracking?.();
         scrollPositions.set(
           location.key,
           lastPosition ?? { left: mainContent.scrollLeft, top: mainContent.scrollTop },
@@ -195,7 +264,28 @@ export function AppShell() {
 
   return (
     <div className="app-shell">
-      <a className="skip-link" href="#main-content">
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(event) => {
+          if (
+            event.defaultPrevented ||
+            event.button !== 0 ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.shiftKey
+          ) {
+            return;
+          }
+          const main = document.getElementById('main-content');
+          if (!main) return;
+          // A fragment navigation may trigger a router POP and move focus back to the heading.
+          event.preventDefault();
+          pendingFocusOriginRef.current = null;
+          main.focus({ preventScroll: true });
+        }}
+      >
         본문으로 건너뛰기
       </a>
       <header className="topbar">
@@ -220,7 +310,7 @@ export function AppShell() {
           ) : null}
         </div>
         <nav className="topbar__actions" aria-label="계정과 화면 설정">
-          <TemporaryOperationsNotice enabled={operationsNoticeEnabled} />
+          <TemporaryOperationsNotice key={location.key} enabled={operationsNoticeEnabled} />
           <button
             type="button"
             className="icon-link app-theme-toggle"
@@ -230,13 +320,23 @@ export function AppShell() {
           >
             {theme === 'dark' ? <Sun size={20} aria-hidden /> : <Moon size={20} aria-hidden />}
           </button>
-          <NavLink className="icon-link" to="/settings" aria-label="설정">
+          <Link
+            className="icon-link"
+            to="/settings"
+            aria-label="설정"
+            aria-current={pathname === '/settings' && !accountActive ? 'page' : undefined}
+          >
             <Settings size={20} aria-hidden />
-          </NavLink>
-          <NavLink className="account-link" to={user ? '/dashboard' : '/login'}>
+          </Link>
+          <Link
+            className="account-link"
+            to={accountDestination}
+            aria-current={accountSelected ? 'page' : undefined}
+            title={user ? user.displayName + ' 계정' : '로그인'}
+          >
             <UserRound size={18} aria-hidden />
-            <span>{user?.displayName ?? '로그인'}</span>
-          </NavLink>
+            <span>{user ? user.displayName + ' 계정' : '로그인'}</span>
+          </Link>
         </nav>
       </header>
 
@@ -244,11 +344,11 @@ export function AppShell() {
         <nav aria-label="주요 메뉴">
           {navigation.map(({ to, label, icon: Icon }) => {
             const isActive = isNavigationPathActive(pathname, to);
-            const destination = navigationDestination(to, Boolean(user));
             return (
               <Link
                 key={to}
-                to={destination}
+                to={to}
+                state={to === '/calibration' ? calibrationState : undefined}
                 aria-current={isActive ? 'page' : undefined}
                 className={cn('nav-link', isActive && 'nav-link--active')}
               >
@@ -278,9 +378,13 @@ export function AppShell() {
         </nav>
       </aside>
 
-      <main id="main-content" className="app-content" tabIndex={-1}>
+      <div className="sr-only" role="status" aria-live="polite">
+        {routeLoading ? waitingMessage : null}
+      </div>
+      <main id="main-content" className="app-content" tabIndex={-1} aria-busy={routeLoading}>
+        <StoragePressureNotice key={location.key} />
         <RouteHeadingReadyContext value={focusReadyRoute}>
-          <Suspense fallback={<RouteLoadingFallback />}>
+          <Suspense fallback={<RouteLoadingFallback onLoading={setRouteLoading} />}>
             <RouteOutlet onReady={focusReadyRoute} />
           </Suspense>
         </RouteHeadingReadyContext>
@@ -289,11 +393,10 @@ export function AppShell() {
       <nav className="bottom-nav" aria-label="모바일 주요 메뉴">
         {mobilePrimary.map(({ to, label, icon: Icon }) => {
           const isActive = isNavigationPathActive(pathname, to);
-          const destination = navigationDestination(to, Boolean(user));
           return (
             <Link
               key={to}
-              to={destination}
+              to={to}
               aria-current={isActive ? 'page' : undefined}
               className={cn('bottom-nav__link', isActive && 'bottom-nav__link--active')}
               title={label}
@@ -307,6 +410,7 @@ export function AppShell() {
           type="button"
           className={cn('bottom-nav__link', moreActive && 'bottom-nav__link--active')}
           aria-haspopup="dialog"
+          ref={moreButton}
           aria-expanded={moreOpen}
           aria-current={moreActive ? 'page' : undefined}
           onClick={() => setMoreOpen(true)}
@@ -318,20 +422,24 @@ export function AppShell() {
 
       <Modal
         open={moreOpen}
+        returnFocusRef={moreButton}
+        initialFocus="title"
         onOpenChange={setMoreOpen}
         title="더보기"
         description="편집, 튜닝, 프로젝트 관리와 계정·화면 설정 메뉴입니다."
       >
         <nav className="mobile-more" aria-label="모바일 전체 메뉴">
+          {/* An explicit zero keeps links in the Tab order in WebKit's default keyboard mode. */}
           {mobileMore.map(({ to, label, icon: Icon }) => {
-            const isActive = isNavigationPathActive(pathname, to);
+            const isActive = !accountActive && isNavigationPathActive(pathname, to);
             return (
               <Link
                 key={to}
                 to={to}
+                tabIndex={0}
+                state={to === '/calibration' ? calibrationState : undefined}
                 aria-current={isActive ? 'page' : undefined}
                 className={cn('mobile-more__link', isActive && 'mobile-more__link--active')}
-                onClick={() => setMoreOpen(false)}
               >
                 <Icon size={22} aria-hidden />
                 <span>{label}</span>
@@ -347,20 +455,21 @@ export function AppShell() {
             {theme === 'dark' ? <Sun size={22} aria-hidden /> : <Moon size={22} aria-hidden />}
             <span>{themeToggleLabel}</span>
           </button>
-          <NavLink
-            to={user ? '/dashboard' : '/login'}
-            className="mobile-more__link"
-            onClick={() => setMoreOpen(false)}
+          <Link
+            to={accountDestination}
+            tabIndex={0}
+            aria-current={accountSelected ? 'page' : undefined}
+            className={cn('mobile-more__link', accountSelected && 'mobile-more__link--active')}
           >
             <UserRound size={22} aria-hidden />
             <span>{user ? `${user.displayName} 계정` : '로그인'}</span>
-          </NavLink>
+          </Link>
           {!nativeBridge.native ? (
             <a
               className="mobile-more__link mobile-more__portfolio"
+              tabIndex={0}
               href="https://bonifacio.work/"
               aria-label="← Bonifacio"
-              onClick={() => setMoreOpen(false)}
             >
               <ArrowLeft size={22} aria-hidden />
               <span>Bonifacio</span>
@@ -375,12 +484,7 @@ export function AppShell() {
             </div>
           ) : null}
           {visibleLegalNavigation.map(({ to, label }) => (
-            <NavLink
-              key={to}
-              to={to}
-              className="mobile-more__link"
-              onClick={() => setMoreOpen(false)}
-            >
+            <NavLink key={to} to={to} tabIndex={0} className="mobile-more__link">
               <ShieldCheck size={22} aria-hidden />
               <span>{label}</span>
             </NavLink>

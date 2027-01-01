@@ -1,13 +1,79 @@
 import gzip
 from typing import Any
+from uuid import UUID
 
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from app.models import PracticeAccompanimentSource, ScoreAccompaniment, SharedPracticeVersion
+from app.routers import practice_versions
 
 from .conftest import auth, tempo_map
 from .test_scores_logs_musicxml import _uploaded_score
+
+
+def test_distinguishes_version_insert_from_source_insert_conflicts(
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = auth(ensemble["owner"]["accessToken"])
+    piece = ensemble["repertoire"]["id"]
+    score = _uploaded_score(client, ensemble)["id"]
+    path = f"/api/scores/{score}/practice-versions"
+    assert client.put(
+        f"/api/repertoire/{piece}/tempomap",
+        headers=owner,
+        json={"expectedRevision": 0, "data": tempo_map(piece)},
+    ).is_success
+    payload = {
+        "name": "Take",
+        "tempoMapRevision": 1,
+        "startMeasure": 1,
+        "withCountIn": False,
+        "selectedPartIds": [],
+        "expectedMeasureMapRevision": 0,
+        "expectedMeasureMapId": None,
+    }
+    for patch, code in (
+        ({"tempoMapRevision": 2}, "practice_tempo_changed"),
+        ({"expectedMeasureMapRevision": 1}, "practice_mapping_changed"),
+        ({"approvedJobId": "old", "selectedPartIds": ["P1"]}, "practice_audio_changed"),
+    ):
+        result = client.post(path, headers=owner, json={**payload, **patch})
+        assert result.status_code == 409
+        assert result.json()["detail"]["code"] == code
+
+    saved = client.post(path, headers=owner, json=payload).json()
+    with monkeypatch.context() as replace:
+        replace.setattr(practice_versions, "uuid4", lambda: UUID(saved["id"]))
+        duplicate = client.post(path, headers=owner, json=payload)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "practice_version_conflict"
+
+    xml = gzip.compress(
+        b'<score-partwise><part-list><score-part id="P1"><part-name>Test</part-name>'
+        b'</score-part></part-list><part id="P1"/></score-partwise>'
+    )
+    assert isinstance(client.app, FastAPI)
+    with client.app.state.database.session_factory() as db:
+        db.add(ScoreAccompaniment(score_id=score, approved_job_id="current", approved_xml=xml))
+        db.add(PracticeAccompanimentSource(id="prior", score_id=score, job_id="prior", music_xml=xml))
+        db.commit()
+
+    def duplicate_source(_mapper: object, _conn: object, row: PracticeAccompanimentSource) -> None:
+        row.id = "prior"
+
+    accompaniment = {**payload, "approvedJobId": "current", "selectedPartIds": ["P1"]}
+    event.listen(PracticeAccompanimentSource, "before_insert", duplicate_source)
+    try:
+        source_conflict = client.post(path, headers=owner, json=accompaniment)
+    finally:
+        event.remove(PracticeAccompanimentSource, "before_insert", duplicate_source)
+    assert source_conflict.status_code == 409
+    assert source_conflict.json()["detail"]["code"] == "practice_source_changed"
+    assert client.get(path, headers=owner).json() == [saved]
+    assert client.post(path, headers=owner, json=accompaniment).status_code == 201
 
 
 def test_group_versions_pin_settings_and_approved_audio_until_explicit_withdrawal(
@@ -58,9 +124,17 @@ def test_group_versions_pin_settings_and_approved_audio_until_explicit_withdrawa
         )
         assert result.status_code == 204, result.text
 
-    draft("job-1", "<first/>")
+    first = (
+        '<score-partwise><part-list><score-part id="P2"><part-name>First</part-name>'
+        '</score-part></part-list><part id="P2"/></score-partwise>'
+    )
+    second = first.replace("First", "Second")
+    draft("job-1", first)
     assert client.post(versions, headers=leader, json=body).status_code == 409
     approve("job-1", None)
+    missing = client.post(versions, headers=leader, json={**body, "selectedPartIds": ["P9"]})
+    assert missing.status_code == 422
+    assert missing.json()["detail"]["code"] == "practice_missing_part"
     assert (
         client.post(
             versions, headers=leader, json={**body, "expectedMeasureMapId": old_map["id"]}
@@ -124,7 +198,7 @@ def test_group_versions_pin_settings_and_approved_audio_until_explicit_withdrawa
         headers=leader,
         json={"expectedRevision": 1, "regions": [], "measureNumberOffset": 0},
     ).is_success
-    draft("job-2", "<second/>")
+    draft("job-2", second)
     approve("job-2", "job-1")
     previous = client.get(old, headers=member).json()
     assert previous["name"] == "Second movement"
@@ -136,14 +210,14 @@ def test_group_versions_pin_settings_and_approved_audio_until_explicit_withdrawa
     )
     assert previous["selectedPartIds"] == ["P2"] and previous["accompaniment"] == {
         "jobId": "job-1",
-        "musicXml": "<first/>",
+        "musicXml": first,
     }
     new = client.post(
         versions, headers=leader, json={**body, "expectedMeasureMapRevision": 2, "approvedJobId": "job-2"}
     )
     assert new.status_code == 201
     latest = versions + "/" + new.json()["id"]
-    assert client.get(latest, headers=member).json()["accompaniment"]["musicXml"] == "<second/>"
+    assert client.get(latest, headers=member).json()["accompaniment"]["musicXml"] == second
     approve(None, "job-2")
     for path, job in [(old, "job-1"), (latest, "job-2")]:
         unavailable = client.get(path, headers=member).json()

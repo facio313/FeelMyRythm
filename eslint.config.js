@@ -10,6 +10,8 @@ export default tseslint.config(
       '**/coverage/**',
       '**/node_modules/**',
       'apps/server/**',
+      'apps/apple/Resources/ScoreClock.js',
+      'apps/apple/build/**',
       'packages/protocol/src/openapi.ts',
       'eslint.config.js',
       'vitest.workspace.ts',
@@ -56,7 +58,20 @@ export default tseslint.config(
     },
   },
   {
+    files: ['e2e/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        process: 'readonly',
+        console: 'readonly',
+        URL: 'readonly',
+        AbortSignal: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+      },
+    },
+  },
+  {
     ...tseslint.configs.disableTypeChecked,
-    files: ['apps/mobile/scripts/**/*.mjs', 'scripts/audio_quality/**/*.{js,mjs}'],
+    files: ['apps/mobile/scripts/**/*.mjs', 'scripts/audio_quality/**/*.{js,mjs}', 'e2e/**/*.mjs'],
   },
 );

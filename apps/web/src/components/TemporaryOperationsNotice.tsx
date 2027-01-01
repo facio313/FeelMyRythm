@@ -1,6 +1,6 @@
 import { Button, Modal, StatusBadge } from '@feelmyrythm/ui';
 import { Info } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { managedLocalSsoModeEnabled } from '../lib/runtimeMode';
 
 export const temporaryOperationsTasks = [
@@ -40,7 +40,7 @@ export const temporaryOperationsTasks = [
     tone: 'info',
     title: '모바일 HTTPS 연결 파일 검증',
     detail:
-      '서명 앱 출시 때만 AASA·assetlinks를 검증합니다. 현재 모바일 출시는 별도 중앙 SSO bridge 구현 전까지 보류합니다.',
+      '서명 앱 출시 때만 AASA·assetlinks를 검증합니다. 현재 모바일 출시는 중앙 로그인 연동과 서명 기기 시험이 끝날 때까지 보류합니다.',
   },
   {
     status: '활성화 시',
@@ -56,11 +56,13 @@ export function TemporaryOperationsNotice({
   enabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   if (!enabled) return null;
 
   return (
     <>
       <button
+        ref={trigger}
         type="button"
         className="icon-link temporary-operations-trigger"
         aria-label="현재 운영 구성 보기"
@@ -73,14 +75,16 @@ export function TemporaryOperationsNotice({
       </button>
       <Modal
         open={open}
+        initialFocus="title"
+        returnFocusRef={trigger}
         onOpenChange={setOpen}
         title="현재 운영 구성"
-        description="중앙 SSO와 서버 로컬 저장소를 사용하는 현재 구성과 필요한 시점에 선택할 운영 항목입니다."
+        description="중요한 악보 원본은 기기나 별도 저장소에도 보관하세요. 서버를 교체해도 파일을 유지하도록 구성했지만 장비 손상이나 삭제 후 모든 파일을 복구할 수 있다고 보장하지 않습니다."
       >
         <div className="temporary-operations">
-          <p role="status">
-            현재 구성으로 사용할 수 있습니다. 선택·권장 항목은 지금 사용을 막지 않으며 필요한 시점에
-            검토할 수 있습니다.
+          <p>
+            이 안내는 서비스의 저장 방식과 로그인 구성을 설명합니다. 실시간 장애 여부나 마지막 백업
+            시점은 여기에서 확인할 수 없습니다.
           </p>
           <ul className="temporary-operations__list">
             {temporaryOperationsTasks.map((task) => (

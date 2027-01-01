@@ -168,6 +168,30 @@ let tunerProcessorSequence = 0;
 /** Browser microphone adapter; AudioWorklet collects frames, YIN remains deterministic TS. */
 export class TunerEngine {
   onReading: ((reading: TunerReading | null) => void) | null = null;
+  onInputLost: ((reason: 'ended' | 'stalled' | 'processor') => void) | null = null;
+  private inputWatch?: ReturnType<typeof setTimeout> | undefined;
+  private readonly inputEnded = () => this.endInput('ended');
+  private readonly processorFailed = () => this.endInput('processor');
+  private readonly inputMuted = () => {
+    if (!this.running || this.inputPaused) return;
+    this.lastReading = null;
+    this.onReading?.(null);
+  };
+  private endInput(reason: 'ended' | 'stalled' | 'processor') {
+    if (!this.running) return;
+    this.stop();
+    this.onReading?.(null);
+    this.onInputLost?.(reason);
+  }
+  // AudioWorklet input can disappear without an ended event. Bound the
+  // lifetime of the last reading, independently of the pitch detector.
+  private watchInput() {
+    clearTimeout(this.inputWatch);
+    this.inputWatch = undefined;
+    if (this.running && !this.inputPaused) {
+      this.inputWatch = setTimeout(() => this.endInput('stalled'), 1500);
+    }
+  }
 
   private readonly windowSize: number;
   private readonly hopSize: number;
@@ -238,6 +262,7 @@ export class TunerEngine {
   setInputPaused(paused: boolean): void {
     if (this.inputPaused === paused) return;
     this.inputPaused = paused;
+    this.watchInput();
     for (const track of this.stream?.getTracks() ?? []) track.enabled = !paused;
     this.stabilizer.clear();
     this.candidate = null;
@@ -246,7 +271,11 @@ export class TunerEngine {
     this.onReading?.(null);
   }
 
-  processFrame(samples: Float32Array, sampleRate: number): TunerReading | null {
+  processFrame(
+    samples: Float32Array,
+    sampleRate: number,
+    timestampMs = currentTimestamp(),
+  ): TunerReading | null {
     if (this.inputPaused) return null;
     const detected = detectPitch(samples, sampleRate, this.detectionOptions);
     if (detected === null) {
@@ -268,7 +297,7 @@ export class TunerEngine {
       ...note,
       frequency: stabilizedFrequency,
       a4: this.a4,
-      timestampMs: currentTimestamp(),
+      timestampMs,
     };
     this.lastReading = reading;
     this.onReading?.(reading);
@@ -409,10 +438,31 @@ export class TunerEngine {
       });
       const silentGain = context.createGain();
       silentGain.gain.value = 0;
-      worklet.port.onmessage = (event: MessageEvent<Float32Array | ArrayBuffer>) => {
-        const frame =
-          event.data instanceof Float32Array ? event.data : new Float32Array(event.data);
-        this.processFrame(frame, analysisRate);
+      worklet.port.onmessage = (event: MessageEvent<{ frame: Float32Array; endFrame: number }>) => {
+        if (generation !== this.lifecycleGeneration) return;
+        try {
+          if (this.inputPaused) return;
+          if (stream.getTracks().some((track) => track.muted)) {
+            this.inputMuted();
+            return;
+          }
+          this.watchInput();
+          const { frame, endFrame } = event.data;
+          const ageMs = Math.max(0, (context.currentTime - endFrame / context.sampleRate) * 1000);
+          const freshnessMs = Math.max(150, (2000 * this.hopSize) / analysisRate);
+          if (!Number.isFinite(ageMs) || ageMs > freshnessMs) {
+            this.stabilizer.clear();
+            this.candidate = null;
+            this.lastReading = null;
+            this.consecutiveMisses = 0;
+            this.onReading?.(null);
+            return;
+          }
+          this.processFrame(frame, analysisRate, currentTimestamp() - ageMs);
+        } finally {
+          // A busy renderer can hold at most one frame. The next capture reads the newest ring.
+          worklet.port.postMessage('ready');
+        }
       };
       source.connect(worklet);
       worklet.connect(silentGain);
@@ -421,6 +471,16 @@ export class TunerEngine {
       this.worklet = worklet;
       this.silentGain = silentGain;
       this.running = true;
+      worklet.addEventListener?.('processorerror', this.processorFailed);
+      for (const track of stream.getTracks()) {
+        track.addEventListener?.('ended', this.inputEnded);
+        track.addEventListener?.('mute', this.inputMuted);
+      }
+      if (stream.getTracks().some((track) => track.readyState === 'ended')) {
+        this.endInput('ended');
+        return;
+      }
+      this.watchInput();
     } catch (error) {
       if (generation !== this.lifecycleGeneration) return;
       this.releaseResources();
@@ -440,6 +500,13 @@ export class TunerEngine {
   }
 
   private releaseResources(): void {
+    clearTimeout(this.inputWatch);
+    this.inputWatch = undefined;
+    for (const track of this.stream?.getTracks() ?? []) {
+      track.removeEventListener?.('ended', this.inputEnded);
+      track.removeEventListener?.('mute', this.inputMuted);
+    }
+    this.worklet?.removeEventListener?.('processorerror', this.processorFailed);
     disconnect(this.source);
     if (this.worklet) this.worklet.port.onmessage = null;
     disconnect(this.worklet);
@@ -515,6 +582,8 @@ function workletSource(
     class FrameCollector extends AudioWorkletProcessor {
       constructor() {
         super();
+        this.awaitingAck=false;
+        this.port.onmessage=()=>{ this.awaitingAck=false; };
         this.ring = new Float32Array(${windowSize});
         this.write = 0;
         this.filled = 0;
@@ -545,11 +614,12 @@ function workletSource(
           this.write = (this.write + 1) % this.ring.length;
           this.filled = Math.min(this.ring.length, this.filled + 1);
           this.since++;
-          if (this.filled === this.ring.length && this.since >= ${hopSize}) {
+          if (!this.awaitingAck && this.filled === this.ring.length && this.since >= ${hopSize}) {
             const frame = new Float32Array(this.ring.length);
             frame.set(this.ring.subarray(this.write));
             frame.set(this.ring.subarray(0, this.write), this.ring.length - this.write);
-            this.port.postMessage(frame, [frame.buffer]);
+            this.awaitingAck=true;
+            this.port.postMessage({frame,endFrame:currentFrame+i+1}, [frame.buffer]);
             this.since = 0;
           }
         }

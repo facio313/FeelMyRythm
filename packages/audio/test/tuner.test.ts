@@ -219,6 +219,95 @@ describe('YIN pitch detection', () => {
     expect(stopTrack).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['ended', 'stalled', 'processor'] as const)(
+    'releases input on %s but not during a requested reference tone pause',
+    async (reason) => {
+      const worklet = new EventTarget();
+      vi.stubGlobal(
+        'AudioWorkletNode',
+        class extends EventTarget {
+          connect = vi.fn();
+          disconnect = vi.fn();
+          port = { onmessage: null };
+          constructor() {
+            super();
+            worklet.addEventListener('processorerror', () =>
+              this.dispatchEvent(new Event('processorerror')),
+            );
+          }
+        },
+      );
+      vi.useFakeTimers();
+      try {
+        const audio = audioContextHarness(async () => undefined);
+        const track = Object.assign(new EventTarget(), { stop: vi.fn() });
+        const stream = { getTracks: () => [track] } as unknown as MediaStream;
+        const engine = new TunerEngine({
+          context: audio.context,
+          mediaDevices: { getUserMedia: async () => stream },
+        });
+        engine.onInputLost = vi.fn();
+        await engine.start();
+        engine.setInputPaused(true);
+        vi.advanceTimersByTime(3000);
+        expect(engine.isRunning).toBe(true);
+        engine.setInputPaused(false);
+        if (reason === 'ended') track.dispatchEvent(new Event('ended'));
+        else if (reason === 'processor') worklet.dispatchEvent(new Event('processorerror'));
+        else vi.advanceTimersByTime(1600);
+        expect(engine.isRunning).toBe(false);
+        expect(track.stop).toHaveBeenCalledOnce();
+        expect(engine.onInputLost).toHaveBeenCalledExactlyOnceWith(reason);
+        expect(engine.reading).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it.each([48_000, 96_000])(
+    'drops stale worklet messages and acknowledges only one input at %i Hz',
+    async (rate) => {
+      const feed: {
+        onmessage: ((event: { data: { frame: Float32Array; endFrame: number } }) => void) | null;
+        postMessage: ReturnType<typeof vi.fn>;
+      } = { onmessage: null, postMessage: vi.fn() };
+      vi.stubGlobal(
+        'AudioWorkletNode',
+        class {
+          readonly connect = vi.fn();
+          readonly disconnect = vi.fn();
+          readonly port = feed;
+        },
+      );
+      const audio = audioContextHarness(async () => undefined);
+      Object.defineProperties(audio.context, {
+        sampleRate: { value: rate },
+        currentTime: { value: 2 },
+      });
+      const { stream } = mediaStreamHarness();
+      const tuner = new TunerEngine({
+        context: audio.context,
+        mediaDevices: { getUserMedia: async () => stream },
+      });
+      const analyze = vi.spyOn(tuner, 'processFrame');
+      const publish = vi.fn();
+      tuner.onReading = publish;
+      await tuner.start();
+      const frame = sine(440);
+      feed.onmessage?.({ data: { frame, endFrame: rate } });
+      expect(publish).toHaveBeenLastCalledWith(null);
+      expect(analyze).not.toHaveBeenCalled();
+      expect(feed.postMessage).toHaveBeenCalledOnce();
+      const now = vi.spyOn(performance, 'now').mockReturnValue(3000);
+      feed.onmessage?.({ data: { frame, endFrame: rate * 1.95 } });
+      expect(analyze).toHaveBeenLastCalledWith(frame, 48000, 2950);
+      expect(feed.postMessage).toHaveBeenCalledTimes(2);
+      now.mockRestore();
+      tuner.stop();
+      expect(feed.onmessage).toBeNull();
+    },
+  );
+
   it('loads the identical built-in worklet offline when the blob module fails', async () => {
     vi.stubGlobal('navigator', { onLine: false });
     const load = vi

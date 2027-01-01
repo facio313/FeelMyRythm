@@ -32,6 +32,14 @@ def _drums(
     return f'<score-partwise>{setup}<part id="P1"><measure number="1">{measure}</measure></part></score-partwise>'.encode()
 
 
+def test_preserves_repeated_kit_and_attacks_before_a_kit_change() -> None:
+    same = '<sound><midi-instrument id="kit"><midi-unpitched>39</midi-unpitched></midi-instrument></sound>'
+    unsupported = '<sound><midi-instrument id="kit"><midi-bank>9</midi-bank></midi-instrument></sound>'
+    for raw in (_drums("39", remap=same), _drums("39", note=HIT + unsupported + HIT)):
+        result = pack_companion_file(bytearray(raw), "drums.xml", "source")
+        assert published_source("source", result).music_xml.encode() == raw
+
+
 def test_all_gm_keys_match_the_shared_browser_expectation() -> None:
     fixture = Path(__file__).parent / "fixtures" / "musicxml" / "basic-gm-drum-keys.json"
     expected = set(json.loads(fixture.read_text()))

@@ -1,15 +1,20 @@
 import { Button } from '@feelmyrythm/ui';
 import { useMemo, useRef, useState } from 'react';
-import { loadOmrPitchEditor, type OmrPitchEditor } from '../lib/omr-pitch-edit';
+import { loadOmrPitchEditor, pitchIssue, type OmrPitchEditor } from '../lib/omr-pitch-edit';
 import { useAsync } from '../lib/useAsync';
 import './OmrPitchCorrection.css';
 
+export interface CorrectionTarget {
+  partId: string;
+  measure: number;
+}
 interface Props {
+  request?: CorrectionTarget;
   blob: Blob;
   initialPart?: string;
   initialMeasure: number;
   disabled: boolean;
-  onPreview: (corrected: Blob, description: string) => Promise<void>;
+  onPreview: (corrected: Blob, description: string, target: CorrectionTarget) => Promise<void>;
 }
 
 type Note = ReturnType<OmrPitchEditor['notes']>[number];
@@ -25,13 +30,14 @@ function pitchName(note: Pick<Note, 'step' | 'alter' | 'octave'>) {
 }
 
 export function OmrPitchCorrection({ blob, ...props }: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(props.request));
   const details = useRef<HTMLDetailsElement>(null);
   const read = useAsync(async () => (open ? loadOmrPitchEditor(blob) : null), [blob, open]);
   return (
     <details
       className="omr-pitch-correction"
       ref={details}
+      open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary>한 음의 기보음 교정</summary>
@@ -44,6 +50,9 @@ export function OmrPitchCorrection({ blob, ...props }: Props) {
       {open && read.data && (
         <PitchForm
           {...props}
+          {...(props.request
+            ? { initialPart: props.request.partId, initialMeasure: props.request.measure }
+            : {})}
           editor={read.data}
           onCancel={() => {
             if (!details.current) return;
@@ -67,7 +76,15 @@ function PitchForm({
   const [partId, setPart] = useState(
     () => editor.parts.find((p) => p.id === initialPart)?.id ?? editor.parts[0]?.id ?? '',
   );
-  const [measureText, setMeasure] = useState(String(initialMeasure));
+  const [measureText, setMeasure] = useState(() => {
+    const available = editor.measures(partId);
+    return String(
+      available.some((bar) => bar.index === initialMeasure)
+        ? initialMeasure
+        : (available[0]?.index ?? ''),
+    );
+  });
+  const [changedMeasure, setChangedMeasure] = useState(false);
   const [noteId, setNote] = useState('');
   const measure = Number(measureText);
   const measures = useMemo(() => (partId ? editor.measures(partId) : []), [editor, partId]);
@@ -83,7 +100,10 @@ function PitchForm({
           className="fmr-input"
           value={partId}
           onChange={(e) => {
+            const options = editor.measures(e.target.value);
             setPart(e.target.value);
+            if (!options.some((bar) => bar.index === measure))
+              setMeasure(String(options[0]?.index ?? ''));
             setNote('');
           }}
         >
@@ -104,11 +124,26 @@ function PitchForm({
           max={measures.at(-1)?.index}
           value={measureText}
           onChange={(e) => {
+            setChangedMeasure(true);
             setMeasure(e.target.value);
             setNote('');
           }}
         />
       </label>
+      {!changedMeasure && !measures.some((item) => item.index === initialMeasure) ? (
+        <p role="status">현재 연습 마디에 대응하는 원본이 없어 이 파트의 첫 마디를 선택했습니다.</p>
+      ) : null}
+      {!bar && measures.length ? (
+        <Button
+          onClick={() => {
+            setMeasure(String(measures[0]!.index));
+            setNote('');
+            setChangedMeasure(true);
+          }}
+        >
+          첫 원본 마디로
+        </Button>
+      ) : null}
       {bar && (
         <span>
           악보 순서 {bar.index}마디 · 원본 번호 {bar.number || '없음'}
@@ -144,8 +179,11 @@ function PitchForm({
           note={current}
           apply={(pitch) => {
             const part = editor.parts.find((p) => p.id === partId);
-            const description = `${part?.name ?? partId} · 악보 ${measure}마디 · 성부 ${current.voice} · 보표 ${current.staff} · ${pitchName(current)} → ${pitchName(pitch)}`;
-            return onPreview(editor.correct(partId, measure, current.id, pitch), description);
+            const description = `${part?.name ?? partId} · 악보 ${measure}마디 · 성부 ${current.voice} · 보표 ${current.staff} · ${pitchName(current)} → ${pitchName(pitch)} · 파트 ${partId} · 원본 번호 ${bar?.number || '미표기'} · 시작 ${Number(current.onsetQuarters.toFixed(4))} · 음표 ${current.id + 1}`;
+            return onPreview(editor.correct(partId, measure, current.id, pitch), description, {
+              partId,
+              measure,
+            });
           }}
         />
       )}
@@ -165,6 +203,7 @@ function NewPitch({
   const [alter, setAlter] = useState(note.alter);
   const [octave, setOctave] = useState(String(note.octave));
   const [error, setError] = useState('');
+  const issue = pitchIssue({ step, alter, octave: Number(octave) }, note);
   const changed = step !== note.step || alter !== note.alter || Number(octave) !== note.octave;
   async function preview() {
     setError('');
@@ -215,6 +254,7 @@ function NewPitch({
       <Button
         disabled={
           !changed ||
+          Boolean(issue) ||
           octave === '' ||
           !Number.isInteger(Number(octave)) ||
           Number(octave) < 0 ||
@@ -224,7 +264,7 @@ function NewPitch({
       >
         교정본 미리듣기 준비
       </Button>
-      {error && <p role="alert">{error}</p>}
+      {issue ? <p role="alert">{issue}</p> : error && <p role="alert">{error}</p>}
     </>
   );
 }

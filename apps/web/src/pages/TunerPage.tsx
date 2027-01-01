@@ -1,3 +1,4 @@
+import { nativeBridge } from '@feelmyrythm/mobile';
 import {
   midiNoteName,
   playTunerReferenceTone,
@@ -11,7 +12,7 @@ import { Button, Card, StatusBadge } from '@feelmyrythm/ui';
 import { AlertTriangle, Mic, MicOff, Radio, Volume2, VolumeX, Waves } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from 'react';
 import { PageHeader } from '../components/PageHeader';
-import { readTunerA4, tunerA4StorageKey } from '../lib/tunerPreference';
+import { readTunerA4Preference, tunerA4StorageKey } from '../lib/tunerPreference';
 
 const targetGroups = [
   { label: '기준음', notes: { A4: 69 } },
@@ -66,7 +67,14 @@ function microphoneErrorMessage(error: unknown) {
   }
   const cause = error instanceof Error && error.cause ? error.cause : error;
   if (typeof cause === 'object' && cause !== null && 'name' in cause) {
-    if (cause.name === 'NotAllowedError') {
+    if (cause.name === 'NotAllowedError' || cause.name === 'SecurityError') {
+      if (nativeBridge.native) {
+        const guide =
+          nativeBridge.platform === 'ios'
+            ? '설정의 개인정보 보호 및 보안에서 마이크를 열고 이 앱을 허용하세요.'
+            : '기기 설정의 앱 목록에서 이 앱을 선택하고 권한에서 마이크를 허용하세요.';
+        return guide + ' 앱으로 돌아와 다시 시도하세요. 기준음은 마이크 없이 들을 수 있습니다.';
+      }
       return '브라우저와 기기 설정에서 이 사이트의 마이크 권한을 허용한 뒤 다시 시도하세요.';
     }
     if (cause.name === 'NotFoundError')
@@ -99,16 +107,34 @@ function StableTuningMessage({ message }: { message: string }) {
   return announced;
 }
 
+function readDisplayChoice(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
 export function TunerPage() {
+  const [unsavedPreferences, setUnsavedPreferences] = useState<string[]>([]);
+  const remember = (key: string, value: string) => {
+    try {
+      localStorage.setItem(key, value);
+      setUnsavedPreferences((keys) => keys.filter((item) => item !== key));
+    } catch {
+      setUnsavedPreferences((keys) => (keys.includes(key) ? keys : [...keys, key]));
+    }
+  };
   const [running, setRunning] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [a4, setA4] = useState<number>(readTunerA4);
+  const [selectedA4, setA4] = useState<number | null>(readTunerA4Preference);
+  const a4 = selectedA4 ?? 440;
   const [targetId, setTargetId] = useState('auto');
   const [notation, setNotation] = useState(() =>
-    notationFor(localStorage.getItem('fmr.tuner.notation')),
+    notationFor(readDisplayChoice('fmr.tuner.notation')),
   );
   const [preferFlats, setPreferFlats] = useState(
-    () => localStorage.getItem('fmr.tuner.accidental') === 'flat',
+    () => readDisplayChoice('fmr.tuner.accidental') === 'flat',
   );
   const [reading, setReading] = useState<TunerReading | null>(null);
   const [startError, setStartError] = useState<string>();
@@ -127,6 +153,20 @@ export function TunerPage() {
     tuner.onReading = (nextReading) => {
       if (engineRef.current === tuner && !toneRef.current) setReading(nextReading);
     };
+    tuner.onInputLost = (reason) => {
+      if (engineRef.current !== tuner || !micDesired.current) return;
+      micDesired.current = false;
+      restoreMic.current = false;
+      startRequestRef.current += 1;
+      startPendingRef.current = false;
+      setStarting(false);
+      setRunning(false);
+      setReading(null);
+      setStartError(
+        (reason === 'ended' ? '마이크 연결이 종료됐습니다.' : '마이크 입력이 끊겼습니다.') +
+          ' 장치 연결과 앱의 권한을 확인하고 다시 시도하세요.',
+      );
+    };
     engineRef.current = tuner;
     return () => {
       startRequestRef.current += 1;
@@ -134,6 +174,7 @@ export function TunerPage() {
       engineRef.current = null;
       micDesired.current = false;
       restoreMic.current = false;
+      tuner.onInputLost = null;
       tuner.onReading = null;
       tuner.stop();
       toneRef.current?.dispose();
@@ -209,8 +250,8 @@ export function TunerPage() {
   const setConcertA = (value: number) => {
     setA4(value);
     setReading(null);
-    localStorage.setItem(tunerA4StorageKey, String(value));
     engineRef.current?.setA4(value);
+    remember(tunerA4StorageKey, String(value));
   };
 
   const handlePresetKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -253,7 +294,8 @@ export function TunerPage() {
       return;
     }
     const tuner = engineRef.current;
-    if (!tuner || startPendingRef.current || document.hidden) return;
+    if (!tuner || document.hidden) return;
+    if (startPendingRef.current) stop();
     setToneError(false);
     setReading(null);
     tuner.setInputPaused(true);
@@ -284,7 +326,9 @@ export function TunerPage() {
   const referenceLabel = writtenA
     ? `실음 A4 · 기보 ${writtenA.name}${writtenA.octave}`
     : (target?.note ?? 'A4');
-  const cents = reading ? reading.cents + (target ? 100 * (reading.midi - target.midi) : 0) : 0;
+  const rawCents = reading ? reading.cents + (target ? 100 * (reading.midi - target.midi) : 0) : 0;
+  // Use the precision actually shown for the needle, spoken direction and tolerance.
+  const cents = Number(rawCents.toFixed(1));
   const meterCents = Math.max(-50, Math.min(50, cents));
   const inTune = Math.abs(cents) <= 3;
   let guidance = '튜닝 시작을 누르세요';
@@ -310,7 +354,9 @@ export function TunerPage() {
         title="튜너"
         description="한 음씩 연주하며 바늘이 가운데에 오도록 음높이를 맞추세요."
         actions={
-          running ? (
+          starting ? (
+            <StatusBadge>마이크 권한 확인 중…</StatusBadge>
+          ) : running ? (
             <StatusBadge tone="success">
               <Radio size={13} /> {tonePhase === 'off' ? '마이크 사용 중' : '마이크 측정 대기'}
             </StatusBadge>
@@ -319,11 +365,25 @@ export function TunerPage() {
           )
         }
       />
+      {selectedA4 === null && (
+        <p role="status">
+          저장한 기준음을 읽지 못해 440 Hz로 시작했습니다. 필요한 기준음을 선택하세요.
+        </p>
+      )}
+      {unsavedPreferences.length > 0 && (
+        <p role="status">
+          이 기기에 바뀐 조율 설정을 저장하지 못했습니다. 이번 사용 중에는 선택한 설정을 적용합니다.
+        </p>
+      )}
       {startError ? (
         <Card className="error-panel tuner-error" role="alert">
           <AlertTriangle size={20} aria-hidden />
           <div>
-            <strong>마이크를 시작하지 못했어요.</strong>
+            <strong>
+              {startError.startsWith('마이크 연') || startError.startsWith('마이크 입력')
+                ? '마이크를 다시 연결해 주세요.'
+                : '마이크를 시작하지 못했어요.'}
+            </strong>
             <span>{startError}</span>
           </div>
           <Button disabled={tonePhase !== 'off'} onClick={() => void start()}>
@@ -393,11 +453,11 @@ export function TunerPage() {
         <Button
           className="tuner-mic-button"
           variant={running ? 'danger' : 'primary'}
-          disabled={starting || (!running && tonePhase !== 'off')}
-          onClick={() => (running ? stop() : void start())}
+          disabled={!running && tonePhase !== 'off'}
+          onClick={() => (running || starting ? stop() : void start())}
         >
           {running ? <MicOff size={22} /> : <Mic size={22} />}
-          {starting ? '마이크 권한 확인 중…' : running ? '마이크 끄기' : '튜닝 시작'}
+          {starting ? '마이크 요청 취소' : running ? '마이크 끄기' : '튜닝 시작'}
         </Button>
       </Card>
 
@@ -424,7 +484,7 @@ export function TunerPage() {
           <Button
             variant="secondary"
             aria-describedby="tuner-reference-pitch"
-            disabled={starting || tonePhase === 'stopping'}
+            disabled={tonePhase === 'stopping'}
             onClick={toggleReference}
           >
             {tonePhase === 'off' ? (
@@ -485,7 +545,7 @@ export function TunerPage() {
               onChange={(event) => {
                 const next = notationFor(event.target.value);
                 setNotation(next);
-                localStorage.setItem('fmr.tuner.notation', next.id);
+                remember('fmr.tuner.notation', next.id);
               }}
             >
               {notationOptions.map((option) => (
@@ -502,7 +562,7 @@ export function TunerPage() {
               onChange={(event) => {
                 const flat = event.target.value === 'flat';
                 setPreferFlats(flat);
-                localStorage.setItem('fmr.tuner.accidental', flat ? 'flat' : 'sharp');
+                remember('fmr.tuner.accidental', flat ? 'flat' : 'sharp');
               }}
             >
               <option value="sharp">♯ 올림표</option>

@@ -3,14 +3,40 @@ import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 const maxPreparedPixels = 4_000_000;
+const maxVisiblePixels = 8_000_000;
+const maxCanvasSide = 4096;
 
-function pageFrame(page: PDFPageProxy, width: number, ratio: number) {
+function pageFrame(
+  page: PDFPageProxy,
+  width: number,
+  ratio: number,
+  pixelBudget = maxVisiblePixels,
+) {
   const base = page.getViewport({ scale: 1 });
   const viewport = page.getViewport({ scale: Math.min(2.5, width / base.width) });
+  if (!(
+    viewport.width > 0 &&
+    viewport.height > 0 &&
+    Number.isFinite(viewport.width * viewport.height)
+  )) {
+    throw new Error('이 PDF의 페이지 크기를 확인할 수 없습니다.');
+  }
+  const density = Math.min(
+    ratio,
+    maxCanvasSide / Math.max(viewport.width, viewport.height),
+    Math.sqrt(pixelBudget / (viewport.width * viewport.height)),
+  );
+  // Cancelling the page scale can leave an exact pixel one ULP below its
+  // integer boundary (e.g. 365 CSS pixels at 2x became 729). Preserve the edge.
+  const pixels = (side: number) => {
+    const value = side * density;
+    return Math.max(1, Math.floor(value + value * Number.EPSILON));
+  };
   return {
     viewport,
-    pixelsWide: Math.round(viewport.width * ratio),
-    pixelsHigh: Math.round(viewport.height * ratio),
+    density,
+    pixelsWide: pixels(viewport.width),
+    pixelsHigh: pixels(viewport.height),
     cssHeight: (width * base.height) / base.width,
   };
 }
@@ -19,7 +45,6 @@ function paintPage(
   page: PDFPageProxy,
   canvas: HTMLCanvasElement,
   frame: ReturnType<typeof pageFrame>,
-  ratio: number,
 ) {
   canvas.width = frame.pixelsWide;
   canvas.height = frame.pixelsHigh;
@@ -29,8 +54,16 @@ function paintPage(
     canvas,
     canvasContext: context,
     viewport: frame.viewport,
-    transform: [ratio, 0, 0, ratio, 0, 0],
+    transform: [frame.density, 0, 0, frame.density, 0, 0],
   });
+}
+
+function copyBitmap(canvas: HTMLCanvasElement, bitmap: HTMLCanvasElement) {
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('PDF canvas를 준비하지 못했습니다.');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  context.drawImage(bitmap, 0, 0);
 }
 
 function releaseBitmap(canvas: HTMLCanvasElement) {
@@ -44,14 +77,17 @@ export function PdfPage({
   prepareAdjacent = false,
   preparePage,
   onPageCount,
+  onRender,
 }: {
   blob: Blob;
   pageNumber: number;
   prepareAdjacent?: boolean;
   preparePage?: number | undefined;
   onPageCount: (count: number) => void;
+  onRender?: (blob: Blob, success: boolean) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const displayed = useRef<{ pdf: PDFDocumentProxy; page: number } | null>(null);
   const prepared = useRef<{
     pdf: PDFDocumentProxy;
     pageNumber: number;
@@ -59,6 +95,7 @@ export function PdfPage({
     ratio: number;
     cssHeight: number;
     bitmap: HTMLCanvasElement;
+    preview: boolean;
   } | null>(null);
   const [document, setDocument] = useState<{
     blob: Blob;
@@ -74,6 +111,7 @@ export function PdfPage({
     width: number;
     ratio: number;
     sizeRevision: number;
+    preview?: boolean;
   }>();
   const pdf = document?.blob === blob && document.attempt === renderAttempt ? document.pdf : null;
 
@@ -109,6 +147,11 @@ export function PdfPage({
       void destroy?.().catch((error: unknown) => console.error('PDF cleanup failed', error));
     };
   }, [blob, renderAttempt]);
+
+  useEffect(() => {
+    if (renderError) onRender?.(blob, false);
+    else if (pdf && painted?.pdf === pdf) onRender?.(blob, true);
+  }, [blob, pdf, painted, renderError, onRender]);
 
   useLayoutEffect(() => {
     if (pdf) onPageCount(pdf.numPages);
@@ -157,6 +200,7 @@ export function PdfPage({
         const cached = prepared.current;
         prepared.current = null;
         let copied = false;
+        let preview = false;
         if (cached) {
           try {
             if (
@@ -165,35 +209,51 @@ export function PdfPage({
               cached.width === width &&
               cached.ratio === ratio
             ) {
-              const context = canvas.getContext('2d');
-              if (context) {
-                canvas.width = cached.bitmap.width;
-                canvas.height = cached.bitmap.height;
-                canvas.style.width = `${width}px`;
-                canvas.style.height = `${cached.cssHeight}px`;
-                context.drawImage(cached.bitmap, 0, 0);
-                copied = true;
-              }
+              canvas.style.width = `${width}px`;
+              canvas.style.height = `${cached.cssHeight}px`;
+              copyBitmap(canvas, cached.bitmap);
+              displayed.current = { pdf, page: current };
+              copied = true;
+              preview = cached.preview;
+              if (preview)
+                setPainted({ pdf, page: current, width, ratio, sizeRevision, preview: true });
             }
           } finally {
             releaseBitmap(cached.bitmap);
           }
         }
-        if (!copied) {
+        if (!copied || preview) {
           const page = await pdf.getPage(current);
           try {
             if (cancelled) return;
             const frame = pageFrame(page, width, ratio);
-            canvas.style.width = `${width}px`;
-            canvas.style.height = `${frame.cssHeight}px`;
-            task = paintPage(page, canvas, frame, ratio);
-            await task.promise;
+            // Keep the last complete sheet while resizing or recovering a missed
+            // prediction. A pending turn must not place new marks on that sheet.
+            const retained = displayed.current?.pdf === pdf;
+            const sizeCanvas = () => {
+              canvas.style.width = `${width}px`;
+              canvas.style.height = `${frame.cssHeight}px`;
+            };
+            if (!retained || displayed.current?.page === current) sizeCanvas();
+            const target = retained ? window.document.createElement('canvas') : canvas;
+            if (!retained) displayed.current = null;
+            try {
+              task = paintPage(page, target, frame);
+              await task.promise;
+              if (!cancelled && target !== canvas) {
+                sizeCanvas();
+                copyBitmap(canvas, target);
+              }
+            } finally {
+              if (target !== canvas) releaseBitmap(target);
+            }
           } finally {
             page.cleanup();
           }
         }
         if (cancelled) return;
         setRenderError(undefined);
+        displayed.current = { pdf, page: current };
         setPainted({ pdf, page: current, width, ratio, sizeRevision });
       } catch (error) {
         if (!cancelled) {
@@ -213,6 +273,7 @@ export function PdfPage({
       !prepareAdjacent ||
       !painted ||
       painted.pdf !== pdf ||
+      painted.preview ||
       painted.sizeRevision !== sizeRevision ||
       painted.page !== pageNumber
     )
@@ -242,7 +303,7 @@ export function PdfPage({
     }
     let cancelled = false;
     let task: RenderTask | undefined;
-    let cancelIdle: () => void;
+    let cancelIdle: (() => void) | undefined;
 
     async function prepare(document: PDFDocumentProxy) {
       let bitmap: HTMLCanvasElement | undefined;
@@ -250,10 +311,13 @@ export function PdfPage({
         const page = await document.getPage(neighbor);
         try {
           if (cancelled) return;
-          const frame = pageFrame(page, width, ratio);
-          if (frame.pixelsWide * frame.pixelsHigh > maxPreparedPixels) return;
+          const full = pageFrame(page, width, ratio);
+          const preview = full.pixelsWide * full.pixelsHigh > maxPreparedPixels;
+          // Large pages only get an extra bitmap for an explicitly predicted playback turn.
+          if (preview && preparePage !== neighbor) return;
+          const frame = preview ? pageFrame(page, width, ratio, maxPreparedPixels) : full;
           bitmap = window.document.createElement('canvas');
-          task = paintPage(page, bitmap, frame, ratio);
+          task = paintPage(page, bitmap, frame);
           await task.promise;
           if (!cancelled) {
             prepared.current = {
@@ -263,6 +327,7 @@ export function PdfPage({
               ratio,
               cssHeight: frame.cssHeight,
               bitmap,
+              preview,
             };
             bitmap = undefined;
           }
@@ -279,7 +344,9 @@ export function PdfPage({
     const start = () => {
       if (!cancelled) void prepare(pdf);
     };
-    if (typeof window.requestIdleCallback === 'function') {
+    if (preparePage === neighbor) {
+      start();
+    } else if (typeof window.requestIdleCallback === 'function') {
       const id = window.requestIdleCallback(start, { timeout: 250 });
       cancelIdle = () => window.cancelIdleCallback(id);
     } else {
@@ -288,11 +355,12 @@ export function PdfPage({
     }
     return () => {
       cancelled = true;
-      cancelIdle();
+      cancelIdle?.();
       task?.cancel();
     };
   }, [pdf, painted, pageNumber, prepareAdjacent, preparePage, sizeRevision]);
 
+  const visiblePage = painted?.pdf === pdf ? painted.page : pageNumber;
   return (
     <>
       {renderError ? (
@@ -312,7 +380,17 @@ export function PdfPage({
       <canvas
         ref={canvasRef}
         className="score-canvas"
-        aria-label={`PDF ${pageNumber}페이지`}
+        data-render-pending={
+          !pdf ||
+          painted?.pdf !== pdf ||
+          painted.page !== pageNumber ||
+          painted.preview ||
+          painted.sizeRevision !== sizeRevision ||
+          undefined
+        }
+        data-retaining-page={visiblePage !== pageNumber || undefined}
+        aria-label={`PDF ${visiblePage}페이지`}
+        aria-busy={visiblePage !== pageNumber || undefined}
         hidden={Boolean(renderError)}
       />
     </>

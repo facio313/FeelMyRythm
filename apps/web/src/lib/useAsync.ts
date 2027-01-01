@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { DatabaseUpgradeBlocked } from './databaseUpgrade';
 
 export interface AsyncState<T> {
   data: T | null;
@@ -8,7 +9,7 @@ export interface AsyncState<T> {
 }
 
 export function useAsync<T>(
-  loader: () => Promise<T>,
+  loader: (signal: AbortSignal) => Promise<T>,
   dependencies: readonly unknown[],
 ): AsyncState<T> {
   const [state, setState] = useState<{
@@ -24,7 +25,7 @@ export function useAsync<T>(
 
   useEffect(() => {
     const controller = new AbortController();
-    void loader()
+    void loader(controller.signal)
       .then((value) => {
         if (!controller.signal.aborted) {
           setState({ data: value, error: null, requestKey });
@@ -37,6 +38,11 @@ export function useAsync<T>(
             error: reason instanceof Error ? reason : new Error(String(reason)),
             requestKey,
           });
+          if (reason instanceof DatabaseUpgradeBlocked) {
+            void reason.resumed.then(() => {
+              if (!controller.signal.aborted) reload();
+            });
+          }
         }
       });
     return () => controller.abort();

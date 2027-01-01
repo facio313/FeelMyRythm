@@ -8,9 +8,45 @@
     <link rel="icon" href="/feelmyrythm/icon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/feelmyrythm/apple-touch-icon.png" />
     <title>FeelMyRythm</title>
+    <style>
+      .startup-placeholder {
+        max-width: 32rem;
+        margin: auto;
+        padding: max(2rem, env(safe-area-inset-top)) 1.25rem max(2rem, env(safe-area-inset-bottom));
+        overflow-wrap: anywhere;
+        font:
+          1rem/1.6 system-ui,
+          sans-serif;
+      }
+      .startup-placeholder a {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: var(--fmr-touch-target, 44px);
+        margin-block-start: 1rem;
+        border: 1px solid currentColor;
+        border-radius: 0.75rem;
+        color: inherit;
+      }
+      @media (any-pointer: coarse) {
+        .startup-placeholder a {
+          min-height: var(--fmr-touch-target, 48px);
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main class="startup-placeholder" aria-labelledby="startup-title">
+        <h1 id="startup-title">FeelMyRythm</h1>
+        <p role="status">앱을 열고 있습니다.</p>
+        <p>
+          이 앱에는 자바스크립트가 필요합니다. 화면이 열리지 않으면 인터넷 연결과 최신 브라우저의
+          사이트 설정에서 자바스크립트 허용 여부를 확인해 주세요.
+        </p>
+        <a href="">앱 다시 열기</a>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -18,6 +18,13 @@
 		9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582B6822FE993A50072D4E8 /* SceneDelegate.swift */; };
 		A1B2C3D4E5F60718293A4B61 /* SecureStoragePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B60 /* SecureStoragePlugin.swift */; };
 		A1B2C3D4E5F60718293A4B63 /* NativeAudioPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B62 /* NativeAudioPlugin.swift */; };
+		A1B2C3D4E5F60718293A4B69 /* NativeClickQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B68 /* NativeClickQueue.swift */; };
+		BA6A7AE01C00462D89CE007A /* NativePlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA6A7AE01C00462D89CE0079 /* NativePlaybackSession.swift */; };
+		A1B2C3D4E5F60718293A4B7F /* NativeClickRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B7E /* NativeClickRenderer.swift */; };
+		A1B2C3D4E5F60718293A4B6B /* FileExportDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B6A /* FileExportDraft.swift */; };
+		A1B2C3D4E5F60718293A4B6D /* FileExportPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B6C /* FileExportPlugin.swift */; };
+		A1B2C3D4E5F60718293A4B65 /* CentralAuthPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B64 /* CentralAuthPlugin.swift */; };
+		A1B2C3D4E5F60718293A4B67 /* CentralLoginRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B66 /* CentralLoginRequest.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -32,9 +39,17 @@
 		50B271D01FEDC1A000F3C39B /* public */ = {isa = PBXFileReference; lastKnownFileType = folder; path = public; sourceTree = "<group>"; };
 		9582B6822FE993A50072D4E8 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
+		A1B2C3D4E5F60718293A4B6E /* fmr-mobile.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = "fmr-mobile.xcconfig"; path = "App/public/fmr-mobile.xcconfig"; sourceTree = SOURCE_ROOT; };
 		A1B2C3D4E5F60718293A4B5C /* App.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.entitlements; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B60 /* SecureStoragePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureStoragePlugin.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B62 /* NativeAudioPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeAudioPlugin.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B68 /* NativeClickQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeClickQueue.swift; sourceTree = "<group>"; };
+		BA6A7AE01C00462D89CE0079 /* NativePlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePlaybackSession.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B7E /* NativeClickRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeClickRenderer.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B6A /* FileExportDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileExportDraft.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B6C /* FileExportPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileExportPlugin.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B64 /* CentralAuthPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CentralAuthPlugin.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B66 /* CentralLoginRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CentralLoginRequest.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -53,6 +68,7 @@
 			isa = PBXGroup;
 			children = (
 				958DCC722DB07C7200EA8C5F /* debug.xcconfig */,
+				A1B2C3D4E5F60718293A4B6E /* fmr-mobile.xcconfig */,
 				504EC3061FED79650016851F /* App */,
 				504EC3051FED79650016851F /* Products */,
 			);
@@ -73,6 +89,13 @@
 				9582B6822FE993A50072D4E8 /* SceneDelegate.swift */,
 				A1B2C3D4E5F60718293A4B60 /* SecureStoragePlugin.swift */,
 				A1B2C3D4E5F60718293A4B62 /* NativeAudioPlugin.swift */,
+				A1B2C3D4E5F60718293A4B68 /* NativeClickQueue.swift */,
+				BA6A7AE01C00462D89CE0079 /* NativePlaybackSession.swift */,
+				A1B2C3D4E5F60718293A4B7E /* NativeClickRenderer.swift */,
+				A1B2C3D4E5F60718293A4B6A /* FileExportDraft.swift */,
+				A1B2C3D4E5F60718293A4B6C /* FileExportPlugin.swift */,
+				A1B2C3D4E5F60718293A4B64 /* CentralAuthPlugin.swift */,
+				A1B2C3D4E5F60718293A4B66 /* CentralLoginRequest.swift */,
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
 				504EC3071FED79650016851F /* AppDelegate.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
@@ -170,6 +193,13 @@
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 				A1B2C3D4E5F60718293A4B61 /* SecureStoragePlugin.swift in Sources */,
 				A1B2C3D4E5F60718293A4B63 /* NativeAudioPlugin.swift in Sources */,
+				A1B2C3D4E5F60718293A4B69 /* NativeClickQueue.swift in Sources */,
+				BA6A7AE01C00462D89CE007A /* NativePlaybackSession.swift in Sources */,
+				A1B2C3D4E5F60718293A4B7F /* NativeClickRenderer.swift in Sources */,
+				A1B2C3D4E5F60718293A4B6B /* FileExportDraft.swift in Sources */,
+				A1B2C3D4E5F60718293A4B6D /* FileExportPlugin.swift in Sources */,
+				A1B2C3D4E5F60718293A4B65 /* CentralAuthPlugin.swift in Sources */,
+				A1B2C3D4E5F60718293A4B67 /* CentralLoginRequest.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -306,7 +336,7 @@
 		};
 		504EC3171FED79650016851F /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
+			baseConfigurationReference = A1B2C3D4E5F60718293A4B6E /* fmr-mobile.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
@@ -320,7 +350,7 @@
 				);
 				MARKETING_VERSION = 1.0;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
-				PRODUCT_BUNDLE_IDENTIFIER = work.bonifacio.feelmyrythm;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(FMR_APP_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_VERSION = 5.0;
@@ -330,6 +360,7 @@
 		};
 		504EC3181FED79650016851F /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = A1B2C3D4E5F60718293A4B6E /* fmr-mobile.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
@@ -342,7 +373,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = work.bonifacio.feelmyrythm;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(FMR_APP_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
 				SWIFT_VERSION = 5.0;

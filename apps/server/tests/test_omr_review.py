@@ -1,4 +1,5 @@
 import gzip
+import json
 from typing import Any
 from xml.etree import ElementTree
 
@@ -78,6 +79,173 @@ def test_ambiguous_or_unplayable_note_is_reported_and_cannot_be_automatically_re
     assert raw.music_xml.encode() == xml and problem in " ".join(raw.review_messages)
     with pytest.raises(ValueError, match=problem):
         review_candidate("job", source, trim=True)
+
+
+@pytest.mark.parametrize("replace_file_first", [False, True])
+def test_replace_timing_as_a_separate_source_retains_versions_until_explicit_withdrawal(
+    client: TestClient, ensemble: dict[str, Any], replace_file_first: bool
+) -> None:
+    leader, member = (auth(ensemble[role]["accessToken"]) for role in ("leader", "member"))
+    score = _uploaded_score(client, ensemble)["id"]
+    path = f"/api/scores/{score}/accompaniment"
+    versions = f"/api/scores/{score}/practice-versions"
+    repertoire = ensemble["repertoire"]["id"]
+    xml = _source(_bar(1, _meter(3) + _note(7)))
+    with client.app.state.database.session_factory() as db:
+        db.add(ScoreAccompaniment(score_id=score, draft_job_id="job", draft_xml=gzip.compress(xml)))
+        db.commit()
+    review = {"tempoMapRevision": 0, "measureMapRevision": 0, "checkedParts": [1]}
+    approval = {
+        "draftJobId": "job",
+        "expectedApprovedJobId": None,
+        "preserveVersions": True,
+        "review": review,
+    }
+    assert client.put(
+        f"/api/repertoire/{repertoire}/tempomap",
+        headers=leader,
+        json={"expectedRevision": 0, "data": tempo_map(repertoire)},
+    ).is_success
+    assert client.put(path, headers=leader, json=approval).status_code == 409
+    review["tempoMapRevision"] = 1
+    review["measureMapRevision"] = 9
+    assert client.put(path, headers=leader, json=approval).status_code == 409
+    review["measureMapRevision"] = 0
+    assert client.put(path, headers=leader, json=approval).status_code == 204
+    first = client.get(path, headers=member).json()
+    assert first["musicXml"] == xml.decode()
+    assert first["review"] == review
+    body = {
+        "name": "Original",
+        "tempoMapRevision": 1,
+        "startMeasure": 1,
+        "withCountIn": True,
+        "selectedPartIds": ["P"],
+        "expectedMeasureMapRevision": 0,
+        "expectedMeasureMapId": None,
+        "approvedJobId": "job",
+    }
+    saved = client.post(versions, headers=leader, json=body)
+    assert saved.status_code == 201, saved.text
+    old = versions + "/" + saved.json()["id"]
+    linked = {old: first}
+    current_id = "job"
+    if replace_file_first:
+        replacement = _source(_bar(1, _meter(3) + _note(4)))
+        shared = client.put(
+            path + "/file",
+            headers={**leader, "Content-Type": "application/vnd.recordare.musicxml+xml"},
+            params={
+                "filename": "연습.musicxml",
+                "expectedApprovedJobId": "job",
+                "review": json.dumps(review),
+            },
+            content=replacement,
+        )
+        assert shared.status_code == 200, shared.text
+        current_id = shared.json()["approvedJobId"]
+        current = client.get(path, headers=member).json()
+        assert current["musicXml"] == replacement.decode() and current["review"] == review
+        version = client.post(
+            versions, headers=leader, json={**body, "name": "Separate file", "approvedJobId": current_id}
+        )
+        assert version.status_code == 201, version.text
+        linked[versions + "/" + version.json()["id"]] = current
+        conflict = client.put(path, headers=leader, json={**approval, "expectedApprovedJobId": "job"})
+        assert (
+            conflict.status_code == 409 and conflict.json()["detail"] == "accompaniment changed since review"
+        )
+        assert client.get(path, headers=member).json() == current
+    assert (
+        client.put(
+            path,
+            headers=leader,
+            json={**approval, "expectedApprovedJobId": current_id, "trimMeasureOverruns": True},
+        ).status_code
+        == 204
+    )
+    second = client.get(path, headers=member).json()
+    assert second["jobId"] not in {"job", current_id}
+    assert second["trimMeasureOverruns"]
+    assert ElementTree.fromstring(second["musicXml"]).findtext(".//note/duration") == "7"
+    assert ElementTree.fromstring(second["musicXml"]).find(".//note[@release='-1']") is not None
+    for item, source in linked.items():
+        assert client.get(item, headers=member).json()["accompaniment"] == source
+    updated = client.post(
+        versions, headers=leader, json={**body, "name": "Trimmed", "approvedJobId": second["jobId"]}
+    )
+    assert updated.status_code == 201, updated.text
+    linked[versions + "/" + updated.json()["id"]] = second
+    expected = {"Original", "Trimmed"}
+    if replace_file_first:
+        expected.add("Separate file")
+    assert set(client.get(path + "/status", headers=leader).json()["linkedVersions"]) == expected
+    assert "linkedVersions" not in client.get(path + "/status", headers=member).json()
+    assert (
+        client.put(
+            path, headers=leader, json={"draftJobId": None, "expectedApprovedJobId": second["jobId"]}
+        ).status_code
+        == 204
+    )
+    for item in linked:
+        assert client.get(item, headers=member).json()["accompaniment"] is None
+
+
+def test_other_leader_edits_require_a_fresh_tempo_and_measure_review(
+    client: TestClient, ensemble: dict[str, Any]
+) -> None:
+    leader, editor, member = (auth(ensemble[key]["accessToken"]) for key in ("leader", "outsider", "member"))
+    assert (
+        client.post(
+            f"/api/groups/{ensemble['group']['id']}/members",
+            headers=auth(ensemble["owner"]["accessToken"]),
+            json={"email": ensemble["outsider"]["user"]["email"], "role": "leader"},
+        ).status_code
+        == 201
+    )
+    score = _uploaded_score(client, ensemble)["id"]
+    base = f"/api/scores/{score}"
+    path = base + "/accompaniment"
+    song = ensemble["repertoire"]["id"]
+    xml = _source(_bar(1, _meter(4) + _note(4)))
+    review = {"tempoMapRevision": 0, "measureMapRevision": 0, "checkedParts": [1]}
+
+    def publish(expected: str | None = None) -> None:
+        response = client.put(
+            path + "/file",
+            headers={**leader, "Content-Type": "application/vnd.recordare.musicxml+xml"},
+            params={"filename": "연습.musicxml", "review": json.dumps(review)},
+            content=xml,
+        )
+        if expected is None:
+            assert response.status_code == 200, response.text
+            assert client.get(path, headers=member).json()["review"] == review
+        else:
+            assert response.status_code == 409 and response.json()["detail"] == expected
+            assert client.get(path, headers=member).json() is None
+
+    for revision in (0, 1):
+        tempo = tempo_map(song, revision)
+        if revision:
+            tempo["sections"][0]["timeSignature"]["num"] = 3
+        saved = client.put(
+            f"/api/repertoire/{song}/tempomap",
+            headers=editor,
+            json={"expectedRevision": revision, "data": tempo},
+        )
+        assert saved.status_code == 200, saved.text
+        publish("score or tempo map changed since accompaniment review")
+        review["tempoMapRevision"] = revision + 1
+    for revision in (0, 1):
+        saved = client.put(
+            base + "/measure-map",
+            headers=editor,
+            json={"expectedRevision": revision, "measureNumberOffset": revision, "regions": []},
+        )
+        assert saved.status_code == 200, saved.text
+        publish("score or tempo map changed since accompaniment review")
+        review["measureMapRevision"] = revision + 1
+    publish()
 
 
 def test_approved_release_survives_new_draft_and_cannot_change_in_place(

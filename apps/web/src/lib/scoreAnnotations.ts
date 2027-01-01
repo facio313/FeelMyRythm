@@ -1,5 +1,5 @@
 import type { LocalAnnotation, LocalMeasureMap } from './localDb';
-import { scoreMeasureNumber } from './scoreApi';
+import { scoreMeasureNumber, type VersionedAnnotation } from './scoreApi';
 
 type Region = LocalMeasureMap['regions'][number];
 
@@ -35,6 +35,16 @@ export function projectMeasureAnnotations<T extends LocalAnnotation>(
 export interface AnnotationPoint {
   x: number;
   y: number;
+}
+
+export function penStrokes(annotation: VersionedAnnotation, page: number) {
+  if (annotation.legacyPen)
+    return annotation.legacyPen.lines
+      .filter((line) => line.page === page)
+      .map((line) => line.points);
+  if (annotation.page !== page) return [];
+  const points = penPoints(annotation.payload);
+  return points.length >= 2 ? [points] : [];
 }
 
 export function penPoints(payload: Record<string, unknown>): AnnotationPoint[] {

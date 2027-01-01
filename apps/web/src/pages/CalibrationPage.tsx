@@ -1,3 +1,15 @@
+import { canScheduleAudioBatch } from '@feelmyrythm/audio';
+import { Link, useInRouterContext, useLocation } from 'react-router-dom';
+import { readPracticeDefaults } from '../lib/practiceDefaults';
+import {
+  outputInstallation,
+  outputKey,
+  belongsToOutputOwner,
+  validCalibration,
+  selectCalibration,
+  readActiveCalibration,
+  type ActiveCalibration,
+} from '../lib/outputCalibration';
 import { median } from '@feelmyrythm/core';
 import { Button, Card, Field, StatusBadge, useToast } from '@feelmyrythm/ui';
 import {
@@ -8,7 +20,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageHeader } from '../components/PageHeader';
 import { useAuth } from '../lib/auth';
 import { createPlatformAudioEngine, type ManagedAudioEngine } from '../lib/audioEngine';
@@ -16,6 +28,7 @@ import { localDb, type DeviceCalibration } from '../lib/localDb';
 import { useAsync } from '../lib/useAsync';
 
 interface ServerCalibration {
+  userId: string;
   id: string;
   deviceFingerprint: string;
   outputLabel: string;
@@ -25,11 +38,12 @@ interface ServerCalibration {
 
 interface CalibrationLoadResult {
   items: DeviceCalibration[];
+  previous: DeviceCalibration[];
   syncWarning: string | null;
 }
 
 type CalibrationPhase = 'idle' | 'starting' | 'running' | 'saving' | 'complete' | 'error';
-type CalibrationAction = 'start' | 'save';
+type CalibrationAction = 'start' | 'save' | 'measure';
 type BluetoothDetectionStatus = 'unknown' | 'detected' | 'not-detected';
 
 const BLUETOOTH_COMPATIBILITY_KEY = 'fmr.bluetoothDetected';
@@ -37,19 +51,61 @@ const BLUETOOTH_STATUS_KEY = 'fmr.bluetoothDetectionStatus';
 const BLUETOOTH_MANUAL_KEY = 'fmr.bluetoothManualWireless';
 const WIRELESS_DEVICE_PATTERN = /bluetooth|airpods|buds|wireless|beats|freebuds|galaxy buds/i;
 
-async function fingerprint(): Promise<string> {
-  const source = [
-    navigator.userAgent,
-    navigator.platform,
-    screen.width,
-    screen.height,
-    window.devicePixelRatio,
-  ].join('|');
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source));
-  return [...new Uint8Array(digest)]
-    .slice(0, 12)
-    .map((value) => value.toString(16).padStart(2, '0'))
-    .join('');
+const TAP_COUNT = 9;
+const FIRST_CLICK_MS = 800;
+const CLICK_INTERVAL_MS = 1000;
+const EARLY_MS = 200;
+const LATE_MS = 450;
+const MAX_SPREAD_MS = 200;
+
+// Keep inclusive tap windows stable when two fractional clock readings differ
+// by a whole number of milliseconds. Round the difference, never either clock.
+function differenceMs(at: number, reference: number) {
+  return Math.round((at - reference) * 1_000_000) / 1_000_000;
+}
+
+function SessionReturn() {
+  const state: unknown = useLocation().state;
+  const path =
+    state && typeof state === 'object' && 'returnTo' in state ? state.returnTo : undefined;
+  return typeof path === 'string' && /^\/session(?:\/[a-zA-Z0-9_-]+)?$/.test(path) ? (
+    <Link className="fmr-button" to={path} replace>
+      합주방으로 돌아가기
+    </Link>
+  ) : null;
+}
+
+function offsetDescription(offset: number) {
+  const rounded = Number(offset.toFixed(1));
+  return rounded === 0
+    ? '수동 측정값을 사용하며 추가 보정은 없습니다.'
+    : '클릭을 ' +
+        Math.abs(rounded).toFixed(1) +
+        'ms ' +
+        (rounded > 0 ? '앞당겨 예약합니다.' : '늦춰 예약합니다.');
+}
+
+function fromServer(
+  item: ServerCalibration,
+  ownerId: string,
+  previous?: DeviceCalibration,
+): DeviceCalibration {
+  if (item.userId !== ownerId || !validCalibration(item) || !item.id)
+    throw new Error('계정과 보정 기록을 확인할 수 없습니다.');
+  const same = previous?.offsetMs === item.offsetMs;
+  return {
+    ownerId,
+    id: outputKey(item.deviceFingerprint, item.outputLabel, ownerId),
+    serverCalibrationId: item.id,
+    outputLabel: item.outputLabel,
+    offsetMs: item.offsetMs,
+    updatedAt: item.updatedAt,
+    deviceFingerprint: item.deviceFingerprint,
+    samples: same ? previous.samples : [],
+    ...(same && previous.outputLatencySec !== undefined
+      ? { outputLatencySec: previous.outputLatencySec }
+      : {}),
+  };
 }
 
 function readBluetoothStatus(): BluetoothDetectionStatus {
@@ -74,10 +130,7 @@ function persistBluetoothState(status: BluetoothDetectionStatus, manualWireless:
   try {
     localStorage.setItem(BLUETOOTH_STATUS_KEY, status);
     localStorage.setItem(BLUETOOTH_MANUAL_KEY, String(manualWireless));
-    localStorage.setItem(
-      BLUETOOTH_COMPATIBILITY_KEY,
-      String(status === 'detected' || manualWireless),
-    );
+    localStorage.setItem(BLUETOOTH_COMPATIBILITY_KEY, String(manualWireless));
   } catch {
     // Storage may be unavailable in a private browsing context. The current page state still works.
   }
@@ -114,6 +167,11 @@ function errorMessage(error: unknown): string {
 }
 
 export function CalibrationPage() {
+  const { user } = useAuth();
+  return <CalibrationWorkspace key={user?.id ?? 'guest'} />;
+}
+
+function CalibrationWorkspace() {
   const { notify } = useToast();
   const { user, client } = useAuth();
   const engineRef = useRef<ManagedAudioEngine | undefined>(undefined);
@@ -122,7 +180,16 @@ export function CalibrationPage() {
   const mountedRef = useRef(true);
   const savePendingRef = useRef(false);
   const expectedRef = useRef<number[]>([]);
-  const [outputLabel, setOutputLabel] = useState('내장 스피커');
+  const tapsRef = useRef<number[]>([]);
+  const baselineRef = useRef(0);
+  const deviceGeneration = useRef(0);
+  const [tapMessage, setTapMessage] = useState('');
+  const hasRouter = useInRouterContext();
+  const [volume, setVolume] = useState(() => readPracticeDefaults().volume);
+  const [activeCalibration, setActiveCalibration] = useState<ActiveCalibration | null>(() =>
+    readActiveCalibration(user?.id),
+  );
+  const [outputLabel, setOutputLabel] = useState(activeCalibration?.outputLabel ?? '내장 스피커');
   const [phase, setPhase] = useState<CalibrationPhase>('idle');
   const [operationError, setOperationError] = useState<{
     action: CalibrationAction;
@@ -136,47 +203,91 @@ export function CalibrationPage() {
   const [bluetoothError, setBluetoothError] = useState<string | null>(null);
   const offset = useMemo(() => (samples.length > 1 ? median(samples.slice(1)) : 0), [samples]);
   const calibrations = useAsync<CalibrationLoadResult>(async () => {
-    const deviceFingerprint = await fingerprint();
-    const local = await localDb.listCalibrations(deviceFingerprint);
-    if (!user) return { items: local, syncWarning: null };
-
+    const deviceFingerprint = outputInstallation();
+    const stored = (await localDb.listCalibrations()).filter((item) =>
+      belongsToOutputOwner(item, user?.id),
+    );
+    const local = stored.filter((item) => item.deviceFingerprint === deviceFingerprint);
+    const previous = stored.filter((item) => item.deviceFingerprint !== deviceFingerprint);
+    if (!user) return { items: local, previous, syncWarning: null };
     try {
       const remote = await client.get<ServerCalibration[]>('/calibrations');
-      const merged = new Map(local.map((item) => [item.outputLabel, item]));
-      const remoteForDevice = remote.filter(
-        (candidate) => candidate.deviceFingerprint === deviceFingerprint,
+      const merged = new Map(
+        local.map((item) => [outputKey(deviceFingerprint, item.outputLabel, user.id), item]),
       );
-      for (const item of remoteForDevice) {
-        const calibration: DeviceCalibration = {
-          ...item,
-          samples: merged.get(item.outputLabel)?.samples ?? [],
-        };
-        merged.set(item.outputLabel, calibration);
-        await localDb.putCalibration(calibration);
+      const other = new Map(previous.map((item) => [item.id, item]));
+      for (const record of remote) {
+        if (record.userId !== user.id || !validCalibration(record)) continue;
+        const key = outputKey(record.deviceFingerprint, record.outputLabel, user.id);
+        if (record.deviceFingerprint !== deviceFingerprint) {
+          other.set(key, fromServer(record, user.id));
+          continue;
+        }
+        const saved = merged.get(key);
+        if (
+          saved &&
+          (saved.pendingSync || Date.parse(saved.updatedAt) >= Date.parse(record.updatedAt))
+        )
+          continue;
+        const item = fromServer(record, user.id, saved);
+        merged.set(key, item);
+        await localDb.putCalibration(item, { source: 'refresh' });
       }
-      return { items: [...merged.values()], syncWarning: null };
+      return { items: [...merged.values()], previous: [...other.values()], syncWarning: null };
     } catch (error) {
       return {
         items: local,
-        syncWarning: `서버 보정값을 동기화하지 못했습니다. ${errorMessage(error)}`,
+        previous,
+        syncWarning: '서버 보정값을 동기화하지 못했습니다. ' + errorMessage(error),
       };
     }
   }, [client, user?.id]);
 
   const measuring = phase === 'starting' || phase === 'running';
   const busy = measuring || phase === 'saving';
-  const wirelessOutput = bluetoothStatus === 'detected' || manualWireless;
+  const wirelessOutput = manualWireless;
+  const canSave =
+    samples.length === TAP_COUNT &&
+    (phase === 'complete' || (phase === 'error' && operationError?.action === 'save')) &&
+    !!outputLabel.trim();
+  const retire = useCallback(() => {
+    engineGenerationRef.current += 1;
+    const engine = engineRef.current;
+    engineRef.current = undefined;
+    expectedRef.current = [];
+    tapsRef.current = [];
+    if (!engine) return;
+    engine.onStopped = null;
+    engine.onInterrupted = null;
+    engine.stop();
+    void engine.dispose().catch((error) => {
+      if (mountedRef.current)
+        notify({
+          title: '오디오 종료를 확인할 수 없습니다.',
+          description: errorMessage(error),
+          tone: 'danger',
+        });
+    });
+  }, [notify]);
+  const invalidate = useCallback(
+    (message: string) => {
+      retire();
+      setSamples([]);
+      setTapMessage('');
+      setOperationError({ action: 'measure', message });
+      setPhase('error');
+    },
+    [retire],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      engineGenerationRef.current += 1;
       bluetoothGenerationRef.current += 1;
-      engineRef.current?.stop();
-      engineRef.current = undefined;
+      retire();
     };
-  }, []);
+  }, [retire]);
 
   useEffect(() => {
     persistBluetoothState(bluetoothStatus, manualWireless);
@@ -204,13 +315,27 @@ export function CalibrationPage() {
     };
 
     void refresh();
-    const handleDeviceChange = () => void refresh();
+    const handleDeviceChange = () => {
+      deviceGeneration.current += 1;
+      setManualWireless(false);
+      setActiveCalibration(null);
+      setOutputLabel('');
+      const nextStep = '새 출력 장치 이름을 입력하거나 저장된 보정을 적용하세요.';
+      if (engineRef.current) invalidate('출력 장치가 변경되었습니다. ' + nextStep);
+      else {
+        setSamples([]);
+        setOperationError(null);
+        setPhase('idle');
+        setTapMessage('출력 장치가 변경되어 자동 보정으로 돌아갔습니다. ' + nextStep);
+      }
+      void refresh();
+    };
     mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
     return () => {
       active = false;
       mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
     };
-  }, []);
+  }, [invalidate]);
 
   async function requestBluetoothPermission() {
     const generation = bluetoothGenerationRef.current + 1;
@@ -233,30 +358,58 @@ export function CalibrationPage() {
   }
 
   async function begin() {
-    const generation = engineGenerationRef.current + 1;
-    engineGenerationRef.current = generation;
-    engineRef.current?.stop();
-    engineRef.current = undefined;
+    if (busy || volume === 0 || !outputLabel.trim()) return;
+    retire();
+    setSamples([]);
     setPhase('starting');
     setOperationError(null);
-
-    const engine = createPlatformAudioEngine();
-    engineRef.current = engine;
+    setTapMessage('');
+    const generation = engineGenerationRef.current;
     try {
+      const engine = createPlatformAudioEngine(volume);
+      engineRef.current = engine;
+      const interrupted = () => {
+        if (mountedRef.current && engineRef.current === engine)
+          invalidate('측정 중 오디오가 중단되었습니다. 출력을 확인한 뒤 다시 측정하세요.');
+      };
+      engine.onInterrupted = interrupted;
+      engine.onStopped = () => {
+        // Native drivers may report natural completion immediately after the
+        // final click, before its corresponding human response arrives.
+        const end = expectedRef.current[TAP_COUNT - 1];
+        const now = performance.now();
+        if (
+          tapsRef.current.length === TAP_COUNT - 1 &&
+          end !== undefined &&
+          differenceMs(now, end) >= -EARLY_MS &&
+          differenceMs(now, end) <= LATE_MS
+        )
+          return;
+        interrupted();
+      };
       await engine.start();
       if (!mountedRef.current || engineGenerationRef.current !== generation) {
         engine.stop();
         return;
       }
-      const startAudio = engine.now() + 0.8;
+      const latency = engine.outputLatency();
+      if (!Number.isFinite(latency) || latency < 0 || latency > 1)
+        throw new Error('출력 지연 시간을 확인할 수 없습니다.');
+      baselineRef.current = latency;
       const audioNow = engine.now();
       const performanceNow = performance.now();
-      expectedRef.current = Array.from({ length: 9 }, (_, index) => {
-        const at = startAudio + index;
-        engine.scheduleClick(at, 'countIn');
-        return performanceNow + (at - audioNow + engine.outputLatency()) * 1000;
-      });
-      setSamples([]);
+      const delays = Array.from(
+        { length: TAP_COUNT },
+        (_, index) => FIRST_CLICK_MS + index * CLICK_INTERVAL_MS,
+      );
+      const clicks = delays.map((delayMs) => ({
+        atAudioTime: audioNow + delayMs / 1000,
+        kind: 'countIn' as const,
+      }));
+      expectedRef.current = delays.map((delayMs) => performanceNow + delayMs + latency * 1000);
+      if (canScheduleAudioBatch(engine))
+        engine.scheduleClicks(clicks, clicks.at(-1)!.atAudioTime + latency + LATE_MS / 1000);
+      else for (const click of clicks) engine.scheduleClick(click.atAudioTime, click.kind);
       setPhase('running');
       notify({
         title: '테스트 클릭을 시작합니다.',
@@ -264,92 +417,185 @@ export function CalibrationPage() {
         tone: 'info',
       });
     } catch (error) {
-      engine.stop();
-      if (engineRef.current === engine) engineRef.current = undefined;
       if (mountedRef.current && engineGenerationRef.current === generation) {
+        retire();
         setPhase('error');
         setOperationError({ action: 'start', message: errorMessage(error) });
       }
     }
   }
 
-  function tap() {
+  // This timeout only bounds input. The audio engine schedules every click.
+  useEffect(() => {
     if (phase !== 'running') return;
-    const index = samples.length;
+    const expected = expectedRef.current[samples.length];
+    if (expected === undefined) return;
+    const generation = engineGenerationRef.current;
+    const timer = window.setTimeout(
+      () => {
+        if (generation === engineGenerationRef.current && tapsRef.current.length === samples.length)
+          invalidate(
+            String(samples.length + 1) + '번째 클릭의 입력을 놓쳤습니다. 처음부터 다시 측정하세요.',
+          );
+      },
+      Math.max(0, Math.ceil(expected + LATE_MS - performance.now()) + 1),
+    );
+    return () => window.clearTimeout(timer);
+  }, [phase, samples.length, invalidate]);
+
+  function tap(at = performance.now()) {
+    if (phase !== 'running') return;
+    const index = tapsRef.current.length;
     const expected = expectedRef.current[index];
     if (expected === undefined) return;
-    const residual = performance.now() - expected;
-    const next = [...samples, residual];
-    setSamples(next);
-    if (next.length >= expectedRef.current.length) {
-      engineGenerationRef.current += 1;
-      engineRef.current?.stop();
-      engineRef.current = undefined;
+    const residual = differenceMs(at, expected);
+    if (residual < -EARLY_MS) {
+      setTapMessage(
+        index === 0 ? '첫 클릭을 기다려 주세요.' : '이미 입력했습니다. 다음 클릭을 기다려 주세요.',
+      );
+      return;
+    }
+    if (!Number.isFinite(residual) || residual > LATE_MS) {
+      invalidate(String(index + 1) + '번째 클릭의 입력을 놓쳤습니다. 처음부터 다시 측정하세요.');
+      return;
+    }
+    setTapMessage('');
+    const next = [...tapsRef.current, residual];
+    tapsRef.current = next;
+    if (next.length === TAP_COUNT) {
+      const valid = next.slice(1);
+      if (differenceMs(Math.max(...valid), Math.min(...valid)) > MAX_SPREAD_MS) {
+        invalidate('탭 시점의 차이가 너무 큽니다. 같은 박에 맞춰 다시 측정하세요.');
+        return;
+      }
+      retire();
       setPhase('complete');
     }
+    setSamples(next);
   }
 
   function cancel() {
-    engineGenerationRef.current += 1;
-    engineRef.current?.stop();
-    engineRef.current = undefined;
+    retire();
+    setSamples([]);
     setPhase('idle');
     setOperationError(null);
+    setTapMessage('');
   }
 
-  async function save() {
-    if (savePendingRef.current || samples.length < 9 || !outputLabel.trim()) return;
+  function apply(item: ActiveCalibration | null) {
+    try {
+      selectCalibration(item, user?.id);
+      setActiveCalibration(item);
+      if (item) setOutputLabel(item.outputLabel);
+      cancel();
+    } catch (error) {
+      notify({
+        title: '보정을 적용하지 못했습니다.',
+        description: errorMessage(error),
+        tone: 'danger',
+      });
+    }
+  }
+
+  async function persist(item: DeviceCalibration, retry = false) {
+    if (savePendingRef.current || !validCalibration(item)) return;
     savePendingRef.current = true;
+    const route = deviceGeneration.current;
     setPhase('saving');
     setOperationError(null);
     try {
-      const deviceFingerprint = await fingerprint();
-      const calibration: DeviceCalibration = {
-        id: `${deviceFingerprint}:${outputLabel.trim().toLowerCase()}`,
-        deviceFingerprint,
-        outputLabel: outputLabel.trim(),
-        offsetMs: offset,
-        samples,
-        updatedAt: new Date().toISOString(),
-      };
-      await localDb.putCalibration(calibration);
-      let serverCalibrationId: string | null = null;
+      if (!retry) await localDb.putCalibration(item);
+      if (!mountedRef.current) return;
+      let stored = item;
       if (user) {
         try {
           const remote = await client.put<ServerCalibration>('/calibrations', {
-            deviceFingerprint,
-            outputLabel: calibration.outputLabel,
-            offsetMs: offset,
+            deviceFingerprint: item.deviceFingerprint,
+            outputLabel: item.outputLabel,
+            offsetMs: item.offsetMs,
           });
-          serverCalibrationId = remote.id;
-          localStorage.setItem('fmr.serverCalibrationId', remote.id);
+          stored = fromServer(remote, user.id, item);
+          if (stored.id !== item.id || stored.offsetMs !== item.offsetMs)
+            throw new Error('서버에서 다른 보정값을 반환했습니다.');
+          await localDb.putCalibration(stored, { source: 'ack', expectedAt: item.updatedAt });
         } catch (error) {
-          if (mountedRef.current) {
+          stored = item;
+          if (mountedRef.current)
             notify({
               title: '이 기기에는 저장했지만 서버와 동기하지 못했습니다.',
               description: errorMessage(error),
               tone: 'info',
             });
-          }
         }
       }
-      localStorage.setItem('fmr.hasCalibration', 'true');
-      localStorage.setItem('fmr.calibrationOffsetMs', String(offset));
       if (!mountedRef.current) return;
       calibrations.reload();
-      setPhase('complete');
+      if (route !== deviceGeneration.current) return;
+      if (!retry || activeCalibration?.outputLabel === item.outputLabel) {
+        selectCalibration(stored, user?.id);
+        setActiveCalibration(stored);
+      }
+      setPhase('idle');
+      setSamples([]);
+      setTapMessage('');
       notify({
         title: '출력 지연 보정을 저장했습니다.',
-        description: `양수 ${offset.toFixed(1)}ms는 클릭을 그만큼 앞당겨 예약합니다.${serverCalibrationId ? ' 앙상블 세션에도 적용됩니다.' : ''}`,
+        description: offsetDescription(stored.offsetMs),
         tone: 'success',
       });
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && route === deviceGeneration.current) {
         setPhase('error');
-        setOperationError({ action: 'save', message: errorMessage(error) });
+        if (retry || samples.length !== TAP_COUNT) {
+          notify({
+            title: '보정을 저장하지 못했습니다.',
+            description: errorMessage(error),
+            tone: 'danger',
+          });
+        } else setOperationError({ action: 'save', message: errorMessage(error) });
       }
     } finally {
       savePendingRef.current = false;
+    }
+  }
+
+  function save(previous?: DeviceCalibration) {
+    if (!previous && !canSave) return;
+    try {
+      const deviceFingerprint = outputInstallation();
+      const label = previous?.outputLabel ?? outputLabel.trim();
+      const id = outputKey(deviceFingerprint, label, user?.id);
+      const existing = calibrations.data?.items.find((item) => item.id === id);
+      if (
+        previous &&
+        existing &&
+        !window.confirm('같은 이름의 출력 장치에 저장된 보정값을 교체할까요?')
+      )
+        return;
+      return persist({
+        id,
+        deviceFingerprint,
+        ownerId: user?.id ?? null,
+        outputLabel: existing?.outputLabel ?? label,
+        offsetMs: previous?.offsetMs ?? offset,
+        samples: previous?.samples ?? samples,
+        updatedAt: new Date().toISOString(),
+        ...(user ? { pendingSync: true } : {}),
+        ...(!previous
+          ? { outputLatencySec: baselineRef.current }
+          : previous.outputLatencySec !== undefined
+            ? { outputLatencySec: previous.outputLatencySec }
+            : {}),
+      });
+    } catch (error) {
+      setPhase('error');
+      if (previous)
+        notify({
+          title: '보정을 연결하지 못했습니다.',
+          description: errorMessage(error),
+          tone: 'danger',
+        });
+      else setOperationError({ action: 'save', message: errorMessage(error) });
     }
   }
 
@@ -361,7 +607,7 @@ export function CalibrationPage() {
         : '확인 필요';
   const bluetoothDescription =
     bluetoothStatus === 'detected'
-      ? '현재 출력 목록에서 무선 오디오 장치를 찾았습니다.'
+      ? '목록에 무선 장치가 있습니다. 실제 출력이 무선이면 아래에서 직접 선택하세요.'
       : bluetoothStatus === 'not-detected'
         ? '권한이 허용된 출력 목록에서 무선 장치를 찾지 못했습니다.'
         : '장치 이름이 가려져 있거나 이 브라우저가 출력 목록을 제공하지 않았습니다.';
@@ -374,6 +620,7 @@ export function CalibrationPage() {
         description="기기와 출력 장치가 만드는 지연을 측정해 앙상블 클릭 시점을 보정합니다."
       />
 
+      {hasRouter ? <SessionReturn /> : null}
       <Card className="calibration-device" aria-labelledby="calibration-device-title">
         <div className="calibration-device__heading">
           <Radio size={24} aria-hidden />
@@ -393,6 +640,10 @@ export function CalibrationPage() {
               </StatusBadge>
             </div>
             <p className="subtle">{bluetoothDescription}</p>
+            <p className="subtle">
+              출력 이름 확인에는 마이크 권한이 필요할 수 있습니다. 확인 후 마이크를 바로 끄며
+              녹음하지 않습니다.
+            </p>
           </div>
         </div>
         {bluetoothError ? (
@@ -401,7 +652,10 @@ export function CalibrationPage() {
           </p>
         ) : null}
         <div className="calibration-device__actions">
-          <Button onClick={() => void requestBluetoothPermission()} disabled={bluetoothChecking}>
+          <Button
+            onClick={() => void requestBluetoothPermission()}
+            disabled={bluetoothChecking || busy}
+          >
             <RotateCcw size={17} aria-hidden />
             {bluetoothChecking ? '장치 확인 중…' : '권한 허용 후 다시 확인'}
           </Button>
@@ -409,11 +663,12 @@ export function CalibrationPage() {
             <input
               type="checkbox"
               checked={manualWireless}
+              disabled={busy}
               onChange={(event) => setManualWireless(event.target.checked)}
             />
             <span>
               <strong>무선 출력 사용 중</strong>
-              <small>자동 감지가 어려우면 직접 선택하세요.</small>
+              <small>이 기기의 현재 출력에 맞춰 선택하세요.</small>
             </span>
           </label>
         </div>
@@ -436,24 +691,47 @@ export function CalibrationPage() {
           <Headphones size={28} aria-hidden />
           <div>
             <h2>탭 캘리브레이션</h2>
-            <p className="subtle">첫 탭은 적응 표본으로 제외하고 나머지 중앙값을 사용합니다.</p>
+            <p className="subtle">
+              클릭을 듣고 9회 누르세요. 첫 탭을 제외한 중앙값으로 계산하며 사람의 반응 시간이 포함된
+              추정치입니다.
+            </p>
           </div>
         </div>
         <Field
           label="출력 장치 이름"
           value={outputLabel}
-          onChange={(event) => setOutputLabel(event.target.value)}
+          onChange={(event) => {
+            if (samples.length) cancel();
+            setOutputLabel(event.target.value);
+          }}
           disabled={busy}
         />
+        <label>
+          테스트 클릭 음량 {Math.round(volume * 100)}%
+          <input
+            aria-label="테스트 클릭 음량"
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={volume}
+            disabled={busy}
+            onChange={(event) => setVolume(Number(event.target.value))}
+          />
+        </label>
+        {volume === 0 ? (
+          <p role="status">현재 음소거 상태입니다. 테스트 음량을 높인 뒤 시작하세요.</p>
+        ) : null}
         <div className="cluster calibration-actions">
-          <Button variant="primary" onClick={() => void begin()} disabled={busy}>
+          <Button
+            variant="primary"
+            onClick={() => void begin()}
+            disabled={busy || volume === 0 || !outputLabel.trim()}
+          >
             <RotateCcw size={18} aria-hidden />
             {phase === 'starting' ? '오디오 시작 중…' : samples.length ? '다시 측정' : '측정 시작'}
           </Button>
-          <Button
-            onClick={() => void save()}
-            disabled={measuring || phase === 'saving' || samples.length < 9 || !outputLabel.trim()}
-          >
+          <Button onClick={() => void save()} disabled={!canSave}>
             <CheckCircle2 size={18} aria-hidden />
             {phase === 'saving' ? '저장 중…' : '이 장치에 저장'}
           </Button>
@@ -475,23 +753,54 @@ export function CalibrationPage() {
             <span>
               {operationError.action === 'start'
                 ? '오디오 엔진을 시작하지 못했습니다.'
-                : '보정값을 저장하지 못했습니다.'}{' '}
+                : operationError.action === 'measure'
+                  ? '측정을 완료하지 못했습니다.'
+                  : '보정값을 저장하지 못했습니다.'}{' '}
               {operationError.message}
             </span>
             <Button
               size="compact"
-              onClick={() => (operationError.action === 'start' ? void begin() : void save())}
+              disabled={
+                operationError.action === 'save' ? !canSave : volume === 0 || !outputLabel.trim()
+              }
+              onClick={() => (operationError.action === 'save' ? void save() : void begin())}
             >
               다시 시도
             </Button>
           </div>
         ) : null}
+        {tapMessage ? <p role="status">{tapMessage}</p> : null}
+        {phase === 'complete' ? <p role="status">{offsetDescription(offset)}</p> : null}
         <button
           className={
             phase === 'running' ? 'calibration-tap calibration-tap--running' : 'calibration-tap'
           }
           type="button"
-          onClick={tap}
+          onPointerDown={(event) => {
+            if (event.isPrimary === false || event.button !== 0) return;
+            tap(
+              event.timeStamp > 0 && event.timeStamp <= performance.now()
+                ? event.timeStamp
+                : performance.now(),
+            );
+          }}
+          onPointerCancel={(event) => {
+            if (event.isPrimary !== false && phase === 'running')
+              invalidate('입력이 취소되었습니다. 다시 측정하세요.');
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== ' ' && event.key !== 'Enter') return;
+            event.preventDefault();
+            if (!event.repeat)
+              tap(
+                event.timeStamp > 0 && event.timeStamp <= performance.now()
+                  ? event.timeStamp
+                  : performance.now(),
+              );
+          }}
+          onClick={(event) => {
+            if (event.detail === 0) tap();
+          }}
           disabled={phase !== 'running'}
         >
           <span className="fmr-tabular">{phase === 'running' ? samples.length + 1 : 'TAP'}</span>
@@ -521,6 +830,22 @@ export function CalibrationPage() {
 
       <section className="saved-calibrations" aria-labelledby="saved-calibrations-title">
         <h2 id="saved-calibrations-title">저장된 보정</h2>
+        <p>
+          {activeCalibration
+            ? '현재 적용 중 · ' +
+              activeCalibration.outputLabel +
+              ' · ' +
+              activeCalibration.offsetMs.toFixed(1) +
+              'ms'
+            : '현재 자동 보정 사용 중'}
+        </p>
+        <Button disabled={busy || !activeCalibration} onClick={() => apply(null)}>
+          자동 보정 사용
+        </Button>
+        <p className="subtle">
+          실제 출력 장치가 바뀌면 확인 후 다시 선택하세요. 장치 목록 변경을 감지하면 자동 보정으로
+          돌아갑니다.
+        </p>
         {calibrations.loading && calibrations.data === null ? (
           <div className="loading-panel" role="status" aria-live="polite" aria-busy="true">
             이 기기의 보정값을 불러오는 중…
@@ -549,8 +874,40 @@ export function CalibrationPage() {
               <small>{new Date(item.updatedAt).toLocaleDateString('ko-KR')}</small>
             </span>
             <StatusBadge tone="success">{item.offsetMs.toFixed(1)}ms</StatusBadge>
+            <Button
+              onClick={() => apply(item)}
+              disabled={busy}
+              aria-label={item.outputLabel + ' 보정 적용'}
+            >
+              적용
+            </Button>
+            {item.pendingSync ? (
+              <Button disabled={busy} onClick={() => void persist(item, true)}>
+                동기화 대기 · 다시 시도
+              </Button>
+            ) : null}
           </Card>
         ))}
+        {calibrations.data?.previous.length ? (
+          <details>
+            <summary>이전 설치 또는 다른 기기의 보정값 연결</summary>
+            <p>
+              현재 출력과 같은 장치인지 이름과 측정일을 확인하세요. 예전 기록은 기준 지연이 없으면
+              현재 기기의 추정치를 사용합니다.
+            </p>
+            {calibrations.data.previous.map((item) => (
+              <Card key={item.id}>
+                <p>
+                  {item.outputLabel} · {new Date(item.updatedAt).toLocaleString('ko-KR')} ·{' '}
+                  {item.offsetMs.toFixed(1)}ms
+                </p>
+                <Button disabled={busy} onClick={() => void save(item)}>
+                  이 기기에 연결하고 적용
+                </Button>
+              </Card>
+            ))}
+          </details>
+        ) : null}
       </section>
     </div>
   );

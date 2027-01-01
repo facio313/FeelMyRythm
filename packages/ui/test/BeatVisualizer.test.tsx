@@ -1275,4 +1275,137 @@ describe('BeatVisualizer announcements', () => {
     expect(Number(context.fillRect.mock.calls[0]?.[2])).toBeGreaterThan(0);
     expect(context.fillStyle).toBe('#626a78');
   });
+
+  it('distinguishes successive 0 cues before a two-measure entry', () => {
+    let frame: BeatFrame = {
+      accent: 1,
+      beatCount: 4,
+      beatIndex: 0,
+      progress: 0,
+      measureNumber: 9,
+      isCountIn: true,
+      countInValue: 1,
+      countInMeasure: 1,
+      countInMeasures: 2,
+    };
+    const { container } = render(
+      <BeatVisualizer countInDisplay="overlay" frameSource={() => frame} running />,
+    );
+    expect(container.querySelector('.fmr-count-in')).toHaveTextContent('예비박 1/2마디');
+    frame = { ...frame, countInMeasure: 2 };
+    advance();
+    expect(container.querySelector('[aria-live]')).toHaveTextContent('마지막 예비 마디 0');
+  });
+
+  it('announces each pass of a one-beat measure and identifies a held beat', () => {
+    let frame: BeatFrame = {
+      accent: 2,
+      beatCount: 1,
+      beatIndex: 0,
+      progress: 0,
+      measureNumber: 1,
+      pass: 1,
+    };
+    const { container } = render(<BeatVisualizer frameSource={() => frame} running />);
+    expect(container.querySelector('[aria-live]')).toHaveTextContent('1마디 시작');
+    frame = { ...frame, pass: 2 };
+    advance();
+    expect(container.querySelector('[aria-live]')).toHaveTextContent('2회차');
+    const second = screen.getByText(/2회차/);
+    advance();
+    expect(screen.getByText(/2회차/)).toBe(second);
+    frame = { ...frame, pass: 3 };
+    advance();
+    expect(container.querySelector('[aria-live]')).toHaveTextContent('3회차');
+    frame = { ...frame, beatIndex: 2, beatCount: 4, isFermata: true };
+    advance();
+    expect(container.querySelector('[aria-live]')).toHaveTextContent('3박 페르마타');
+    expect(context.fillText.mock.calls.at(-1)?.[0]).toBe('3박 페르마타');
+  });
+
+  it.each(['beats', 'number'] as const)(
+    'keeps the first, middle and last held beat in the %s view',
+    (variant) => {
+      let frame: BeatFrame = {
+        accent: 2,
+        beatCount: 4,
+        beatIndex: 0,
+        progress: 0,
+        measureNumber: 1,
+      };
+      const { container } = render(
+        <BeatVisualizer frameSource={() => frame} variant={variant} running />,
+      );
+      for (const beatIndex of [0, 2, 3]) {
+        for (const progress of [0, 0.5, 0.99]) {
+          frame = { ...frame, measureNumber: 1, beatIndex, isFermata: true, progress };
+          context.fillText.mockClear();
+          advance();
+          const label = String(beatIndex + 1) + (variant === 'beats' ? '박 페르마타' : '');
+          expect(context.fillText.mock.calls.map(([text]) => String(text))).toEqual([label]);
+          if (variant === 'beats')
+            expect(container.querySelector('[aria-live]')).toHaveTextContent(label);
+        }
+        frame = {
+          ...frame,
+          measureNumber: beatIndex === 3 ? 2 : 1,
+          beatIndex: (beatIndex + 1) % 4,
+          isFermata: false,
+          progress: 0,
+        };
+        context.fillText.mockClear();
+        advance();
+        const labels = context.fillText.mock.calls.map(([text]) => String(text));
+        expect(labels).toContain(String(frame.beatIndex + 1));
+        expect(labels.join('')).not.toContain('페르마타');
+      }
+    },
+  );
+
+  it('keeps a distinct subdivision radius and one tick for each elapsed division', () => {
+    let frame: BeatFrame = { accent: 2, beatCount: 4, beatIndex: 0, progress: 0.25 };
+    render(<BeatVisualizer frameSource={() => frame} showProgress={false} running />);
+    const downbeatRadius = context.arc.mock.calls[0]![2] as number;
+    frame = { ...frame, accent: 1, beatIndex: 1 };
+    context.arc.mockClear();
+    advance();
+    const normalRadius = context.arc.mock.calls[1]![2] as number;
+    expect(normalRadius).toBeLessThan(downbeatRadius);
+    for (const subdivisionIndex of [1, 2, 3]) {
+      frame = { ...frame, isSubdivision: true, subdivisionIndex, accent: 0 };
+      context.arc.mockClear();
+      context.fillRect.mockClear();
+      context.fillText.mockClear();
+      advance();
+      expect(context.arc.mock.calls[1]![2]).toBeLessThan(normalRadius);
+      expect(context.fillRect).toHaveBeenCalledTimes(subdivisionIndex);
+      expect(context.fillText.mock.calls[1]?.[0]).toBe('2');
+    }
+  });
+
+  it('updates reduced motion during playback without hiding subdivision marks', () => {
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => motion),
+    );
+    let frame: BeatFrame = { accent: 2, beatCount: 4, beatIndex: 0, progress: 0.5 };
+    render(<BeatVisualizer frameSource={() => frame} running />);
+    expect(context.fillRect).toHaveBeenCalledTimes(2);
+    context.fillRect.mockClear();
+    Object.defineProperty(motion, 'matches', { value: true, configurable: true });
+    advance();
+    expect(context.fillRect).toHaveBeenCalledTimes(1);
+    frame = { ...frame, isSubdivision: true, subdivisionIndex: 3, accent: 0 };
+    context.fillRect.mockClear();
+    advance();
+    expect(context.fillRect).toHaveBeenCalledTimes(4);
+    Object.defineProperty(motion, 'matches', { value: false });
+    frame = { ...frame, beatIndex: 1, isSubdivision: false, accent: 1 };
+    context.fillRect.mockClear();
+    context.fillText.mockClear();
+    advance();
+    expect(context.fillRect).toHaveBeenCalledTimes(2);
+    expect(context.fillText.mock.calls[1]?.[0]).toBe('2');
+  });
 });

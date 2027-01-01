@@ -1,14 +1,71 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Barrier
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, update
 
-from app.models import SharedPracticeVersion
+from app.models import GroupMember, SharedPracticeVersion
 
-from .conftest import auth
+from .conftest import auth, tempo_map
 from .test_scores_logs_musicxml import _uploaded_score
+
+
+def test_duplicate_requests_converge_without_consuming_another_leaders_tag_revision(
+    client: TestClient, ensemble: dict[str, Any]
+) -> None:
+    owner = auth(ensemble["owner"]["accessToken"])
+    leader = auth(ensemble["leader"]["accessToken"])
+    piece = ensemble["repertoire"]["id"]
+    score = _uploaded_score(client, ensemble)["id"]
+    assert client.put(
+        f"/api/repertoire/{piece}/tempomap",
+        headers=owner,
+        json={"expectedRevision": 0, "data": tempo_map(piece)},
+    ).is_success
+    path = f"/api/scores/{score}/practice-versions"
+    content = {
+        "name": "Same take",
+        "tempoMapRevision": 1,
+        "startMeasure": 2,
+        "withCountIn": False,
+        "selectedPartIds": [],
+        "expectedMeasureMapRevision": 0,
+        "expectedMeasureMapId": None,
+        "tags": ["야간", "천천히"],
+        "requestId": str(uuid4()),
+    }
+    start = Barrier(2)
+
+    def submit() -> dict[str, Any]:
+        start.wait(timeout=5)
+        response = client.post(path, headers=owner, json=content)
+        assert response.status_code == 201
+        result: dict[str, Any] = response.json()
+        return result
+
+    with ThreadPoolExecutor(2) as pool:
+        pending = [pool.submit(submit) for _ in range(2)]
+        first, retry = [task.result(timeout=12) for task in pending]
+    assert first == retry
+    assert client.get(path, headers=leader).json() == [first]
+    tags_path = f"{path}/{first['id']}/tags"
+    for labels in (["야간", "천천히"], [" 야간 ", "천천히 ", " "], ["야간", "천천히", "야간"]):
+        unchanged = client.put(tags_path, headers=owner, json={"tags": labels, "expectedTagRevision": 1})
+        assert unchanged.status_code == 200
+        assert unchanged.json() == first
+    changed = client.put(tags_path, headers=leader, json={"tags": ["공연"], "expectedTagRevision": 1})
+    assert changed.status_code == 200
+    assert changed.json()["tagRevision"] == 2
+    assert client.post(path, headers=owner, json=content).json() == changed.json()
+    copy = client.post(path, headers=owner, json={**content, "requestId": str(uuid4())})
+    assert copy.status_code == 201
+    assert copy.json()["id"] != first["id"]
+    assert copy.json()["tags"] == content["tags"]
+    assert len(client.get(path, headers=leader).json()) == 2
 
 
 def test_group_version_discovery_scopes_projects_filters_before_paging_and_reads_only_summaries(
@@ -98,6 +155,105 @@ def test_group_version_discovery_scopes_projects_filters_before_paging_and_reads
     assert all("measure_map" not in q and "music_xml" not in q and " LIMIT " in q for q in reads)
 
 
+def test_score_version_picker_fetches_one_set_of_lightweight_summaries(
+    client: TestClient, ensemble: dict[str, Any]
+) -> None:
+    member = auth(ensemble["member"]["accessToken"])
+    score = _uploaded_score(client, ensemble)["id"]
+    database = client.app.state.database
+    queries: list[str] = []
+    with database.session_factory() as db:
+        db.add_all(
+            SharedPracticeVersion(
+                score_id=score,
+                name=f"Take {n}",
+                tempo_map_revision=1,
+                start_measure=n + 1,
+                with_count_in=True,
+                selected_part_ids=["P1"],
+                selected_part_names={"P1": "Viola"},
+            )
+            for n in range(100)
+        )
+        db.commit()
+
+    def record(
+        _conn: object, _cursor: object, statement: str, _params: object, _ctx: object, _many: bool
+    ) -> None:
+        if "shared_practice_versions" in statement:
+            queries.append(statement)
+
+    event.listen(database.engine, "before_cursor_execute", record)
+    try:
+        response = client.get(f"/api/scores/{score}/practice-versions", headers=member)
+    finally:
+        event.remove(database.engine, "before_cursor_execute", record)
+    assert response.status_code == 200
+    rows = response.json()
+    assert len(rows) == 100
+    assert {row["startMeasure"] for row in rows} == set(range(1, 101))
+    assert all(
+        {"selectedPartNames", "selectedPartIds", "accompaniment", "measureMap"}.isdisjoint(row)
+        for row in rows
+    )
+    assert len(queries) == 1
+    for column in ("selected_part_ids", "selected_part_names", "measure_map", "music_xml"):
+        assert column not in queries[0]
+
+
+def test_role_loss_during_original_read_prevents_group_version_creation(
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.routers import practice_versions
+
+    from .conftest import tempo_map
+    from .test_accompaniment_files import MIME, XML
+
+    headers = auth(ensemble["leader"]["accessToken"])
+    repertoire = ensemble["repertoire"]["id"]
+    assert client.put(
+        f"/api/repertoire/{repertoire}/tempomap",
+        headers=headers,
+        json={"expectedRevision": 0, "data": tempo_map(repertoire)},
+    ).is_success
+    score = _uploaded_score(
+        client, ensemble, filename="parts.musicxml", payload=XML.encode(), content_type=MIME
+    )["id"]
+    path = f"/api/scores/{score}/practice-versions"
+    original_read = practice_versions.original_part_ids
+
+    def demote_during_read(*args: Any) -> set[str]:
+        parts = original_read(*args)
+        with client.app.state.database.session_factory() as other:
+            other.execute(
+                update(GroupMember)
+                .where(
+                    GroupMember.group_id == ensemble["group"]["id"],
+                    GroupMember.user_id == ensemble["leader"]["user"]["id"],
+                )
+                .values(role="member")
+            )
+            other.commit()
+        return parts
+
+    monkeypatch.setattr(practice_versions, "original_part_ids", demote_during_read)
+    result = client.post(
+        path,
+        headers=headers,
+        json={
+            "name": "Lost role",
+            "tempoMapRevision": 1,
+            "startMeasure": 1,
+            "withCountIn": True,
+            "expectedMeasureMapId": None,
+            "expectedMeasureMapRevision": 0,
+            "selectedPartIds": ["P1"],
+        },
+    )
+    assert result.status_code == 403, result.text
+    assert client.get(path, headers=headers).json() == []
+
+
 def test_selected_names_follow_the_saved_source_and_disappear_on_withdrawal(
     client: TestClient, ensemble: dict[str, Any]
 ) -> None:
@@ -185,6 +341,7 @@ def test_selected_names_follow_the_saved_source_and_disappear_on_withdrawal(
     assert client.get(d, headers=member).json()["selectedPartNames"] == {}
     path = f"/api/scores/{original}/practice-versions"
     for rejected in (
+        {"selectedPartIds": ["P1"]},
         {"selectedPartNames": {"P1": "Voice"}},
         {"selectedPartNames": {"P2": "x" * 257}},
         {"withBeatClicks": "false"},
@@ -239,7 +396,18 @@ def test_saved_score_classification_survives_source_edits_and_distinguishes_lega
     )
 
     def save(name: str) -> dict[str, Any]:
-        res = client.post(versions, headers=leader, json={**base, "name": name})
+        settings = client.get(api + "/settings", headers=leader).json()
+        current = settings["measureMap"]
+        res = client.post(
+            versions,
+            headers=leader,
+            json={
+                **base,
+                "name": name,
+                "expectedMeasureMapId": current["id"] if current else None,
+                "expectedMeasureMapRevision": current["revision"] if current else 0,
+            },
+        )
         assert res.status_code == 201, res.text
         return res.json()
 
@@ -263,6 +431,9 @@ def test_saved_score_classification_survives_source_edits_and_distinguishes_lega
         db.commit()
         older = legacy.id
     assert client.patch(api, headers=leader, json={"kind": "full", "instrument": ""}).status_code == 200
+    stale = client.post(versions, headers=leader, json={**base, "name": "Stale settings"})
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "practice_mapping_changed"
     blank = save("No instrument")
     assert (blank["kind"], blank["instrument"]) == ("full", "")
     assert client.patch(api, headers=leader, json={"kind": "full", "instrument": "Cello"}).status_code == 200

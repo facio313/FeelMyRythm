@@ -1161,3 +1161,84 @@ def test_group_invite_waits_for_target_email_verification(
     )
     assert verified.status_code == 200
     assert invite().status_code == 201
+
+
+def test_link_preview_is_non_consuming_and_owner_confirms_display_name(
+    client: TestClient, mail_sender: FakeMailSender
+) -> None:
+    address = "ensemble-mate@example.com"
+    return_id = "c9200f67-b676-4061-9b75-cd0577461913"
+    request = client.post(
+        "/api/auth/register", json={"email": address, "displayName": "Initial", "returnId": return_id}
+    )
+    assert request.status_code == 201
+    assert int(request.headers["retry-after"]) > 0
+    token = mail_sender.latest_token_for(address)
+    path = "/api/auth/email-link"
+    payload = {"kind": "registration", "token": token}
+    first = client.post(path, json=payload)
+    assert first.headers["cache-control"] == "no-store"
+    assert first.json()["maskedEmail"] == "e***@example.com"
+    assert first.json()["returnId"] == return_id
+    assert first.json()["displayName"] == "Initial"
+    assert address not in first.text
+    assert client.post(path, json=payload).json() == first.json()
+    assert client.post(path, json={**payload, "kind": "password-reset"}).status_code == 400
+    password = "piano-player"
+    confirm = {
+        "token": token,
+        "password": password,
+        "passwordConfirmation": password,
+        "displayName": "  Final  ",
+    }
+    result = client.post("/api/auth/verify-email", json=confirm)
+    assert result.status_code == 200
+    assert result.json()["user"]["displayName"] == "Final"
+    assert result.json()["user"]["id"] == first.json()["userId"]
+    assert client.post(path, json=payload).status_code == 400
+    assert client.post("/api/auth/request-password-reset", json={"email": address}).status_code == 202
+    reset = mail_sender.latest_password_reset_token_for(address)
+    payload = {"kind": "password-reset", "token": reset}
+    preview = client.post(path, json=payload).json()
+    assert preview["userId"] == first.json()["userId"]
+    assert preview["displayName"] is None
+    assert (
+        client.post(
+            "/api/auth/reset-password",
+            json={
+                "token": reset,
+                "password": password,
+                "passwordConfirmation": password,
+            },
+        ).status_code
+        == 200
+    )
+    assert client.post(path, json=payload).status_code == 400
+
+
+def test_sso_me_refreshes_only_profile_and_rejects_email_conflict(
+    settings: Settings,
+    mail_sender: FakeMailSender,
+) -> None:
+    with TestClient(
+        create_app(
+            managed_sso_settings(settings), google_verifier=FakeGoogleVerifier(), mail_sender=mail_sender
+        )
+    ) as client:
+        alpha = client.post("/api/auth/sso", headers=sso_headers("alpha", "alpha@example.com")).json()
+        assert (
+            client.post("/api/auth/sso", headers=sso_headers("beta", "beta@example.com")).status_code == 200
+        )
+        bearer = auth(alpha["accessToken"])
+        changed = {**bearer, **sso_headers("alpha", "changed@example.com", display_name="New name")}
+        profile = client.get("/api/users/me", headers=changed)
+        assert profile.status_code == 200
+        assert profile.json()["id"] == alpha["user"]["id"]
+        assert profile.json()["email"] == "changed@example.com"
+        assert profile.json()["displayName"] == "New name"
+        collision = {**bearer, **sso_headers("alpha", "beta@example.com")}
+        assert client.get("/api/users/me", headers=collision).status_code == 409
+        assert client.get("/api/users/me", headers=changed).json() == profile.json()
+        assert client.post(
+            "/api/auth/email-link", json={"kind": "registration", "token": "expired"}
+        ).status_code in (403, 404)

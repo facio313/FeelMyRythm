@@ -65,6 +65,9 @@ def list_group_versions(
             version.id,
             version.name,
             version.created_at,
+            version.start_measure,
+            version.practice_loop,
+            version.practice_speed_percent,
             version.tags,
             version.tag_revision,
             version.selected_part_ids,
@@ -99,8 +102,13 @@ def list_group_versions(
         name_match = exists(
             select(1).select_from(names).where(names.c.value.icontains(term, autoescape=True))
         )
+        tag_terms = {term}
+        if term.startswith("#") and len(term) > 1:
+            tag_terms.add(term[1:])
         tag_match = exists(
-            select(1).select_from(tag_values).where(tag_values.c.value.icontains(term, autoescape=True))
+            select(1)
+            .select_from(tag_values)
+            .where(or_(*(tag_values.c.value.icontains(value, autoescape=True) for value in tag_terms)))
         )
         columns = (version.name, Project.name, RepertoireItem.title, instrument_at_save, Score.filename)
         query = query.where(
@@ -137,7 +145,7 @@ def list_group_versions(
     page = [row for row in rows[:PAGE_SIZE] if row["id"] is not None]
     versions = [
         GroupPracticeLibraryEntry.model_validate(
-            {key: value for key, value in row.items() if key not in {"created_at", "available_tags"}}
+            {key: value for key, value in row.items() if key != "available_tags"}
         )
         for row in page
     ]

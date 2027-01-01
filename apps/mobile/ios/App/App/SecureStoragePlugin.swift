@@ -1,5 +1,8 @@
 import Capacitor
 import Security
+#if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
+import WebKit
+#endif
 
 @objc(SecureStoragePlugin)
 public final class SecureStoragePlugin: CAPPlugin, CAPBridgedPlugin {
@@ -27,10 +30,12 @@ public final class SecureStoragePlugin: CAPPlugin, CAPBridgedPlugin {
             call.resolve(["value": NSNull()])
             return
         }
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8) else {
+        guard status == errSecSuccess else {
             call.reject("Secure value could not be read")
+            return
+        }
+        guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+            call.reject("Secure value has invalid encoding", "FMR_INVALID_SECURE_VALUE")
             return
         }
         call.resolve(["value": value])
@@ -86,9 +91,73 @@ public final class SecureStoragePlugin: CAPPlugin, CAPBridgedPlugin {
     }
 }
 
+extension CAPPlugin {
+    // Capacitor 8.6 resets the existing plugins on a main-document navigation
+    // or a WebKit process exit. Drain the previous document's plugin calls first.
+    func afterDocumentReset(_ action: @escaping () -> Void) {
+        eventListeners?.removeAllObjects()
+        if let queue = (bridge as? CapacitorBridge)?.dispatchQueue {
+            queue.async(execute: DispatchWorkItem(block: action))
+        } else {
+            action()
+        }
+    }
+}
+
 public final class FMRBridgeViewController: CAPBridgeViewController {
+    var pendingSceneLinks: (() -> Void)?
+
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        let deliver = pendingSceneLinks
+        pendingSceneLinks = nil
+        deliver?()
+#if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
+        runPlaybackSmoke()
+#endif
+    }
+
+#if DEBUG && targetEnvironment(simulator) && FMR_NATIVE_SMOKE
+    // Only built by the simulator CI job. Never accept a script from a URL or launch argument.
+    private var checkingPlayback = false
+    private func runPlaybackSmoke() {
+        guard !checkingPlayback else { return }
+        checkingPlayback = true
+        guard let source = Bundle.main.url(forResource: "playback", withExtension: "mjs", subdirectory: "public"),
+              let script = try? String(contentsOf: source, encoding: .utf8) else {
+            reportSmoke("failed:fixture")
+            return
+        }
+        checkPlayback(script)
+    }
+
+    private func checkPlayback(_ script: String) {
+        webView?.evaluateJavaScript(script) { [weak self] value, _ in
+            guard let self = self else { return }
+            if let result = value as? String, result == "passed" || result.hasPrefix("failed:") {
+                self.reportSmoke(result)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.checkPlayback(script) }
+            }
+        }
+    }
+
+    private func reportSmoke(_ result: String) {
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        do {
+            try result.write(to: directory.appendingPathComponent("fmr-playback-result"), atomically: true, encoding: .utf8)
+        } catch {
+            assertionFailure("Could not report the simulator playback result")
+        }
+    }
+#endif
+
     public override func capacitorDidLoad() {
         bridge?.registerPluginInstance(SecureStoragePlugin())
+        bridge?.registerPluginInstance(FileExportPlugin())
+        if Bundle.main.bundleIdentifier == CentralLoginRequest.scheme {
+            bridge?.registerPluginInstance(CentralAuthPlugin())
+        }
         bridge?.registerPluginInstance(NativeAudioPlugin())
     }
 }

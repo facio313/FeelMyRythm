@@ -15,6 +15,8 @@ export interface WebAudioEngineOptions {
   /** Injecting a context is useful when sharing a context or testing. */
   context?: AudioContext;
   contextFactory?: () => AudioContext;
+  /** Only used for owned contexts. The browser may choose another buffer size. */
+  latencyHint?: AudioContextLatencyCategory;
   /** Missing kinds receive deterministic built-in PCM clicks. */
   samples?: Partial<Record<ClickKind, ClickSampleSource>>;
   volume?: number;
@@ -58,7 +60,8 @@ export class WebAudioEngine implements AudioEngine {
   constructor(options: WebAudioEngineOptions = {}) {
     this.context = options.context ?? null;
     this.ownsContext = options.context === undefined;
-    this.contextFactory = options.contextFactory ?? createBrowserAudioContext;
+    const latencyHint = options.latencyHint ?? 'interactive';
+    this.contextFactory = options.contextFactory ?? (() => createBrowserAudioContext(latencyHint));
     this.configuredSamples = options.samples ?? {};
     this.volume = normalizeVolume(options.volume ?? 0.8);
   }
@@ -291,11 +294,11 @@ export class WebAudioEngine implements AudioEngine {
   outputLatency(): number {
     const context = this.context;
     if (context === null) return 0;
-    const base = finiteNonNegative(context.baseLatency);
-    const output = finiteNonNegative(
+    const base = reportedLatency(context.baseLatency);
+    const output = reportedLatency(
       (context as AudioContext & { readonly outputLatency?: number }).outputLatency ?? 0,
     );
-    return base + output;
+    return base + output <= MAX_REPORTED_LATENCY_SEC ? base + output : base;
   }
 
   setVolume(volume: number): void {
@@ -405,7 +408,9 @@ export async function closeBrowserAudioContext(context: AudioContext): Promise<v
   if (context.state !== 'closed') await context.close();
 }
 
-export function createBrowserAudioContext(): AudioContext {
+export function createBrowserAudioContext(
+  latencyHint: AudioContextLatencyCategory = 'interactive',
+): AudioContext {
   type AudioContextConstructor = new (options?: AudioContextOptions) => AudioContext;
   const browserGlobal = globalThis as typeof globalThis & {
     AudioContext?: AudioContextConstructor;
@@ -418,7 +423,7 @@ export function createBrowserAudioContext(): AudioContext {
       'This browser does not provide the Web Audio API.',
     );
   }
-  return new Constructor({ latencyHint: 'interactive' });
+  return new Constructor({ latencyHint });
 }
 
 function createDefaultClickBuffer(context: AudioContext, kind: ClickKind): AudioBuffer {
@@ -461,8 +466,13 @@ function deterministicNoise(index: number): number {
   return (value - Math.floor(value)) * 2 - 1;
 }
 
-function finiteNonNegative(value: number): number {
-  return Number.isFinite(value) && value > 0 ? value : 0;
+// WebKit may report a value in the tens of thousands of seconds before the
+// first output frame. Keep valid components and re-read both on the next call.
+// Match the range accepted for a saved output calibration.
+const MAX_REPORTED_LATENCY_SEC = 1;
+
+function reportedLatency(value: number): number {
+  return Number.isFinite(value) && value > 0 && value <= MAX_REPORTED_LATENCY_SEC ? value : 0;
 }
 
 function normalizeVolume(value: number): number {

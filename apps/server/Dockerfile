@@ -50,6 +50,12 @@ COPY apps/server/tests ./tests
 CMD ["portfolio-auth-mode", "exec", "--", "uv", "run", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
 
 FROM portfolio-contract AS runtime
+ARG FMR_SOURCE_REVISION
+LABEL org.opencontainers.image.revision=${FMR_SOURCE_REVISION}
+RUN if [ -n "${FMR_SOURCE_REVISION}" ]; then \
+      printf '%s' "${FMR_SOURCE_REVISION}" | grep -Exq '[0-9a-f]{40}' \
+      && printf '%s' "${FMR_SOURCE_REVISION}" > /etc/fmr-source-revision \
+      && chmod 0444 /etc/fmr-source-revision; fi
 COPY apps/server/alembic.ini ./
 COPY apps/server/alembic ./alembic
 COPY apps/server/app ./app

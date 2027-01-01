@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 
 from alembic import op
+from app.legacy_import import validate_legacy_layout, validate_legacy_values
 
 revision: str = "b881b6589baa"
 down_revision: str | None = None
@@ -32,10 +33,6 @@ LEGACY_TABLES = (
 )
 
 
-def _column_names(inspector: sa.Inspector, table_name: str) -> set[str]:
-    return {str(column["name"]) for column in inspector.get_columns(table_name)}
-
-
 def _stage_legacy_schema() -> bool:
     """Move the pre-Alembic production schema aside for transactional conversion."""
 
@@ -45,21 +42,9 @@ def _stage_legacy_schema() -> bool:
     if not existing:
         return False
 
-    expected = set(LEGACY_TABLES)
-    legacy_signatures_match = (
-        existing == expected
-        and "owner_id" in _column_names(inspector, "groups")
-        and "google_subject" not in _column_names(inspector, "users")
-        and {"stored_name", "measure_map"} <= _column_names(inspector, "scores")
-        and "storage_key" not in _column_names(inspector, "scores")
-    )
-    if not legacy_signatures_match:
-        raise RuntimeError(
-            "database contains an unversioned schema that does not match the supported "
-            "pre-Alembic FeelMyRythm layout"
-        )
-    if connection.dialect.name != "postgresql":
-        raise RuntimeError("pre-Alembic schema conversion is supported only on PostgreSQL")
+    # Validate every table before moving anything or dropping old columns.
+    validate_legacy_layout(connection)
+    validate_legacy_values(connection)
 
     op.execute(sa.text(f'CREATE SCHEMA "{LEGACY_SCHEMA}"'))
     for table_name in LEGACY_TABLES:
@@ -213,7 +198,7 @@ def _copy_legacy_data() -> None:
         """,
         """
         INSERT INTO todos (
-            id, repertoire_id, practice_log_id, content, assignee_id,
+            id, repertoire_id, practice_log_id, content, assignee_id, legacy_assignee,
             due_date, done, created_by_id, created_at, updated_at
         )
         SELECT
@@ -221,7 +206,8 @@ def _copy_legacy_data() -> None:
             todo.repertoire_id,
             NULL,
             todo.content,
-            NULL,
+            matched.user_id,
+            CASE WHEN matched.user_id IS NULL AND BTRIM(todo.assignee) <> '' THEN todo.assignee END,
             NULL,
             todo.done,
             legacy_group.owner_id,
@@ -234,6 +220,15 @@ def _copy_legacy_data() -> None:
             ON project.id = repertoire.project_id
         JOIN fmr_legacy.groups AS legacy_group
             ON legacy_group.id = project.group_id
+        LEFT JOIN LATERAL (
+            SELECT MIN(member.user_id) AS user_id
+            FROM group_members AS member
+            JOIN users AS person ON person.id = member.user_id
+            WHERE member.group_id = project.group_id
+              AND BTRIM(todo.assignee) <> ''
+              AND person.display_name = todo.assignee
+            HAVING COUNT(*) = 1
+        ) AS matched ON TRUE
         """,
         """
         INSERT INTO device_calibrations (
@@ -334,7 +329,7 @@ def upgrade() -> None:
         "repertoire_items",
         sa.Column("id", sa.String(length=36), nullable=False),
         sa.Column("project_id", sa.String(length=36), nullable=False),
-        sa.Column("title", sa.String(length=240), nullable=False),
+        sa.Column("title", sa.String(length=255), nullable=False),
         sa.Column("composer", sa.String(length=180), nullable=False),
         sa.Column("notes", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -386,7 +381,7 @@ def upgrade() -> None:
         sa.Column("kind", sa.String(length=16), nullable=False),
         sa.Column("instrument", sa.String(length=120), nullable=False),
         sa.Column("filename", sa.String(length=255), nullable=False),
-        sa.Column("content_type", sa.String(length=120), nullable=False),
+        sa.Column("content_type", sa.String(length=128), nullable=False),
         sa.Column("storage_key", sa.String(length=512), nullable=False),
         sa.Column("size_bytes", sa.Integer(), nullable=True),
         sa.Column("upload_status", sa.String(length=16), nullable=False),
@@ -469,6 +464,7 @@ def upgrade() -> None:
     op.create_index(op.f("ix_todos_repertoire_id"), "todos", ["repertoire_id"], unique=False)
     # ### end Alembic commands ###
     if legacy_schema_staged:
+        op.add_column("todos", sa.Column("legacy_assignee", sa.String(64), nullable=True))
         _copy_legacy_data()
 
 

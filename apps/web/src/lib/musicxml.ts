@@ -18,6 +18,21 @@ export async function isCompressedMusicXml(file: File): Promise<boolean> {
   return signature[0] === 0x50 && signature[1] === 0x4b && signature[2] === 3 && signature[3] === 4;
 }
 
+function readUtf8(bytes: Uint8Array): string {
+  const guidance =
+    'MusicXML을 UTF-8로 다시 내보내 주세요. 한글 제목과 파트명을 그대로 유지할 수 있습니다.';
+  let xml: string;
+  try {
+    xml = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(guidance);
+  }
+  const declared = /^\s*<\?xml\s+[^?]*\bencoding\s*=\s*['"]([^'"]+)['"]/iu.exec(xml)?.[1];
+  if (xml.includes('\0') || xml.includes('\uFFFD') || (declared && !/^utf-?8$/iu.test(declared)))
+    throw new Error(guidance);
+  return xml;
+}
+
 async function decodeMusicXml(bytes: Uint8Array): Promise<string> {
   const entries = new Map<string, UnzipFileInfo>();
   // Inspect the central directory without inflating images, audio or other scores.
@@ -33,11 +48,24 @@ async function decodeMusicXml(bytes: Uint8Array): Promise<string> {
   const extract = (name: string, limit: number): Promise<string> => {
     const entry = entries.get(name);
     if (!entry) throw new Error('MXL에 지정된 MusicXML 파일이 없습니다.');
-    if (entry.originalSize > limit) throw new Error('MXL 압축 해제 크기 제한을 초과했습니다.');
+    if (entry.originalSize > limit)
+      throw new Error(
+        `MXL 압축 해제 크기 제한을 초과했습니다. ${entry.originalSize.toLocaleString()}바이트 중 최대 ${limit.toLocaleString()}바이트까지 읽을 수 있습니다. 파트를 나눠 주세요.`,
+      );
+    if (entry.originalSize > entry.size * 100)
+      throw new Error(
+        'MXL 압축률이 100배를 넘습니다. 압축하지 않은 표준 MusicXML(.musicxml)로 다시 내보내 주세요.',
+      );
     return new Promise((resolve, reject) => {
       unzip(bytes, { filter: (file) => file.name === name }, (error, files) => {
         if (error) reject(error);
-        else resolve(new TextDecoder().decode(files[name]));
+        else {
+          try {
+            resolve(readUtf8(files[name]!));
+          } catch (reason) {
+            reject(reason instanceof Error ? reason : new Error('MusicXML을 읽을 수 없습니다.'));
+          }
+        }
       });
     });
   };
@@ -61,11 +89,14 @@ async function decodeMusicXml(bytes: Uint8Array): Promise<string> {
 }
 
 export async function readMusicXml(file: File): Promise<string> {
-  if (file.size > MAX_MUSIC_XML_BYTES) throw new Error('MusicXML 파일은 50 MiB 이하여야 합니다.');
+  if (file.size > MAX_MUSIC_XML_BYTES)
+    throw new Error(
+      `MusicXML 파일은 50 MiB(${MAX_MUSIC_XML_BYTES.toLocaleString('ko-KR')}바이트) 이하여야 합니다. 현재 ${file.size.toLocaleString('ko-KR')}바이트입니다. 파트를 나눠 주세요.`,
+    );
   if (await isCompressedMusicXml(file)) {
     return decodeMusicXml(new Uint8Array(await file.arrayBuffer()));
   }
-  return file.text();
+  return readUtf8(new Uint8Array(await file.arrayBuffer()));
 }
 
 export async function renderMusicXml(
@@ -74,10 +105,18 @@ export async function renderMusicXml(
   signal: AbortSignal,
   onError: (error: unknown) => void,
   onLayout?: (regions: ScoreRegion[], warnings: string[]) => void,
+  layout: 'flow' | 'fixed-960' = 'flow',
 ): Promise<void> {
   const { OpenSheetMusicDisplay } = await import('opensheetmusicdisplay');
   if (signal.aborted) return;
   const surface = document.createElement('div');
+  const fixed = layout === 'fixed-960';
+  if (fixed) {
+    // Engrave once in score space. All normalized overlays then share the same line breaks.
+    surface.style.width = '960px';
+    surface.style.transformOrigin = 'top left';
+    container.dataset.scoreLayout = layout;
+  }
   container.replaceChildren(surface);
   const renderer = new OpenSheetMusicDisplay(surface, {
     // OSMD 2.1.2 has no dispose(): its window resize listener cannot be removed.
@@ -93,6 +132,10 @@ export async function renderMusicXml(
     if (frame !== undefined) cancelAnimationFrame(frame);
     renderer.clear();
     surface.remove();
+    if (fixed && !container.firstElementChild) {
+      delete container.dataset.scoreLayout;
+      container.style.removeProperty('height');
+    }
   };
   signal.addEventListener('abort', cleanup, { once: true });
   try {
@@ -106,11 +149,20 @@ export async function renderMusicXml(
       renderer.clear();
       return;
     }
+    const fit = () => {
+      const scale = container.clientWidth / 960;
+      const height = surface.offsetHeight * scale;
+      surface.style.transform = `scale(${scale})`;
+      container.style.height = `${height}px`;
+    };
     const render = () => {
       renderer.render();
-      const pageSurface = container.closest<HTMLElement>('.score-page-surface');
-      if (onLayout && pageSurface)
-        onLayout(renderedMusicXmlRegions(renderer, surface, pageSurface), [...warnings]);
+      const pageSurface = fixed ? surface : container.closest<HTMLElement>('.score-page-surface');
+      if (onLayout && pageSurface) {
+        const regions = renderedMusicXmlRegions(renderer, surface, pageSurface);
+        if (fixed) fit();
+        onLayout(regions, [...warnings]);
+      } else if (fixed) fit();
     };
     render();
     let width = container.clientWidth;
@@ -122,7 +174,8 @@ export async function renderMusicXml(
         frame = undefined;
         if (signal.aborted) return;
         try {
-          render();
+          if (fixed) fit();
+          else render();
         } catch (error) {
           cleanup();
           onError(error);

@@ -1,0 +1,38 @@
+import { it, expect, vi } from 'vitest';
+import { pauseOnManualScoreScroll } from './scoreViewport';
+
+it('pauses only for actual score movement including wheel delivered after the viewport has moved', () => {
+  const viewport = document.createElement('main');
+  viewport.className = 'app-content';
+  const stage = document.createElement('div');
+  const tabs = document.createElement('div');
+  const control = document.createElement('button');
+  viewport.append(stage, tabs, control);
+  const pause = vi.fn();
+  const stop = pauseOnManualScoreScroll(stage, pause);
+  const position = { clientX: 192, clientY: 93, bubbles: true };
+  tabs.dispatchEvent(new MouseEvent('mousemove', position));
+  tabs.dispatchEvent(new WheelEvent('wheel', position));
+  tabs.scrollLeft = 80;
+  tabs.dispatchEvent(new Event('scroll'));
+  control.dispatchEvent(new WheelEvent('wheel', position));
+  viewport.scrollTop = 733;
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(pause).not.toHaveBeenCalled();
+  stage.dispatchEvent(new MouseEvent('mousemove', position));
+  viewport.scrollTop = 1702;
+  control.dispatchEvent(new WheelEvent('wheel', position));
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(pause).toHaveBeenCalledTimes(1);
+  stage.dispatchEvent(new MouseEvent('mousemove', position));
+  stage.dispatchEvent(new WheelEvent('wheel', position));
+  expect(pause).toHaveBeenCalledTimes(1);
+  stage.scrollLeft = 40;
+  stage.dispatchEvent(new Event('scroll'));
+  expect(pause).toHaveBeenCalledTimes(2);
+  stop();
+  stage.dispatchEvent(new WheelEvent('wheel', position));
+  viewport.scrollTop = 1750;
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(pause).toHaveBeenCalledTimes(2);
+});

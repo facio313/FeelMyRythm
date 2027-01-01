@@ -5,20 +5,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const tunerEngine = vi.hoisted(() => ({
   onReading: null as ((reading: Audio.TunerReading | null) => void) | null,
   setA4: vi.fn(),
+  onLost: null as ((reason: 'ended' | 'stalled' | 'processor') => void) | null,
   setInputPaused: vi.fn(),
+  playTone: vi.fn(),
   start: vi.fn<() => Promise<void>>(),
   stop: vi.fn(),
 }));
 
+const platform = vi.hoisted(() => ({ native: false, platform: 'web' }));
+vi.mock('@feelmyrythm/mobile', () => ({ nativeBridge: platform }));
+
 vi.mock('@feelmyrythm/audio', async (importOriginal) => ({
   ...(await importOriginal<typeof Audio>()),
   REFERENCE_TONE_SECONDS: 4,
+  playTunerReferenceTone: tunerEngine.playTone,
   TUNER_A4_PRESETS: [415, 430, 440, 442, 443],
   TunerEngine: class {
     set onReading(handler: ((reading: Audio.TunerReading | null) => void) | null) {
       tunerEngine.onReading = handler;
     }
 
+    set onInputLost(callback: Audio.TunerEngine['onInputLost']) {
+      tunerEngine.onLost = callback;
+    }
     setA4 = tunerEngine.setA4;
     setInputPaused = tunerEngine.setInputPaused;
     start = tunerEngine.start;
@@ -43,7 +52,11 @@ const concertA: Audio.TunerReading = {
 
 describe('TunerPage accessibility', () => {
   beforeEach(() => {
+    platform.native = false;
     tunerEngine.setA4.mockReset();
+    tunerEngine.playTone
+      .mockReset()
+      .mockReturnValue({ setFrequency: vi.fn(), stop: vi.fn(), dispose: vi.fn() });
     tunerEngine.start.mockReset().mockResolvedValue(undefined);
     tunerEngine.stop.mockReset();
     const values = new Map<string, string>();
@@ -268,7 +281,7 @@ describe('TunerPage accessibility', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('마이크 권한을 허용');
   });
 
-  it('deduplicates a pending permission request and cleans up after a late approval on unmount', async () => {
+  it('shows a pending request and cleans up after a late approval on unmount', async () => {
     let approveMicrophone: (() => void) | undefined;
     tunerEngine.start.mockReturnValueOnce(
       new Promise<void>((resolve) => {
@@ -279,9 +292,9 @@ describe('TunerPage accessibility', () => {
     const startButton = screen.getByRole('button', { name: '튜닝 시작' });
 
     fireEvent.click(startButton);
-    fireEvent.click(startButton);
     expect(tunerEngine.start).toHaveBeenCalledOnce();
-    expect(screen.getByRole('button', { name: '마이크 권한 확인 중…' })).toBeDisabled();
+    expect(screen.getByText('마이크 권한 확인 중…')).toBeVisible();
+    expect(screen.getByRole('button', { name: '마이크 요청 취소' })).toBeEnabled();
 
     unmount();
     await act(async () => {
@@ -289,5 +302,135 @@ describe('TunerPage accessibility', () => {
       await Promise.resolve();
     });
     expect(tunerEngine.stop).toHaveBeenCalledTimes(2);
+  });
+  it('cancels an unanswered microphone request, including when starting a reference tone', async () => {
+    const resolve: (() => void)[] = [];
+    tunerEngine.start.mockImplementation(
+      () =>
+        new Promise<void>((accept) => {
+          resolve.push(accept);
+        }),
+    );
+    render(<TunerPage />);
+    fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' }));
+    fireEvent.click(screen.getByRole('button', { name: '마이크 요청 취소' }));
+    expect(tunerEngine.stop).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' }));
+    fireEvent.click(screen.getByRole('button', { name: '기준음 듣기' }));
+    expect(tunerEngine.playTone).toHaveBeenCalledWith(440, expect.any(Function));
+    await act(async () => {
+      resolve.forEach((approve) => approve());
+    });
+    expect(screen.queryByText('마이크 사용 중')).toBeNull();
+    expect(screen.getByRole('button', { name: '기준음 끄기' })).toBeEnabled();
+  });
+  it('explains a blocked read and replaces the fallback after a successful selection', async () => {
+    localStorage.setItem('fmr.tuner.a4', '415');
+    vi.spyOn(localStorage, 'getItem').mockImplementationOnce(() => {
+      throw new DOMException('blocked', 'SecurityError');
+    });
+    const view = render(<TunerPage />);
+    expect(screen.getByText(/저장한 기준음을 읽지 못해 440 Hz/)).toBeVisible();
+    expect(screen.getByRole('radio', { name: '440' })).toHaveAttribute('aria-checked', 'true');
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    expect(tunerEngine.setA4).toHaveBeenLastCalledWith(440);
+    fireEvent.click(screen.getByRole('radio', { name: '442' }));
+    expect(screen.queryByText(/저장한 기준음을 읽지/)).toBeNull();
+    expect(tunerEngine.setA4).toHaveBeenLastCalledWith(442);
+    fireEvent.click(screen.getByRole('button', { name: '기준음 듣기' }));
+    expect(tunerEngine.playTone).toHaveBeenCalledWith(442, expect.any(Function));
+    view.unmount();
+    render(<TunerPage />);
+    expect(screen.getByRole('radio', { name: '442' })).toHaveAttribute('aria-checked', 'true');
+  });
+  it('returns to the last saved reference when a temporary change could not be saved', async () => {
+    localStorage.setItem('fmr.tuner.a4', '430');
+    vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new DOMException('quota', 'QuotaExceededError');
+    });
+    const view = render(<TunerPage />);
+    expect(screen.getByRole('radio', { name: '430' })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('radio', { name: '443' }));
+    expect(screen.getByText(/이번 사용 중/)).toBeVisible();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    expect(tunerEngine.setA4).toHaveBeenLastCalledWith(443);
+    fireEvent.click(screen.getByRole('button', { name: '기준음 듣기' }));
+    expect(tunerEngine.playTone).toHaveBeenCalledWith(443, expect.any(Function));
+    view.unmount();
+    render(<TunerPage />);
+    expect(screen.getByRole('radio', { name: '430' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByText(/이번 사용 중/)).toBeNull();
+  });
+  it('uses the same A4 for detection and reference playback even when storage is denied', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem() {
+        throw new Error('blocked');
+      },
+      setItem() {
+        throw new Error('quota');
+      },
+    });
+    render(<TunerPage />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    fireEvent.click(screen.getByRole('radio', { name: '442' }));
+    expect(tunerEngine.setA4).toHaveBeenLastCalledWith(442);
+    expect(screen.getByText(/이번 사용 중/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '기준음 듣기' }));
+    expect(tunerEngine.playTone).toHaveBeenCalledWith(442, expect.any(Function));
+  });
+  it('uses displayed tenths at both positive and negative cent thresholds', async () => {
+    const { container } = render(<TunerPage />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    fireEvent.change(screen.getByLabelText('목표음 (실제 울리는 음)'), {
+      target: { value: '바이올린-A4' },
+    });
+    for (const value of [2.96, 3, 3.04, 3.06, 99.96, 100, 100.04]) {
+      for (const sign of [1, -1]) {
+        const offset = Math.round(value / 100) * sign;
+        act(() =>
+          tunerEngine.onReading?.({
+            ...concertA,
+            midi: 69 + offset,
+            cents: sign * value - 100 * offset,
+          }),
+        );
+        const text = container.querySelector('.tuner-reading strong');
+        expect(text).toHaveTextContent(
+          value < 3.05
+            ? '음정이 맞아요'
+            : value >= 99.95
+              ? '줄과 옥타브'
+              : sign > 0
+                ? '조금 낮추세요'
+                : '조금 높이세요',
+        );
+        expect(!!container.querySelector('.tuner-needle--in-tune')).toBe(value < 3.05);
+      }
+    }
+  });
+
+  it.each(['ios', 'android'])(
+    'directs denied microphone requests to app permissions on %s',
+    async (os) => {
+      platform.native = true;
+      platform.platform = os;
+      tunerEngine.start.mockRejectedValueOnce(new DOMException('denied', 'NotAllowedError'));
+      render(<TunerPage />);
+      fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' }));
+      const error = await screen.findByRole('alert');
+      expect(error).toHaveTextContent(os === 'ios' ? '개인정보 보호 및 보안' : '앱 목록');
+      expect(error).toHaveTextContent('마이크 없이');
+      expect(error).not.toHaveTextContent('이 사이트');
+    },
+  );
+  it('clears the reading and offers retry after track loss', async () => {
+    render(<TunerPage />);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '튜닝 시작' })));
+    act(() => tunerEngine.onReading?.(concertA));
+    expect(screen.getByRole('meter')).toBeVisible();
+    act(() => tunerEngine.onLost?.('ended'));
+    expect(screen.queryByRole('meter')).toBeNull();
+    expect(screen.getByRole('button', { name: '다시 시도' })).toBeEnabled();
+    expect(screen.getByText('마이크 꺼짐')).toBeVisible();
   });
 });

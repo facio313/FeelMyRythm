@@ -1,3 +1,11 @@
+import { readPracticeDefaults, savePracticeDefaults } from './practiceDefaults';
+import {
+  type DisplayTimeline,
+  queueDisplayTimeline,
+  releasePastTimelines,
+  timelineAt,
+} from './displayTimeline';
+import { readActiveCalibration } from './outputCalibration';
 import {
   AudioPerformanceMapper,
   BrowserWakeLockAdapter,
@@ -17,6 +25,7 @@ import {
   type PerformanceTimeline,
   type PracticeLoop,
   type TempoMap,
+  type TempoSection,
 } from '@feelmyrythm/core';
 import { nativeBridge } from '@feelmyrythm/mobile';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -41,6 +50,8 @@ export interface MetronomePosition {
   isCountIn: boolean;
   isWaiting?: boolean;
   countdown?: number;
+  countInMeasure?: number;
+  countInMeasures?: number;
   isResting?: boolean;
   isFermata?: boolean;
   bpm?: number;
@@ -49,6 +60,14 @@ export interface MetronomePosition {
 export interface MetronomeController {
   playing: boolean;
   position: MetronomePosition;
+  visualPosition?: MetronomePosition;
+  displaySections?: readonly TempoSection[];
+  timeline?: PerformanceTimeline;
+  completed?: boolean;
+  changeNotice?: string;
+  playbackError?: string;
+  interruption?: { measure: number; pass: number };
+  foregroundAudioOnly?: boolean;
   frameSource: () => BeatFrame;
   prepareAudio: () => Promise<void>;
   start: (
@@ -58,6 +77,7 @@ export interface MetronomeController {
     accompaniment?: ScoreAccompaniment,
     practiceSpeedPercent?: number,
     practiceLoop?: PracticeLoop,
+    resumeLoop?: boolean,
   ) => Promise<void>;
   startSynchronized: (options: {
     measure: number;
@@ -83,8 +103,8 @@ export function parseVisualOffsetMs(raw: string | null): number | null {
     : null;
 }
 
-export function readVisualOffsetMs(storage: Pick<Storage, 'getItem'> = localStorage): number {
-  return parseVisualOffsetMs(storage.getItem(VISUAL_OFFSET_STORAGE_KEY)) ?? 0;
+export function readVisualOffsetMs(storage?: Pick<Storage, 'getItem'>): number {
+  return readPracticeDefaults(storage).visualOffsetMs;
 }
 
 /**
@@ -110,16 +130,13 @@ const idlePosition: MetronomePosition = {
 interface DisplayAnchor {
   position: MetronomePosition;
   firstAudioTime: number;
+  mainAudioTime: number;
   countIn: {
     audioTime: number;
     accent: 0 | 1 | 2;
     countdown: number;
   }[];
-  timelines: {
-    timeline: PerformanceTimeline;
-    anchorTimelineTimeSec: number;
-    anchorAudioTime: number;
-  }[];
+  timelines: DisplayTimeline[];
 }
 
 function primaryBeatCount(timeline: PerformanceTimeline, entryIndex: number): number {
@@ -175,7 +192,7 @@ function frameFor(
       isWaiting: true,
     };
   }
-  const mainAudioTime = anchor?.timelines[0]?.anchorAudioTime;
+  const mainAudioTime = anchor?.mainAudioTime;
   if (anchor && mainAudioTime !== undefined && visualAudioTime < mainAudioTime) {
     const index = anchor.countIn.findLastIndex((beat) => beat.audioTime <= visualAudioTime);
     const current = anchor.countIn[index];
@@ -191,6 +208,8 @@ function frameFor(
         accent: current.accent,
         isCountIn: true,
         countInValue: current.countdown,
+        countInMeasure: 1 + Math.floor(index / anchor.position.beatCount),
+        countInMeasures: Math.ceil(anchor.countIn.length / anchor.position.beatCount),
         measureNumber: anchor.position.measureNumber,
         ...(anchor.position.nextMeasureNumber === undefined
           ? {}
@@ -204,9 +223,7 @@ function frameFor(
       };
     }
   }
-  const binding =
-    anchor?.timelines.findLast((candidate) => candidate.anchorAudioTime <= visualAudioTime) ??
-    anchor?.timelines[0];
+  const binding = anchor && timelineAt(anchor.timelines, visualAudioTime);
   const activeTimeline = binding?.timeline ?? timeline;
   const timelinePosition = binding
     ? binding.anchorTimelineTimeSec + visualAudioTime - binding.anchorAudioTime
@@ -260,6 +277,11 @@ function frameFor(
       accent: cue.accent,
       isCountIn: true,
       countInValue: cue.countdown,
+      countInMeasure:
+        1 + Math.floor(index / primaryBeatCount(activeTimeline, located.entryIndex + 1)),
+      countInMeasures: Math.ceil(
+        cues.length / primaryBeatCount(activeTimeline, located.entryIndex + 1),
+      ),
       measureNumber: nextEntry.measureNumber,
       ...(afterCueMeasure === undefined ? {} : { nextMeasureNumber: afterCueMeasure }),
       pass: nextEntry.pass,
@@ -292,6 +314,7 @@ function frameFor(
     progress: isFermata ? 0 : beatProgress(timelinePosition, beat.timeSec, nextBeatTime),
     accent: beat.accent,
     isSubdivision: beat.isSubdivision,
+    subdivisionIndex: beat.subdivisionIndex,
     measureNumber: entry.measureNumber,
     isFermata,
   };
@@ -322,7 +345,29 @@ function positionFromFrame(
     isFermata: frame.isFermata ?? false,
     ...(frame.bpm === undefined ? {} : { bpm: frame.bpm }),
     ...(frame.countInValue === undefined ? {} : { countdown: frame.countInValue }),
+    ...(frame.countInMeasure === undefined ? {} : { countInMeasure: frame.countInMeasure }),
+    ...(frame.countInMeasures === undefined ? {} : { countInMeasures: frame.countInMeasures }),
   };
+}
+
+function samePosition(current: MetronomePosition, nextPosition: MetronomePosition) {
+  return (
+    current.countInMeasure === nextPosition.countInMeasure &&
+    current.countInMeasures === nextPosition.countInMeasures &&
+    current.measureNumber === nextPosition.measureNumber &&
+    current.nextMeasureNumber === nextPosition.nextMeasureNumber &&
+    current.pass === nextPosition.pass &&
+    current.practiceIteration === nextPosition.practiceIteration &&
+    current.beatIndex === nextPosition.beatIndex &&
+    current.beatCount === nextPosition.beatCount &&
+    current.sectionId === nextPosition.sectionId &&
+    current.isCountIn === nextPosition.isCountIn &&
+    current.isWaiting === nextPosition.isWaiting &&
+    current.isResting === nextPosition.isResting &&
+    current.isFermata === nextPosition.isFermata &&
+    current.bpm === nextPosition.bpm &&
+    current.countdown === nextPosition.countdown
+  );
 }
 
 export function lateJoinEntry(
@@ -339,6 +384,8 @@ export function lateJoinEntry(
 }
 
 const ROOM_START_GRACE_SEC = 0.02;
+const NATIVE_STOP_WARNING =
+  '이 기기의 소리 정지를 확인할 수 없습니다. 계속 들리면 기기의 재생 제어에서 정지를 눌러 주세요.';
 
 function roomOutputFrameDeadline(
   timeline: PerformanceTimeline,
@@ -358,7 +405,8 @@ function roomOutputFrameDeadline(
 export function useMetronome(
   map: TempoMap,
   countInSource: 'settings' | 'score' = 'settings',
-  onAudioInterrupted?: () => void,
+  onAudioInterrupted?: (reason?: string) => void,
+  calibrationUserId?: string,
 ): MetronomeController {
   const sourceTimeline = useMemo(() => expandTimeline(map), [map]);
   const timelineRef = useRef(sourceTimeline);
@@ -366,6 +414,7 @@ export function useMetronome(
   const playingPracticeLoop = useRef(false);
   const engineRef = useRef<ManagedAudioEngine | null>(null);
   const usingForegroundAudio = useRef(false);
+  const engineLatency = useRef<AudioContextLatencyCategory>('interactive');
   const engineRetirementRef = useRef<Promise<void> | null>(null);
   const engineStartRef = useRef<{ engine: ManagedAudioEngine; promise: Promise<void> } | null>(
     null,
@@ -380,13 +429,20 @@ export function useMetronome(
   const startRequestRef = useRef(0);
   const visualOffsetMsRef = useRef(readVisualOffsetMs());
   const [playing, setPlaying] = useState(false);
+  const [completed, setCompleted] = useState(false);
+  const [displaySections, setDisplaySections] = useState<readonly TempoSection[]>();
+  const [visualPosition, setVisualPosition] = useState<MetronomePosition>();
+  const [changeNotice, setChangeNotice] = useState('');
+  const [playbackError, setPlaybackError] = useState('');
+  const [interruption, setInterruption] = useState<{ measure: number; pass: number }>();
+  const transitionNotice = useRef<{ text: string; until?: number }>({ text: '' });
   const [position, setPosition] = useState<MetronomePosition>(() => ({
     ...idlePosition,
     sectionId: map.sections[0]?.id ?? '',
     beatCount: map.sections[0]?.timeSignature.num ?? 4,
   }));
   const positionRef = useRef(position);
-  const lastHapticRef = useRef('');
+  const hapticRef = useRef({ last: '', after: 0, disabled: false, inFlight: false });
 
   const setDisplayAnchor = useCallback(
     (
@@ -415,22 +471,32 @@ export function useMetronome(
       };
       displayAnchorRef.current = {
         position,
+        mainAudioTime: anchorAudioTime,
         firstAudioTime: anchorAudioTime + (countIn[0]?.timeSec ?? 0),
         countIn: countIn.map((beat) => ({
           audioTime: anchorAudioTime + beat.timeSec,
           accent: beat.accent,
           countdown: beat.countdown,
         })),
-        timelines: [{ timeline, anchorTimelineTimeSec: anchorTime, anchorAudioTime }],
+        timelines: [
+          { timeline, sections: map.sections, anchorTimelineTimeSec: anchorTime, anchorAudioTime },
+        ],
       };
       positionRef.current = position;
+      setCompleted(false);
+      setDisplaySections(map.sections);
+      setVisualPosition(visualOffsetMsRef.current !== 0 ? position : undefined);
       setPosition(position);
     },
-    [],
+    [map.sections],
   );
 
   const clearDisplayPhase = useCallback(() => {
     displayAnchorRef.current = null;
+    setDisplaySections(undefined);
+    setVisualPosition(undefined);
+    setChangeNotice('');
+    transitionNotice.current = { text: '' };
     setPosition((current) => {
       const next = {
         ...current,
@@ -448,12 +514,15 @@ export function useMetronome(
     if (!playbackPowerActiveRef.current) return;
     playbackPowerActiveRef.current = false;
     void wakeLockRef.current?.release().catch(() => undefined);
-    void nativeBridge.allowSleep();
+    void nativeBridge.allowSleep().catch(() => {
+      console.warn('Native screen wake release will be retried on resume.');
+    });
   }, []);
 
   const finishPlayback = useCallback(
     (request: number, engine: AudioEngine) => {
       if (request !== startRequestRef.current || !audioRequestedRef.current) return;
+      setCompleted(true);
       audioRequestedRef.current = false;
       engine.stop();
       clearDisplayPhase();
@@ -466,11 +535,62 @@ export function useMetronome(
   const keepPlaybackAwake = useCallback(() => {
     if (playbackPowerActiveRef.current) return;
     playbackPowerActiveRef.current = true;
+    hapticRef.current = {
+      last: '',
+      after: 0,
+      inFlight: false,
+      disabled: readPracticeDefaults().beatHaptics === false,
+    };
     const wakeLock = wakeLockRef.current ?? new BrowserWakeLockAdapter();
     wakeLockRef.current = wakeLock;
     void wakeLock.acquire().catch(() => undefined);
-    void nativeBridge.keepAwake();
+    const request = startRequestRef.current;
+    void nativeBridge.keepAwake().catch(() => {
+      if (request !== startRequestRef.current || !playbackPowerActiveRef.current) return;
+      if (!wakeLock.held) {
+        transitionNotice.current = {
+          text: '화면 켜짐을 유지할 수 없습니다. 화면 잠금 설정을 확인해 주세요.',
+        };
+      }
+    });
   }, []);
+
+  const monitorScheduler = useCallback(
+    (transport: TimelineTransport, request: number, engine: AudioEngine) => {
+      transport.scheduler.onEnded = () => finishPlayback(request, engine);
+      transport.scheduler.onError = (error) => {
+        if (
+          request !== startRequestRef.current ||
+          transportRef.current !== transport ||
+          !audioRequestedRef.current
+        )
+          return;
+        audioRequestedRef.current = false;
+        engine.stop();
+        clearDisplayPhase();
+        setPlaying(false);
+        releasePlaybackPower();
+        const message = '재생 예약이 중단되었습니다. 다시 재생하세요. ' + error.message;
+        setPlaybackError(message);
+        onAudioInterrupted?.(message);
+      };
+      transport.scheduler.onMissedBeat = (beat, observedAudioTime) => {
+        window.dispatchEvent(
+          new CustomEvent('fmr:missed-click', {
+            detail: {
+              audioTimeSec: beat.audioTime,
+              observedAudioTimeSec: observedAudioTime,
+              kind: beat.kind,
+              measure: beat.measureNumber,
+              pass: beat.pass,
+              beatIndex: beat.beatIndex,
+            },
+          }),
+        );
+      };
+    },
+    [finishPlayback, clearDisplayPhase, releasePlaybackPower, onAudioInterrupted],
+  );
 
   const bindExternalStop = useCallback(
     (engine: ManagedAudioEngine) => {
@@ -484,10 +604,45 @@ export function useMetronome(
         releasePlaybackPower();
       };
       if ('onStopped' in engine) engine.onStopped = handleStop;
-      if (onAudioInterrupted && 'onInterrupted' in engine) {
-        engine.onInterrupted = () => {
-          if (engineRef.current !== engine || !audioRequestedRef.current) return;
-          onAudioInterrupted();
+      if ('onInterrupted' in engine) {
+        engine.onInterrupted = (reason) => {
+          if (engineRef.current !== engine) return;
+          if (reason === 'stopError') {
+            if (!audioRequestedRef.current) {
+              setCompleted(false);
+              setPlaybackError(NATIVE_STOP_WARNING);
+            }
+            return;
+          }
+          if (!audioRequestedRef.current) return;
+          if (onAudioInterrupted) onAudioInterrupted(reason);
+          else if (reason !== 'mediaControl' && reason !== 'replaced') {
+            if (displayAnchorRef.current && transportRef.current?.isPlaying) {
+              const previous = positionRef.current;
+              // Native clocks can already have stopped. For Web Audio use the
+              // frozen context time even if the latest animation frame was late.
+              const current =
+                engine.schedulingStrategy === 'entireTimeline'
+                  ? previous
+                  : frameFor(
+                      engine,
+                      transportRef.current,
+                      timelineRef.current,
+                      previous,
+                      0,
+                      displayAnchorRef.current,
+                    );
+              setInterruption({
+                measure: current.measureNumber ?? previous.measureNumber,
+                pass: current.pass ?? previous.pass,
+              });
+            }
+            setPlaybackError(
+              reason === 'routeChanged'
+                ? '소리 출력 장치가 바뀌었습니다. 연결을 확인하고 다시 재생해 주세요.'
+                : '소리 출력이 중단되었습니다. 다시 재생해 주세요.',
+            );
+          }
           if (!transportRef.current) engine.stop();
           handleStop();
         };
@@ -508,20 +663,20 @@ export function useMetronome(
   }, []);
 
   const getAudioEngine = useCallback(
-    (pitched = false) => {
+    (pitched = false, latencyHint: AudioContextLatencyCategory = 'interactive') => {
       let engine = engineRef.current;
       if (
         engine &&
-        ((pitched && !engine.scheduleTone) || (!pitched && usingForegroundAudio.current))
+        ((pitched && !engine.scheduleTone) ||
+          (!pitched && usingForegroundAudio.current) ||
+          engineLatency.current !== latencyHint)
       ) {
         void retireAudioEngine(engine);
         engine = null;
       }
       if (!engine) {
-        engine = createPlatformAudioEngine(
-          Number(localStorage.getItem('fmr.volume') ?? 0.75),
-          pitched,
-        );
+        engine = createPlatformAudioEngine(readPracticeDefaults().volume, pitched, latencyHint);
+        engineLatency.current = latencyHint;
         usingForegroundAudio.current = Boolean(pitched && nativeBridge.native);
       }
       engineRef.current = engine;
@@ -530,6 +685,13 @@ export function useMetronome(
     },
     [bindExternalStop, retireAudioEngine],
   );
+
+  const getRoomAudioEngine = useCallback(() => {
+    // A room schedules ahead. Request a steadier output buffer, but keep the context
+    // used by tap calibration for that account and output, including a zero offset.
+    const continuous = !nativeBridge.native && readActiveCalibration(calibrationUserId) === null;
+    return getAudioEngine(false, continuous ? 'playback' : 'interactive');
+  }, [calibrationUserId, getAudioEngine]);
 
   const startAudioEngine = useCallback((engine: ManagedAudioEngine): Promise<void> => {
     if (engineStartRef.current?.engine === engine) return engineStartRef.current.promise;
@@ -548,9 +710,11 @@ export function useMetronome(
   }, []);
 
   const prepareAudio = useCallback(async () => {
-    if (transportRef.current?.isPlaying) return;
+    // Native playback needs no browser gesture. Starting it during readiness
+    // would run a background playback session without a transport to stop it.
+    if (nativeBridge.native || transportRef.current?.isPlaying) return;
     const request = startRequestRef.current;
-    const engine = getAudioEngine();
+    const engine = getRoomAudioEngine();
     audioRequestedRef.current = true;
     try {
       await startAudioEngine(engine);
@@ -565,7 +729,7 @@ export function useMetronome(
       if (engineRef.current !== engine || !audioRequestedRef.current) engine.stop();
       throw new DOMException('오디오 준비가 취소되었습니다.', 'AbortError');
     }
-  }, [getAudioEngine, startAudioEngine]);
+  }, [getRoomAudioEngine, startAudioEngine]);
 
   useEffect(() => {
     // Finish a finite exercise using the exact map with which it started.
@@ -592,18 +756,26 @@ export function useMetronome(
             : timeline,
         );
         const anchor = displayAnchorRef.current;
+        transitionNotice.current = {
+          text: String(transition.measureNumber) + '마디부터 변경을 적용합니다.',
+          until: transition.audioTime,
+        };
         if (anchor) {
-          anchor.timelines = [
-            ...anchor.timelines.filter((binding) => binding.anchorAudioTime < transition.audioTime),
-            {
-              timeline,
-              anchorTimelineTimeSec: transition.toTimelineTimeSec,
-              anchorAudioTime: transition.audioTime,
-            },
-          ];
+          queueDisplayTimeline(anchor.timelines, {
+            timeline,
+            sections: map.sections,
+            anchorTimelineTimeSec: transition.toTimelineTimeSec,
+            anchorAudioTime: transition.audioTime,
+          });
         }
-      } catch {
-        // The transport may already be at its final measure; a fresh start will use the new map.
+      } catch (error) {
+        const final =
+          error instanceof Error && 'code' in error && error.code === 'timeline-transition-ended';
+        transitionNotice.current = {
+          text: final
+            ? '마지막 마디입니다. 변경은 다음 재생부터 적용됩니다.'
+            : '재생 중 변경을 적용하지 못했습니다. 정지한 뒤 다시 재생하세요.',
+        };
       }
     }
   }, [map, sourceTimeline]);
@@ -624,6 +796,12 @@ export function useMetronome(
   useEffect(() => {
     if (!playing) return;
     let animationFrame = 0;
+    const resumed = () => {
+      if (document.visibilityState === 'visible') {
+        hapticRef.current.after = transportRef.current?.now() ?? 0;
+      }
+    };
+    document.addEventListener('visibilitychange', resumed);
     const sample = () => {
       const engine = engineRef.current;
       const transport = transportRef.current;
@@ -637,6 +815,15 @@ export function useMetronome(
         displayAnchorRef.current,
       );
       const audioNow = transport?.now() ?? 0;
+      const display = displayAnchorRef.current;
+      const visualNow = visualFrameAudioTimeSec(audioNow, visualOffsetMsRef.current);
+      if (display) {
+        releasePastTimelines(display.timelines, audioNow, visualNow);
+        if (visualNow >= display.mainAudioTime)
+          setDisplaySections(timelineAt(display.timelines, visualNow)?.sections);
+      }
+      const notice = transitionNotice.current;
+      setChangeNotice(notice.until !== undefined && visualNow >= notice.until ? '' : notice.text);
       const audibleScheduled =
         engine && transport ? transport.beatQueue.currentAt(audioNow, 4) : null;
       const nextPosition = positionFromFrame(
@@ -645,41 +832,64 @@ export function useMetronome(
         audibleScheduled,
         positionRef.current,
       );
+      if (visualOffsetMsRef.current !== 0) {
+        const visual = positionFromFrame(
+          frameFor(
+            engine,
+            transport,
+            timelineRef.current,
+            positionRef.current,
+            visualOffsetMsRef.current,
+            display,
+          ),
+          timelineRef.current,
+          null,
+          positionRef.current,
+        );
+        setVisualPosition((current) =>
+          current && samePosition(current, visual) ? current : visual,
+        );
+      }
       setPosition((current) => {
-        if (
-          current.measureNumber === nextPosition.measureNumber &&
-          current.nextMeasureNumber === nextPosition.nextMeasureNumber &&
-          current.pass === nextPosition.pass &&
-          current.practiceIteration === nextPosition.practiceIteration &&
-          current.beatIndex === nextPosition.beatIndex &&
-          current.beatCount === nextPosition.beatCount &&
-          current.sectionId === nextPosition.sectionId &&
-          current.isCountIn === nextPosition.isCountIn &&
-          current.isWaiting === nextPosition.isWaiting &&
-          current.isResting === nextPosition.isResting &&
-          current.isFermata === nextPosition.isFermata &&
-          current.bpm === nextPosition.bpm &&
-          current.countdown === nextPosition.countdown
-        ) {
+        if (samePosition(current, nextPosition)) {
           return current;
         }
         positionRef.current = nextPosition;
         return nextPosition;
       });
-      if (
-        audibleScheduled &&
-        audibleScheduled.id !== lastHapticRef.current &&
-        audibleScheduled.audioTime <= audioNow
-      ) {
-        lastHapticRef.current = audibleScheduled.id;
-        // Haptics intentionally remain on the unadjusted audible clock.
-        void nativeBridge.beatHaptic(audibleScheduled.accent);
+      const haptics = hapticRef.current;
+      if (audibleScheduled && audibleScheduled.id !== haptics.last) {
+        haptics.last = audibleScheduled.id;
+        // Consume hidden, stale and muted beats without replaying them on resume.
+        if (
+          nativeBridge.native &&
+          !haptics.disabled &&
+          !haptics.inFlight &&
+          document.visibilityState !== 'hidden' &&
+          !audibleScheduled.muted &&
+          !audibleScheduled.isSubdivision &&
+          audibleScheduled.audioTime >= haptics.after &&
+          audioNow - audibleScheduled.audioTime <= 0.08
+        ) {
+          haptics.inFlight = true;
+          void nativeBridge
+            .beatHaptic(audibleScheduled.accent)
+            .catch(() => {
+              haptics.disabled = true;
+            })
+            .finally(() => {
+              haptics.inFlight = false;
+            });
+        }
       }
       if (transport && !transport.isPlaying) setPlaying(false);
       else animationFrame = requestAnimationFrame(sample);
     };
     animationFrame = requestAnimationFrame(sample);
-    return () => cancelAnimationFrame(animationFrame);
+    return () => {
+      document.removeEventListener('visibilitychange', resumed);
+      cancelAnimationFrame(animationFrame);
+    };
   }, [playing]);
 
   useEffect(
@@ -707,11 +917,13 @@ export function useMetronome(
       accompaniment?: ScoreAccompaniment,
       practiceSpeedPercent = ORIGINAL_SPEED,
       practiceLoop?: PracticeLoop,
+      resumeLoop = false,
     ) => {
       const percent = countInSource === 'score' ? practiceSpeedPercent : ORIGINAL_SPEED;
       const ratio = practiceSpeedRatio(percent);
       const request = ++startRequestRef.current;
       audioRequestedRef.current = true;
+      setPlaybackError('');
       visualOffsetMsRef.current = readVisualOffsetMs();
       transportRef.current?.stop();
       accompanimentRef.current = accompaniment;
@@ -735,13 +947,11 @@ export function useMetronome(
         const timeline = scaleScoreTimeline(practiceTimeline, percent);
         timelineRef.current = timeline;
         practiceSpeed.current = percent;
-        const sourceAnchor = loop ? 0 : seekPoint(sourceTimeline, measure, pass);
+        const sourceAnchor = loop && !resumeLoop ? 0 : seekPoint(practiceTimeline, measure, pass);
         const anchorTimelineTimeSec = sourceAnchor / ratio;
-        const storedCountIn =
-          countInSource === 'settings' ? localStorage.getItem('fmr.countInMeasures') : null;
-        const preferredCountInMeasures: 1 | 2 =
-          storedCountIn === '1' || storedCountIn === '2'
-            ? (Number(storedCountIn) as 1 | 2)
+        const preferredCountInMeasures =
+          countInSource === 'settings'
+            ? (readPracticeDefaults().countInMeasures ?? map.countIn.measures)
             : map.countIn.measures;
         const localPlaybackMap = {
           ...map,
@@ -771,14 +981,16 @@ export function useMetronome(
             }
           : timeline;
         const anchorAudioTime = engine.now() + 0.12 - Math.min(0, firstRelative);
-        setDisplayAnchor(timelineRef.current, anchorTimelineTimeSec, anchorAudioTime, countIn);
-        transport.startPrepared({
+        monitorScheduler(transport, request, engine);
+        const confirmedAnchor = transport.startPrepared({
           timeline: scoreTimeline,
           anchorTimelineTimeSec,
           anchorAudioTime,
           countIn,
+          localLeadSec: 0.12,
         });
-        transport.scheduler.onEnded = () => finishPlayback(request, engine);
+        setInterruption(undefined);
+        setDisplayAnchor(timelineRef.current, anchorTimelineTimeSec, confirmedAnchor, countIn);
         keepPlaybackAwake();
         setPlaying(true);
       } catch (error) {
@@ -799,7 +1011,7 @@ export function useMetronome(
       sourceTimeline,
       getAudioEngine,
       keepPlaybackAwake,
-      finishPlayback,
+      monitorScheduler,
       map,
       releasePlaybackPower,
       setDisplayAnchor,
@@ -827,9 +1039,10 @@ export function useMetronome(
       playingPracticeLoop.current = false;
       const request = ++startRequestRef.current;
       audioRequestedRef.current = true;
+      setPlaybackError('');
       visualOffsetMsRef.current = readVisualOffsetMs();
       transportRef.current?.stop();
-      const engine = getAudioEngine();
+      const engine = getRoomAudioEngine();
       let transport: TimelineTransport | null = null;
       try {
         await startAudioEngine(engine);
@@ -849,10 +1062,11 @@ export function useMetronome(
           index,
         }));
         const firstRelative = countIn[0]?.timeSec ?? 0;
-        const storedOffset = localStorage.getItem('fmr.calibrationOffsetMs');
-        const offsetMs = storedOffset?.trim() ? Number(storedOffset) : Number.NaN;
-        const hasCalibration = Number.isFinite(offsetMs);
-        const manualOffsetSec = hasCalibration ? offsetMs / 1_000 : 0;
+        // A selection made while the context was starting takes effect on the next run.
+        const calibration =
+          engineLatency.current === 'interactive' ? readActiveCalibration(calibrationUserId) : null;
+        const hasCalibration = calibration !== null;
+        const manualOffsetSec = (calibration?.offsetMs ?? 0) / 1000;
         // Tap calibration measures the residual against the engine's reported latency.
         const serverClock = new OffsetServerPerformanceMapper(serverOffsetMs);
         let outputTimestamp = hasCalibration ? undefined : engine.outputTimestamp?.();
@@ -876,6 +1090,9 @@ export function useMetronome(
           outputTimestamp,
           serverOffsetMs,
           latestServerOffsetMs,
+          import.meta.env.MODE === 'e2e'
+            ? (detail) => window.dispatchEvent(new CustomEvent('fmr:test-clock', { detail }))
+            : undefined,
         );
         // The room's pinned map is known in advance, and a stop cancels queued audio.
         // Keep the next beat ready across a busy renderer or a delayed worker tick.
@@ -886,36 +1103,58 @@ export function useMetronome(
         const mapper = new ServerAudioMapper(
           serverClock,
           audioClockRef.current,
-          () => engine.outputLatency(),
+          () => calibration?.outputLatencySec ?? engine.outputLatency(),
           outputTimestamp,
         );
         let anchorAudioTime =
           mapper.serverToScheduledAudio(serverStartTimeMs, manualOffsetSec) - firstRelative;
 
-        if (anchorAudioTime + firstRelative < engine.now() - ROOM_START_GRACE_SEC) {
-          const mainServerTime = serverStartTimeMs - firstRelative * 1000;
-          const serverNow = performance.now() + serverOffsetMs;
-          const anchorStillSchedulable = anchorAudioTime >= engine.now() - ROOM_START_GRACE_SEC;
-          const currentTimelineTime = anchorStillSchedulable
-            ? anchorTimelineTimeSec
-            : anchorTimelineTimeSec + Math.max(0, serverNow - mainServerTime) / 1000;
-          const nextEntry = lateJoinEntry(timeline, currentTimelineTime, anchorStillSchedulable);
-          if (!nextEntry) throw new Error('동기 타임라인의 다음 마디 경계가 없습니다.');
-          anchorTimelineTimeSec = nextEntry.startTimeSec;
-          const nextBoundaryServerTime =
-            mainServerTime + (nextEntry.startTimeSec - sourceAnchorSec) * 1000;
-          anchorAudioTime = mapper.serverToScheduledAudio(nextBoundaryServerTime, manualOffsetSec);
-          countIn = [];
+        monitorScheduler(transport, request, engine);
+        const mainServerTime = serverStartTimeMs - firstRelative * 1000;
+        let cursor = timeline.entries.findIndex((entry) => entry.startTimeSec === sourceAnchorSec);
+        while (true) {
+          const reserveAfter = engine.now() + ROOM_START_GRACE_SEC;
+          if (anchorAudioTime + (countIn[0]?.timeSec ?? 0) < reserveAfter) {
+            // A server boundary in the future may already be too late at the
+            // device after subtracting output latency and a manual residual.
+            countIn = [];
+            while (anchorAudioTime < reserveAfter) {
+              const next = timeline.entries[++cursor];
+              if (!next)
+                throw Object.assign(
+                  new Error(
+                    '이번 연주에 합류할 수 있는 다음 마디 경계가 없습니다. 다음 연주 시작을 기다려 주세요.',
+                  ),
+                  { code: 'no-remaining-measure' },
+                );
+              anchorTimelineTimeSec = next.startTimeSec;
+              anchorAudioTime = mapper.serverToScheduledAudio(
+                mainServerTime + (anchorTimelineTimeSec - sourceAnchorSec) * 1000,
+                manualOffsetSec,
+              );
+            }
+          }
+          try {
+            transport.startPrepared({
+              timeline,
+              anchorTimelineTimeSec,
+              anchorAudioTime,
+              countIn,
+              requireFirstBeat: true,
+            });
+            break;
+          } catch (error) {
+            if (!(
+              error instanceof Error &&
+              'code' in error &&
+              error.code === 'start-boundary-expired'
+            ))
+              throw error;
+            // Preparing a large batch consumed the remaining lead time.
+            countIn = [];
+          }
         }
-
         setDisplayAnchor(timeline, anchorTimelineTimeSec, anchorAudioTime, countIn);
-        transport.startPrepared({
-          timeline,
-          anchorTimelineTimeSec,
-          anchorAudioTime,
-          countIn,
-        });
-        transport.scheduler.onEnded = () => finishPlayback(request, engine);
         keepPlaybackAwake();
         setPlaying(true);
       } catch (error) {
@@ -931,10 +1170,11 @@ export function useMetronome(
       }
     },
     [
+      calibrationUserId,
       clearDisplayPhase,
-      getAudioEngine,
+      getRoomAudioEngine,
       keepPlaybackAwake,
-      finishPlayback,
+      monitorScheduler,
       map,
       releasePlaybackPower,
       setDisplayAnchor,
@@ -944,6 +1184,8 @@ export function useMetronome(
   );
 
   const stop = useCallback(() => {
+    setInterruption(undefined);
+    setPlaybackError((message) => (message === NATIVE_STOP_WARNING ? message : ''));
     startRequestRef.current += 1;
     audioRequestedRef.current = false;
     if (transportRef.current) transportRef.current.stop();
@@ -954,13 +1196,21 @@ export function useMetronome(
   }, [clearDisplayPhase, releasePlaybackPower]);
 
   const setVolume = useCallback((volume: number) => {
-    localStorage.setItem('fmr.volume', String(volume));
     engineRef.current?.setVolume(volume);
+    savePracticeDefaults({ ...readPracticeDefaults(), volume });
   }, []);
 
   return {
     playing,
+    completed,
+    changeNotice,
+    playbackError,
+    ...(interruption ? { interruption } : {}),
+    foregroundAudioOnly: nativeBridge.native && !nativeBridge.nativeAudioAvailable,
+    timeline: sourceTimeline,
     position,
+    visualPosition: playing && visualPosition ? visualPosition : position,
+    ...(playing && displaySections ? { displaySections } : {}),
     frameSource,
     prepareAudio,
     start,

@@ -64,7 +64,7 @@ export interface ScheduledClick {
 
 /** Optional bridge optimization used to transfer a whole native timeline in one call. */
 export interface BatchAudioEngine extends AudioEngine {
-  scheduleClicks(clicks: readonly ScheduledClick[]): void;
+  scheduleClicks(clicks: readonly ScheduledClick[], endAudioTime?: number): void;
 }
 
 export function canCancelScheduledAudio(engine: AudioEngine): engine is CancellableAudioEngine {

@@ -3,6 +3,7 @@ import type { components } from '@feelmyrythm/protocol';
 import { BeatVisualizer, Button, Modal } from '@feelmyrythm/ui';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { tempoMapFromServer, tempoMapRevisionRows } from '../lib/tempoMapRevision';
 import { useAsync } from '../lib/useAsync';
@@ -101,17 +102,28 @@ function VersionComparison({ selected, compared }: { selected: TempoMap; compare
 }
 
 function RevisionPractice({ map }: { map: TempoMap }) {
-  const { playing, start, stop, position, frameSource } = useMetronome(map, 'score');
+  const {
+    playing,
+    start,
+    stop,
+    position: audioPosition,
+    visualPosition,
+    frameSource,
+    foregroundAudioOnly,
+    playbackError,
+    interruption,
+  } = useMetronome(map, 'score');
+  const position = visualPosition ?? audioPosition;
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const pending = useRef(false);
-  const play = async () => {
+  const play = async (resume?: { measure: number; pass: number }) => {
     if (pending.current) return;
     pending.current = true;
     setStarting(true);
     setError('');
     try {
-      await start(1, 1, true);
+      await start(resume?.measure ?? 1, resume?.pass ?? 1, true);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -124,7 +136,18 @@ function RevisionPractice({ map }: { map: TempoMap }) {
       <Button disabled={starting} onClick={() => (playing ? stop() : void play())}>
         {playing ? '연습 정지' : starting ? '오디오 준비 중…' : `버전 ${map.revision} 혼자 연습`}
       </Button>
-      {error && <p role="alert">{error}</p>}
+      {interruption && !playing && (
+        <Button disabled={starting} onClick={() => void play(interruption)}>
+          {interruption.measure}마디 {interruption.pass}회차부터 다시 시작
+        </Button>
+      )}
+      {foregroundAudioOnly && (
+        <p role="status">
+          이 기기에서 전경 소리만 사용할 수 있습니다. 화면을 잠그면 재생이 멈출 수 있습니다. 앱을
+          업데이트한 뒤 다시 시도해 주세요.
+        </p>
+      )}
+      {(error || playbackError) && <p role="alert">{error || playbackError}</p>}
       {playing && (
         <>
           <BeatVisualizer
@@ -162,7 +185,7 @@ function RevisionSelection({
   versions: Version[];
   canManage: boolean;
   draftDirty: boolean;
-  onRestore: (map: TempoMap) => void;
+  onRestore: (map: TempoMap, latest: TempoMap) => void;
 }) {
   const { client } = useAuth();
   const navigate = useNavigate();
@@ -173,6 +196,10 @@ function RevisionSelection({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
   const inFlight = useRef(false);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState('');
+  const roomRequest = useRef<string | null>(null);
+  const latestRevision = versions[0]!.revision;
   const active = useRef(false);
   useEffect(() => {
     active.current = true;
@@ -180,35 +207,65 @@ function RevisionSelection({
       active.current = false;
     };
   }, []);
-  const selection = useAsync(async () => {
-    async function load(revision: number): Promise<TempoMap> {
-      if (current.revision === revision) return current;
-      const row = await client.get<components['schemas']['TempoMapOut']>(
-        `/repertoire/${encodeURIComponent(current.repertoireItemId)}/tempomap/revisions/${revision}`,
-      );
-      if (row.revision !== revision || row.repertoireId !== current.repertoireItemId)
-        throw new Error('요청한 버전과 받은 버전이 다릅니다.');
-      return tempoMapFromServer(row, current.repertoireItemId);
+  async function load(revision: number): Promise<TempoMap> {
+    if (current.revision === revision) return current;
+    const row = await client.get<components['schemas']['TempoMapOut']>(
+      `/repertoire/${encodeURIComponent(current.repertoireItemId)}/tempomap/revisions/${revision}`,
+    );
+    if (row.revision !== revision || row.repertoireId !== current.repertoireItemId)
+      throw new Error('요청한 버전과 받은 버전이 다릅니다.');
+    return tempoMapFromServer(row, current.repertoireItemId);
+  }
+  const selection = useAsync(() => load(chosenVersion), [client, current, chosenVersion]);
+  const sameVersion = chosenVersion === comparisonVersion;
+  const comparison = useAsync(
+    async () => (sameVersion ? null : load(comparisonVersion)),
+    [client, current, comparisonVersion, sameVersion],
+  );
+  const selected = selection.data;
+  const compared = sameVersion ? selected : comparison.data;
+  async function restore() {
+    if (!selected || inFlight.current || draftDirty || !canManage) return;
+    inFlight.current = true;
+    setRestoring(true);
+    setRestoreError('');
+    try {
+      const latest =
+        selected.revision === latestRevision
+          ? selected
+          : compared?.revision === latestRevision
+            ? compared
+            : await load(latestRevision);
+      if (active.current) onRestore(selected, latest);
+    } catch (reason) {
+      if (active.current)
+        setRestoreError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      inFlight.current = false;
+      if (active.current) setRestoring(false);
     }
-    const chosen = load(chosenVersion);
-    return Promise.all([
-      chosen,
-      comparisonVersion === chosenVersion ? chosen : load(comparisonVersion),
-    ]);
-  }, [client, current, chosenVersion, comparisonVersion]);
-  const [selected, compared] = selection.data ?? [];
+  }
   async function openRoom() {
     if (!selected || inFlight.current || !canManage || draftDirty) return;
     inFlight.current = true;
     setCreating(true);
     setError('');
     try {
+      roomRequest.current ??= crypto.randomUUID();
       const room = await client.post<components['schemas']['RoomOut']>('/rooms', {
         repertoireId: selected.repertoireItemId,
         tempoMapRevision: selected.revision,
+        requestId: roomRequest.current,
       });
+      if (
+        !room.roomId ||
+        room.repertoireId !== selected.repertoireItemId ||
+        room.tempoMapRevision !== selected.revision
+      )
+        throw new Error('선택한 곡과 생성된 합주방의 버전이 다릅니다. 기록을 다시 확인하세요.');
       if (active.current) void navigate(`/session/${encodeURIComponent(room.roomId)}`);
     } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 409) roomRequest.current = null;
       if (active.current) setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       inFlight.current = false;
@@ -222,8 +279,13 @@ function RevisionSelection({
           label="연습할 버전"
           versions={versions}
           value={chosenVersion}
-          onChange={setChosenVersion}
-          disabled={creating}
+          onChange={(revision) => {
+            roomRequest.current = null;
+            setError('');
+            setRestoreError('');
+            setChosenVersion(revision);
+          }}
+          disabled={creating || restoring}
         />
         {versions.length > 1 && (
           <VersionPicker
@@ -231,7 +293,7 @@ function RevisionSelection({
             versions={versions}
             value={comparisonVersion}
             onChange={setComparisonVersion}
-            disabled={creating}
+            disabled={creating || restoring}
           />
         )}
       </div>
@@ -241,28 +303,55 @@ function RevisionSelection({
           {selection.error.message} <Button onClick={selection.reload}>다시 시도</Button>
         </div>
       )}
-      {selected && compared && (
+      {latestRevision > current.revision && (
+        <p>
+          다른 편집자가 버전 {latestRevision}을 저장했습니다. 편집기에 열린 버전은{' '}
+          {current.revision}입니다.
+        </p>
+      )}
+      {selected && (
         <>
           <RevisionPractice key={selected.revision} map={selected} />
           {canManage && (
             <div className="stack">
               <div className="cluster">
-                <Button disabled={creating || draftDirty} onClick={() => void openRoom()}>
+                <Button
+                  disabled={creating || restoring || draftDirty}
+                  onClick={() => void openRoom()}
+                >
                   {creating ? '방을 여는 중…' : `버전 ${selected.revision} 합주방 열기`}
                 </Button>
-                {selected.revision !== current.revision && (
-                  <Button disabled={creating || draftDirty} onClick={() => onRestore(selected)}>
-                    복원 초안 열기
+                {(selected.revision < latestRevision || current.revision !== latestRevision) && (
+                  <Button
+                    disabled={creating || restoring || draftDirty}
+                    onClick={() => void restore()}
+                  >
+                    {restoring
+                      ? '최신 버전 확인 중…'
+                      : selected.revision === latestRevision
+                        ? '최신본 열기'
+                        : '복원 초안 열기'}
                   </Button>
                 )}
               </div>
+              {restoreError && <p role="alert">최신본을 열지 못했습니다. {restoreError}</p>}
+              <p>
+                합주방은 선택한 템포맵 버전만 공유합니다. 반주와 개인 연습 설정은 포함되지 않습니다.
+              </p>
               {draftDirty && (
                 <p>편집 중인 변경을 먼저 저장하면 합주방을 열거나 버전을 복원할 수 있습니다.</p>
               )}
             </div>
           )}
           {error && <p role="alert">합주방을 열지 못했습니다. {error}</p>}
-          <VersionComparison selected={selected} compared={compared} />
+          {!sameVersion && comparison.loading && <p role="status">비교할 버전을 불러오는 중…</p>}
+          {!sameVersion && comparison.error && (
+            <div role="alert">
+              비교할 버전을 열지 못했습니다. {comparison.error.message}{' '}
+              <Button onClick={comparison.reload}>비교 다시 시도</Button>
+            </div>
+          )}
+          {compared && <VersionComparison selected={selected} compared={compared} />}
         </>
       )}
     </div>
@@ -279,7 +368,7 @@ export function TempoMapHistory({
   current: TempoMap;
   canManage: boolean;
   draftDirty: boolean;
-  onRestore: (map: TempoMap) => void;
+  onRestore: (map: TempoMap, latest: TempoMap) => void;
   onClose: () => void;
 }) {
   const { client } = useAuth();

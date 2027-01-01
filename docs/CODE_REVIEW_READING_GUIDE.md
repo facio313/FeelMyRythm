@@ -564,6 +564,8 @@ def list_groups(db: DbSession, user: CurrentUser) -> list[GroupOut]:
 
 ## 실습 02. 템포맵 저장과 revision 충돌
 
+> **현재 동작** — 아래 발췌 뒤에 기기 맵도 같은 쓰기 트랜잭션에서 버전을 확인하도록 바뀌었다. [기기 저장소](../apps/web/src/lib/localDb.ts), [편집기](../apps/web/src/pages/EditorPage.tsx)에서 확인한다. 프로젝트의 서버 승인 사본과 탭의 마지막 유효 초안은 별개다. 초안 복구에는 같은 계정의 편집 권한 확인이 필요하며 최신본과 충돌할 때는 겹치지 않는 변경을 합칠 수 있다.
+
 **이번 출발점** [EditorPage.tsx](../apps/web/src/pages/EditorPage.tsx)의 `save`\
 **따라갈 순서** 저장 대상 결정 → 검증 → 로컬 또는 서버 저장 → 충돌 확인 → 사용자 선택 → 재저장
 
@@ -1197,6 +1199,8 @@ expect(cached).toContainEqual(
 ---
 
 ## 실습 03. 재생 버튼에서 실제 소리까지
+
+> 아래의 120ms 예약 예시는 개인 재생에 해당한다. 웹 합주의 예약 범위는 2초다. [예약기](../packages/audio/src/scheduler.ts)는 무음 본박을 표시용 큐에 남기고 가청 클릭 전송에서만 제외한다. [재생 위치 전환](../packages/audio/src/transport.ts)에서는 예비박 중 속도가 바뀌어도 첫 진입 마디와 회차를 유지한다.
 
 **이번 출발점** [MetronomePage.tsx](../apps/web/src/pages/MetronomePage.tsx)의 `play`\
 **따라갈 순서** 재생 가능 여부 → 타임라인 준비 → 오디오 준비 → 시작 시각 결정 → 클릭 예약 → 소리 출력 → 화면 갱신 → 정지
@@ -2375,7 +2379,7 @@ const sample: ClockSyncSample = {
 
 예를 들어 T0가 1,000.25ms, T1이 100,008.25ms, T2가 100,048.25ms, T3가 1,056.25ms라면 전체 왕복은 56ms이고 서버 체류는 40ms다. 네트워크 RTT는 16ms이므로 시계 차이는 99,000ms다. 서버 수신 시각만 사용하면 같은 입력에서 98,980ms가 된다. 이 계산은 서버 처리 시간이 결과에 주는 영향을 보여 준다. 상향 18ms·하향 6ms라면 방향별 차이의 절반인 6ms가 시계 추정에 남는다.
 
-입장·재접속 직후에는 80ms 간격으로 PING을 보내고 유효한 응답 10개 중 RTT가 가장 짧은 표본을 선택한다. 유효 표본이 부족하면 다음 측정 묶음에서 채운다. 초기화 후에는 10초당 한 번 측정한다. 최근 유효 RTT 8개의 최솟값을 기준으로 `최솟값 × 2.5`와 `최솟값 + 10ms` 중 큰 값보다 느린 표본은 시계 보정에 쓰지 않는다. 새 회선의 RTT가 이어지면 예전 최솟값도 필터에서 빠진다. 채택한 시계 차이는 `이전 값 × 0.8 + 새 값 × 0.2`로 반영한다.
+입장·재접속 직후에는 80ms 간격으로 PING을 보내고 유효한 응답 10개 중 RTT가 가장 짧은 표본을 선택한다. 유효 표본이 부족하면 다음 측정 묶음에서 채운다. 초기화 후에는 10초마다 측정한다. 가장 최근 요청의 지연이 급증하면 300ms 뒤 한 번만 다시 잰다. 두 표본 중 더 짧은 RTT를 해당 회차에 남기고 다음 요청까지 도착하지 않은 재측정 응답은 버린다. 최근 8회차의 최솟값을 기준으로 `최솟값 × 2.5`와 `최솟값 + 10ms` 중 큰 값보다 느린 표본은 시계 보정에 쓰지 않는다. 새 회선의 RTT가 이어지면 예전 최솟값도 필터에서 빠진다. 채택한 시계 차이는 `이전 값 × 0.8 + 새 값 × 0.2`로 반영한다.
 
 ### 5단계. 서버가 권한과 시작점을 검사하고 미래 시각을 정한다
 
@@ -8002,6 +8006,8 @@ return 'controlled';
 
 ## 실습 14. 튜너·출력 지연 보정과 기기 설정
 
+> [튜너](../packages/audio/src/tuner.ts)의 입력 처리에서는 한 번에 한 프레임만 전송한다. 이전 프레임 처리 완료 후 최신 입력을 보내며, 너무 오래된 시료는 이전 표시와 함께 버린다. 입력 중단과 트랙 종료 후 재연결은 [튜너 화면](../apps/web/src/pages/TunerPage.tsx)에서 확인한다.
+
 > **읽기 목표:** 마이크에서 들어온 소리가 음이름으로 바뀌는 경로와, 테스트 클릭에 맞춰 누른 탭이 동기 재생의 보정값이 되는 경로를 구분한다.
 
 ### 튜너 1단계. 사용자의 시작 버튼으로 마이크를 연다
@@ -8127,132 +8133,474 @@ export function frequencyToNote(frequency: number, a4 = 440): NoteReading {
 
 ### 보정 4단계. 테스트 클릭의 예정 시각과 사용자의 탭을 같은 시계로 잰다
 
-**원본** [CalibrationPage.tsx](../apps/web/src/pages/CalibrationPage.tsx) · 발췌 시점 251–258행
+[CalibrationPage.tsx](../apps/web/src/pages/CalibrationPage.tsx)는 오디오 엔진의 현재 시각과 출력 지연 추정치를 같은 측정에서 잡는다. 0.8초 뒤부터 1초 간격으로 아홉 클릭을 예약한다.
 
 ```tsx
-const startAudio = engine.now() + 0.8;
+baselineRef.current = latency;
 const audioNow = engine.now();
 const performanceNow = performance.now();
-expectedRef.current = Array.from({ length: 9 }, (_, index) => {
-  const at = startAudio + index;
-  engine.scheduleClick(at, 'countIn');
-  return performanceNow + (at - audioNow + engine.outputLatency()) * 1000;
-});
+const clicks = Array.from({ length: TAP_COUNT }, (_, index) => ({
+  atAudioTime: audioNow + 0.8 + index,
+  kind: 'countIn' as const,
+}));
+expectedRef.current = clicks.map(
+  (click) => performanceNow + (click.atAudioTime - audioNow + latency) * 1000,
+);
+if (canScheduleAudioBatch(engine))
+  engine.scheduleClicks(clicks, clicks.at(-1)!.atAudioTime + latency + LATE_MS / 1000);
+else for (const click of clicks) engine.scheduleClick(click.atAudioTime, click.kind);
 ```
 
-오디오 엔진을 시작한 후 0.8초 뒤부터 1초 간격으로 9번 클릭을 예약한다. 오디오 시각 `at`을 `performance.now()` 기준의 예정 청취 시각으로 바꾸고, 엔진이 보고한 출력 지연도 포함한다.
-
-**원본** [CalibrationPage.tsx](../apps/web/src/pages/CalibrationPage.tsx) · 발췌 시점 276–290행
+사용자가 누른 시각에서 위 예정 청취 시각을 뺀 차이가 잔차다. 너무 빠른 입력은 무시한다. 이미 처리한 클릭에 다시 입력하거나 클릭 하나를 빠뜨린 채 다음 클릭의 값으로 대체할 수 없다.
 
 ```tsx
-function tap() {
+function tap(at = performance.now()) {
   if (phase !== 'running') return;
-  const index = samples.length;
+  const index = tapsRef.current.length;
   const expected = expectedRef.current[index];
   if (expected === undefined) return;
-  const residual = performance.now() - expected;
-  const next = [...samples, residual];
-  setSamples(next);
-  if (next.length >= expectedRef.current.length) {
-    engineGenerationRef.current += 1;
-    engineRef.current?.stop();
-    engineRef.current = undefined;
+  const residual = at - expected;
+  if (residual < -EARLY_MS) {
+    setTapMessage(
+      index === 0 ? '첫 클릭을 기다려 주세요.' : '이미 입력했습니다. 다음 클릭을 기다려 주세요.',
+    );
+    return;
+  }
+  if (!Number.isFinite(residual) || residual > LATE_MS) {
+    invalidate(String(index + 1) + '번째 클릭의 입력을 놓쳤습니다. 처음부터 다시 측정하세요.');
+    return;
+  }
+  setTapMessage('');
+  const next = [...tapsRef.current, residual];
+  tapsRef.current = next;
+  if (next.length === TAP_COUNT) {
+    const valid = next.slice(1);
+    if (Math.max(...valid) - Math.min(...valid) > MAX_SPREAD_MS) {
+      invalidate('탭 시점의 차이가 너무 큽니다. 같은 박에 맞춰 다시 측정하세요.');
+      return;
+    }
+    retire();
     setPhase('complete');
   }
+  setSamples(next);
 }
 ```
 
-탭은 순서대로 예정 클릭과 짝을 이룬다. 잔차는 `실제 탭 시각 − 예정 청취 시각`이다. 9번을 모으면 엔진을 정지하고 완료 상태로 바꾼다. 페이지의 offset 계산은 `median(samples.slice(1))`이므로 첫 탭은 저장은 하되 대표값 계산에서 제외한다.
-
-예를 들어 잔차가 `[140, 28, 31, 29, 30, 400, 32, 27, 28]ms`이면 첫 140ms를 빼고 정렬한 가운데 두 값은 29와 30, 중앙값은 **29.5ms**다. 이 방식은 큰 한 번의 오차 영향을 줄이지만 사람의 반응 시간도 섞인다. 실제 장비만의 지연을 실험실 수준으로 분리 측정했다고 해석하지 않는다.
+예를 들어 단위가 ms인 `[140, 28, 31, 29, 30, 40, 32, 27, 28]`에서 첫 적응값 140을 빼고 정렬하면 가운데 두 값은 29와 30이다. 보정값은 29.5ms가 된다. 40이 400이라면 나머지 여덟 값의 범위가 200ms보다 크므로 다시 측정해야 한다.
 
 ### 보정 5단계. 로컬 저장을 먼저 끝내고 서버 동기화 실패를 따로 알린다
 
-**원본** [CalibrationPage.tsx](../apps/web/src/pages/CalibrationPage.tsx) · 발췌 시점 306–337행
+[출력 보정 저장소](../apps/web/src/lib/outputCalibration.ts)가 이 설치에 발급한 UUID를 `deviceFingerprint`로 사용한다. [보정 화면](../apps/web/src/pages/CalibrationPage.tsx)의 `save`에서 계정과 장치 이름도 키에 포함한다.
 
 ```tsx
-const deviceFingerprint = await fingerprint();
-const calibration: DeviceCalibration = {
-  id: `${deviceFingerprint}:${outputLabel.trim().toLowerCase()}`,
-  deviceFingerprint,
-  outputLabel: outputLabel.trim(),
-  offsetMs: offset,
-  samples,
-  updatedAt: new Date().toISOString(),
-};
-await localDb.putCalibration(calibration);
-let serverCalibrationId: string | null = null;
-if (user) {
+const deviceFingerprint = outputInstallation();
+  const stored = (await localDb.listCalibrations()).filter((item) =>
+    belongsToOutputOwner(item, user?.id),
+  );
+  const local = stored.filter((item) => item.deviceFingerprint === deviceFingerprint);
+  const previous = stored.filter((item) => item.deviceFingerprint !== deviceFingerprint);
+  if (!user) return { items: local, previous, syncWarning: null };
   try {
-    const remote = await client.put<ServerCalibration>('/calibrations', {
-      deviceFingerprint,
-      outputLabel: calibration.outputLabel,
-      offsetMs: offset,
-    });
-    serverCalibrationId = remote.id;
-    localStorage.setItem('fmr.serverCalibrationId', remote.id);
+    const remote = await client.get<ServerCalibration[]>('/calibrations');
+    const merged = new Map(
+      local.map((item) => [outputKey(deviceFingerprint, item.outputLabel, user.id), item]),
+    );
+    const other = new Map(previous.map((item) => [item.id, item]));
+    for (const record of remote) {
+      if (record.userId !== user.id || !validCalibration(record)) continue;
+      const key = outputKey(record.deviceFingerprint, record.outputLabel, user.id);
+      if (record.deviceFingerprint !== deviceFingerprint) {
+        other.set(key, fromServer(record, user.id));
+        continue;
+      }
+      const saved = merged.get(key);
+      if (
+        saved &&
+        (saved.pendingSync || Date.parse(saved.updatedAt) >= Date.parse(record.updatedAt))
+      )
+        continue;
+      const item = fromServer(record, user.id, saved);
+      merged.set(key, item);
+      await localDb.putCalibration(item, { source: 'refresh' });
+    }
+    return { items: [...merged.values()], previous: [...other.values()], syncWarning: null };
   } catch (error) {
-    if (mountedRef.current) {
+    return {
+      items: local,
+      previous,
+      syncWarning: '서버 보정값을 동기화하지 못했습니다. ' + errorMessage(error),
+    };
+  }
+}, [client, user?.id]);
+
+const measuring = phase === 'starting' || phase === 'running';
+const busy = measuring || phase === 'saving';
+const wirelessOutput = manualWireless;
+const canSave =
+  samples.length === TAP_COUNT &&
+  (phase === 'complete' || (phase === 'error' && operationError?.action === 'save')) &&
+  !!outputLabel.trim();
+const retire = useCallback(() => {
+  engineGenerationRef.current += 1;
+  const engine = engineRef.current;
+  engineRef.current = undefined;
+  expectedRef.current = [];
+  tapsRef.current = [];
+  if (!engine) return;
+  engine.onStopped = null;
+  engine.onInterrupted = null;
+  engine.stop();
+  void engine.dispose().catch((error) => {
+    if (mountedRef.current)
       notify({
-        title: '이 기기에는 저장했지만 서버와 동기하지 못했습니다.',
+        title: '오디오 종료를 확인할 수 없습니다.',
         description: errorMessage(error),
-        tone: 'info',
+        tone: 'danger',
       });
+  });
+}, [notify]);
+const invalidate = useCallback(
+  (message: string) => {
+    retire();
+    setSamples([]);
+    setTapMessage('');
+    setOperationError({ action: 'measure', message });
+    setPhase('error');
+  },
+  [retire],
+);
+
+useEffect(() => {
+  mountedRef.current = true;
+  return () => {
+    mountedRef.current = false;
+    bluetoothGenerationRef.current += 1;
+    retire();
+  };
+}, [retire]);
+
+useEffect(() => {
+  persistBluetoothState(bluetoothStatus, manualWireless);
+}, [bluetoothStatus, manualWireless]);
+
+useEffect(() => {
+  let active = true;
+  const mediaDevices = navigator.mediaDevices;
+
+  const refresh = async () => {
+    const generation = bluetoothGenerationRef.current + 1;
+    bluetoothGenerationRef.current = generation;
+    try {
+      const status = await inspectBluetoothOutput(false);
+      if (active && bluetoothGenerationRef.current === generation) {
+        setBluetoothStatus(status);
+        setBluetoothError(null);
+      }
+    } catch (error) {
+      if (active && bluetoothGenerationRef.current === generation) {
+        setBluetoothStatus('unknown');
+        setBluetoothError(errorMessage(error));
+      }
+    }
+  };
+
+  void refresh();
+  const handleDeviceChange = () => {
+    deviceGeneration.current += 1;
+    setManualWireless(false);
+    setActiveCalibration(null);
+    if (engineRef.current)
+      invalidate('출력 장치가 변경되었습니다. 장치를 확인한 뒤 다시 측정하세요.');
+    else {
+      setSamples([]);
+      setOperationError(null);
+      setPhase('idle');
+      setTapMessage('출력 장치가 변경되어 자동 보정으로 돌아갔습니다.');
+    }
+    void refresh();
+  };
+  mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+  return () => {
+    active = false;
+    mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+  };
+}, [invalidate]);
+
+async function requestBluetoothPermission() {
+  const generation = bluetoothGenerationRef.current + 1;
+  bluetoothGenerationRef.current = generation;
+  setBluetoothChecking(true);
+  setBluetoothError(null);
+  try {
+    const status = await inspectBluetoothOutput(true);
+    if (mountedRef.current && bluetoothGenerationRef.current === generation) {
+      setBluetoothStatus(status);
+    }
+  } catch (error) {
+    if (mountedRef.current && bluetoothGenerationRef.current === generation) {
+      setBluetoothStatus('unknown');
+      setBluetoothError(errorMessage(error));
+    }
+  } finally {
+    if (mountedRef.current) setBluetoothChecking(false);
+  }
+}
+
+async function begin() {
+  if (busy || volume === 0 || !outputLabel.trim()) return;
+  retire();
+  setSamples([]);
+  setPhase('starting');
+  setOperationError(null);
+  setTapMessage('');
+  const generation = engineGenerationRef.current;
+  try {
+    const engine = createPlatformAudioEngine(volume);
+    engineRef.current = engine;
+    const interrupted = () => {
+      if (mountedRef.current && engineRef.current === engine)
+        invalidate('측정 중 오디오가 중단되었습니다. 출력을 확인한 뒤 다시 측정하세요.');
+    };
+    engine.onInterrupted = interrupted;
+    engine.onStopped = () => {
+      // Native drivers may report natural completion immediately after the
+      // final click, before its corresponding human response arrives.
+      const end = expectedRef.current[TAP_COUNT - 1];
+      const now = performance.now();
+      if (
+        tapsRef.current.length === TAP_COUNT - 1 &&
+        end !== undefined &&
+        now >= end - EARLY_MS &&
+        now <= end + LATE_MS
+      )
+        return;
+      interrupted();
+    };
+    await engine.start();
+    if (!mountedRef.current || engineGenerationRef.current !== generation) {
+      engine.stop();
+      return;
+    }
+    const latency = engine.outputLatency();
+    if (!Number.isFinite(latency) || latency < 0 || latency > 1)
+      throw new Error('출력 지연 시간을 확인할 수 없습니다.');
+    baselineRef.current = latency;
+    const audioNow = engine.now();
+    const performanceNow = performance.now();
+    const clicks = Array.from({ length: TAP_COUNT }, (_, index) => ({
+      atAudioTime: audioNow + 0.8 + index,
+      kind: 'countIn' as const,
+    }));
+    expectedRef.current = clicks.map(
+      (click) => performanceNow + (click.atAudioTime - audioNow + latency) * 1000,
+    );
+    if (canScheduleAudioBatch(engine))
+      engine.scheduleClicks(clicks, clicks.at(-1)!.atAudioTime + latency + LATE_MS / 1000);
+    else for (const click of clicks) engine.scheduleClick(click.atAudioTime, click.kind);
+    setPhase('running');
+    notify({
+      title: '테스트 클릭을 시작합니다.',
+      description: '소리가 들리는 순간마다 아래 큰 버튼을 누르세요.',
+      tone: 'info',
+    });
+  } catch (error) {
+    if (mountedRef.current && engineGenerationRef.current === generation) {
+      retire();
+      setPhase('error');
+      setOperationError({ action: 'start', message: errorMessage(error) });
     }
   }
 }
-localStorage.setItem('fmr.hasCalibration', 'true');
-localStorage.setItem('fmr.calibrationOffsetMs', String(offset));
+
+// This timeout only bounds input. The audio engine schedules every click.
+useEffect(() => {
+  if (phase !== 'running') return;
+  const expected = expectedRef.current[samples.length];
+  if (expected === undefined) return;
+  const generation = engineGenerationRef.current;
+  const timer = window.setTimeout(
+    () => {
+      if (generation === engineGenerationRef.current && tapsRef.current.length === samples.length)
+        invalidate(
+          String(samples.length + 1) + '번째 클릭의 입력을 놓쳤습니다. 처음부터 다시 측정하세요.',
+        );
+    },
+    Math.max(0, Math.ceil(expected + LATE_MS - performance.now()) + 1),
+  );
+  return () => window.clearTimeout(timer);
+}, [phase, samples.length, invalidate]);
+
+function tap(at = performance.now()) {
+  if (phase !== 'running') return;
+  const index = tapsRef.current.length;
+  const expected = expectedRef.current[index];
+  if (expected === undefined) return;
+  const residual = at - expected;
+  if (residual < -EARLY_MS) {
+    setTapMessage(
+      index === 0 ? '첫 클릭을 기다려 주세요.' : '이미 입력했습니다. 다음 클릭을 기다려 주세요.',
+    );
+    return;
+  }
+  if (!Number.isFinite(residual) || residual > LATE_MS) {
+    invalidate(String(index + 1) + '번째 클릭의 입력을 놓쳤습니다. 처음부터 다시 측정하세요.');
+    return;
+  }
+  setTapMessage('');
+  const next = [...tapsRef.current, residual];
+  tapsRef.current = next;
+  if (next.length === TAP_COUNT) {
+    const valid = next.slice(1);
+    if (Math.max(...valid) - Math.min(...valid) > MAX_SPREAD_MS) {
+      invalidate('탭 시점의 차이가 너무 큽니다. 같은 박에 맞춰 다시 측정하세요.');
+      return;
+    }
+    retire();
+    setPhase('complete');
+  }
+  setSamples(next);
+}
+
+function cancel() {
+  retire();
+  setSamples([]);
+  setPhase('idle');
+  setOperationError(null);
+  setTapMessage('');
+}
+
+function apply(item: ActiveCalibration | null) {
+  try {
+    selectCalibration(item, user?.id);
+    setActiveCalibration(item);
+    if (item) setOutputLabel(item.outputLabel);
+    cancel();
+  } catch (error) {
+    notify({
+      title: '보정을 적용하지 못했습니다.',
+      description: errorMessage(error),
+      tone: 'danger',
+    });
+  }
+}
+
+async function persist(item: DeviceCalibration, retry = false) {
+  if (savePendingRef.current || !validCalibration(item)) return;
+  savePendingRef.current = true;
+  const route = deviceGeneration.current;
+  setPhase('saving');
+  setOperationError(null);
+  try {
+    if (!retry) await localDb.putCalibration(item);
+    if (!mountedRef.current) return;
+    let stored = item;
+    if (user) {
+      try {
+        const remote = await client.put<ServerCalibration>('/calibrations', {
+          deviceFingerprint: item.deviceFingerprint,
+          outputLabel: item.outputLabel,
+          offsetMs: item.offsetMs,
+        });
+        stored = fromServer(remote, user.id, item);
+        if (stored.id !== item.id || stored.offsetMs !== item.offsetMs)
+          throw new Error('서버에서 다른 보정값을 반환했습니다.');
+        await localDb.putCalibration(stored, { source: 'ack', expectedAt: item.updatedAt });
+      } catch (error) {
+        stored = item;
+        if (mountedRef.current)
+          notify({
+            title: '이 기기에는 저장했지만 서버와 동기하지 못했습니다.',
+            description: errorMessage(error),
+            tone: 'info',
+          });
+      }
+    }
+    if (!mountedRef.current) return;
+    calibrations.reload();
+    if (route !== deviceGeneration.current) return;
+    if (!retry || activeCalibration?.outputLabel === item.outputLabel) {
+      selectCalibration(stored, user?.id);
+      setActiveCalibration(stored);
+    }
+    setPhase('idle');
+    setSamples([]);
+    setTapMessage('');
+    notify({
+      title: '출력 지연 보정을 저장했습니다.',
+      description: offsetDescription(stored.offsetMs),
+      tone: 'success',
+    });
+  } catch (error) {
+    if (mountedRef.current && route === deviceGeneration.current) {
+      setPhase('error');
+      if (retry || samples.length !== TAP_COUNT) {
+        notify({
+          title: '보정을 저장하지 못했습니다.',
+          description: errorMessage(error),
+          tone: 'danger',
+        });
+      } else setOperationError({ action: 'save', message: errorMessage(error) });
+    }
+  } finally {
+    savePendingRef.current = false;
+  }
+}
+
+function save(previous?: DeviceCalibration) {
+  if (!previous && !canSave) return;
+  try {
+    const deviceFingerprint = outputInstallation();
+    const label = previous?.outputLabel ?? outputLabel.trim();
+    const id = outputKey(deviceFingerprint, label, user?.id);
 ```
 
-기기 fingerprint와 출력 장치 라벨로 로컬 calibration을 저장한다. 로그인 상태면 `/calibrations`에도 PUT한다. 서버 오류는 내부 catch에서 “기기에는 저장했지만 동기하지 못했다”고 알린다. 원격 업로드가 실패했다고 이미 저장한 로컬 보정이 사라지는 구조가 아니다.
-
-[calibrations.py](../apps/server/app/routers/calibrations.py)의 `upsert_calibration`은 `user_id + device_fingerprint + output_label`로 행을 찾아 새로 만들거나 offset만 바꾼다. 조회·삭제도 현재 사용자 범위로 제한한다. 템포맵처럼 `expectedRevision`을 보내는 경로는 아니다.
-
-`fmr.calibrationOffsetMs`는 현재 기기에서 적용할 숫자이고, `fmr.serverCalibrationId`는 서버에 저장된 보정 레코드 ID다. 같은 값이라고 취급하거나 다른 사용자의 보정 ID를 신뢰하지 않는다. 세션에서 calibration ID를 받는 서버 경로도 소유자 확인까지 연결해서 읽는다.
+`persist`가 측정값과 당시 엔진의 출력 지연을 기기에 먼저 쓴다. 로그인한 경우에만 서버에 전송하고, 서버 응답이 해당 계정의 같은 장치와 값인지 확인한 뒤 동기화 대기를 해제한다. 실패하면 로컬 저장본을 유지하고 전송을 재시도할 수 있다. [서버](../apps/server/app/routers/calibrations.py)도 현재 사용자의 범위에서 처리한다.
 
 ### 보정 6단계. 동기 재생의 청취 시각을 앞당겨 예약한다
 
 **원본** [useMetronome.ts](../apps/web/src/lib/useMetronome.ts)의 `startSynchronized`
 
 ```ts
-const storedOffset = localStorage.getItem('fmr.calibrationOffsetMs');
-const offsetMs = storedOffset?.trim() ? Number(storedOffset) : Number.NaN;
-const hasCalibration = Number.isFinite(offsetMs);
-const manualOffsetSec = hasCalibration ? offsetMs / 1_000 : 0;
+const calibration = readActiveCalibration(calibrationUserId);
+const hasCalibration = calibration !== null;
+const manualOffsetSec = (calibration?.offsetMs ?? 0) / 1000;
 // Tap calibration measures the residual against the engine's reported latency.
 const serverClock = new OffsetServerPerformanceMapper(serverOffsetMs);
 let outputTimestamp = hasCalibration ? undefined : engine.outputTimestamp?.();
-if (!hasCalibration && !outputTimestamp && engine.waitForOutputTimestamp) {
-  outputTimestamp = await engine.waitForOutputTimestamp(
-    serverClock.serverToPerformance(serverStartTimeMs),
-    () => request === startRequestRef.current,
-  );
-  if (request !== startRequestRef.current) return;
-}
 ```
 
 합주의 `startSynchronized`는 저장된 유한한 보정값을 읽으면 측정 당시의 기준인 엔진 출력 지연과 이 값을 함께 반영한다. 저장된 양수 29.5ms는 예약을 그만큼 앞당긴다. 보정값이 없는 웹 기기는 유효한 출력 프레임을 얻으면 그 시각 쌍으로 직접 예약한다. 첫 쌍을 기다린 경우에는 `request`가 여전히 현재 요청인지 확인하고 진행한다. 공용 계산의 의미는 [core/calibration.ts](../packages/core/src/calibration.ts)의 `calibratedAudioScheduleTime`, 실제 합주 경로는 [실습 04](#실습-04-합주-시작과-시계-동기화)의 `ServerAudioMapper`에서 확인한다.
 
 **현재 `useMetronome.start`의 개인 재생은 `engine.now()+0.12` 기반의 별도 시작 경로이며, 위 수동 offset 조회는 `startSynchronized`에 있다.** 보정 저장이 개인 재생의 시작 지연까지 같은 방식으로 바꾼다고 확대해 설명하지 않는다. 개인 재생과 합주는 기준 시각을 정하는 목적부터 다르다.
 
-시각 보정은 또 다른 값 `fmr.visualOffsetMs`다. `visualFrameAudioTimeSec`는 표시를 일찍 하려는 양수 offset만큼 오디오 시각을 앞서 평가한다. 소리를 예약하는 수동 offset과 화면을 그리는 offset을 두 번 합산하지 않는지 확인한다.
+시각 보정은 연습 기본값의 `visualOffsetMs`다. `visualFrameAudioTimeSec`는 표시를 일찍 하려는 양수 offset만큼 오디오 시각을 앞서 평가한다. 소리를 예약하는 수동 offset과 화면을 그리는 offset을 두 번 합산하지 않는지 확인한다.
 
 ### 설정 7단계. 테마는 즉시 적용하고 연습 기본값은 저장 버튼으로 기록한다
 
-**원본** [SettingsPage.tsx](../apps/web/src/pages/SettingsPage.tsx) · 발췌 시점 206–212행
+[SettingsPage.tsx](../apps/web/src/pages/SettingsPage.tsx)는 [practiceDefaults.ts](../apps/web/src/lib/practiceDefaults.ts)를 통해 한 번에 모든 값을 저장한다. 기존 키는 호환을 위해 읽으며, 새 저장은 `fmr.practiceDefaults.v1` 한 건으로 끝낸다. 저장에 실패한 경우 이전 저장 상태와 이번 입력을 구분한다.
 
 ```tsx
 const save = () => {
-  if (visualOffsetMs === null) return;
-  localStorage.setItem('fmr.countInMeasures', String(countIn));
-  localStorage.setItem('fmr.volume', String(volume));
-  localStorage.setItem(VISUAL_OFFSET_STORAGE_KEY, String(visualOffsetMs));
+  if (visualOffsetMs === null || wrongPrecision) return;
+  const next = {
+    ...saved,
+    countInMeasures: countIn === (saved.countInMeasures ?? 1) ? saved.countInMeasures : countIn,
+    tapMode,
+    volume,
+    visualOffsetMs,
+    ...(nativeBridge.native ? { beatHaptics } : {}),
+  };
+  try {
+    savePracticeDefaults(next);
+    setSaved(next);
+    setSaveError(false);
+  } catch {
+    setSaveError(true);
+    return;
+  }
   notify({ title: '연습 설정을 저장했습니다.', tone: 'success' });
 };
 ```
-
-예비박 수·볼륨·시각 offset은 이 기기의 localStorage에 저장한다. `useMetronome`가 재생 시작 및 엔진 생성 시 읽는 위치를 같이 봐야 “저장 버튼을 눌렀다”와 “현재 재생에 즉시 반영된다”를 혼동하지 않는다. 개인 재생의 예비박 기본값은 저장된 1/2마디 설정을 우선하고, 합주는 방의 맵·transport를 따른다.
 
 **원본** [theme.ts](../apps/web/src/lib/theme.ts) · 발췌 시점 50–75행
 
@@ -8912,3 +9260,7 @@ API 타입이 궁금할 때는 생성된 타입 전체를 처음부터 읽기보
 소스 링크는 저장소의 `docs/` 폴더를 기준으로 한 상대 경로다. Markdown 파일을 내려받았다면 같은 위치에 두면 소스 링크를 사용할 수 있다. 도식은 Mermaid를 지원하는 Markdown 뷰어에서 렌더링된다.
 
 더 자세한 실행·운영 배경은 [아키텍처와 코드 읽기 가이드](ARCHITECTURE_AND_CODE_GUIDE.md)를 참고한다.
+
+### 화면 전환 중에만 생기는 문제
+
+`e2e/score-mark-layout.spec.ts`에서 화면 좌표로 변환한 글자 시작점과 실제 음표를 비교한다. `packages/ui/test/dialog-feedback.test.tsx`와 `AppShell.test.tsx`에서 중첩한 대화상자와 교체한 대화상자의 닫기 순서를 비교한다.

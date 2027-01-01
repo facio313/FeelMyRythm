@@ -144,6 +144,9 @@ def client(settings: Settings, mail_sender: FakeMailSender) -> Iterator[TestClie
         yield test_client
 
 
+FIXTURE_PASSWORD = "correct-horse-battery-staple"
+
+
 def register(client: TestClient, email: str, display_name: str | None = None) -> dict[str, Any]:
     response = client.post(
         "/api/auth/register",
@@ -159,8 +162,8 @@ def register(client: TestClient, email: str, display_name: str | None = None) ->
         "/api/auth/verify-email",
         json={
             "token": sender.latest_token_for(email.strip().casefold()),
-            "password": "correct-horse-battery-staple",
-            "passwordConfirmation": "correct-horse-battery-staple",
+            "password": FIXTURE_PASSWORD,
+            "passwordConfirmation": FIXTURE_PASSWORD,
         },
     )
     assert verification.status_code == 200, verification.text

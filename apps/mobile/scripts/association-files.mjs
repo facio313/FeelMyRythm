@@ -29,16 +29,25 @@ export function parseKeytoolCertificateFingerprint(output) {
   return normalizeCertificateFingerprint(match[1]);
 }
 
-export function buildAssociationFiles({ teamID, certificateFingerprint }) {
+export function buildAssociationFiles({
+  teamID,
+  certificateFingerprint,
+  previousCertificateFingerprint,
+  development = false,
+}) {
   const normalizedTeamID = normalizeTeamID(teamID);
   const normalizedFingerprint = normalizeCertificateFingerprint(certificateFingerprint);
+  const identities = new Set([normalizedFingerprint]);
+  if (previousCertificateFingerprint)
+    identities.add(normalizeCertificateFingerprint(previousCertificateFingerprint));
+  const suffix = development ? '.dev' : '';
   return {
     appleAppSiteAssociation: {
       applinks: {
         apps: [],
         details: [
           {
-            appIDs: [`${normalizedTeamID}.${IOS_BUNDLE_ID}`],
+            appIDs: [`${normalizedTeamID}.${IOS_BUNDLE_ID}${suffix}`],
             components: [
               { '/': '/feelmyrythm/session/*', comment: 'Ensemble session invitations' },
               { '/': '/feelmyrythm/login', comment: 'Single-use account credentials' },
@@ -53,8 +62,8 @@ export function buildAssociationFiles({ teamID, certificateFingerprint }) {
         relation: ['delegate_permission/common.handle_all_urls'],
         target: {
           namespace: 'android_app',
-          package_name: ANDROID_PACKAGE_NAME,
-          sha256_cert_fingerprints: [normalizedFingerprint],
+          package_name: ANDROID_PACKAGE_NAME + suffix,
+          sha256_cert_fingerprints: [...identities],
         },
       },
     ],
@@ -96,13 +105,22 @@ async function main() {
   const outputDirectory = values['output-dir'];
   if (!outputDirectory) throw new Error('--output-dir is required.');
   const teamID = values['team-id'] ?? env.FMR_IOS_DEVELOPMENT_TEAM;
-  const certificateFingerprint = values.fingerprint ?? env.FMR_ANDROID_CERT_SHA256;
+  // Play may re-sign the bundle. Only the installed app's public certificate proves app links.
+  const certificateFingerprint = values.fingerprint ?? env.FMR_ANDROID_APP_CERT_SHA256;
   if (!teamID || !certificateFingerprint) {
     throw new Error(
-      'Provide --team-id/--fingerprint or FMR_IOS_DEVELOPMENT_TEAM/FMR_ANDROID_CERT_SHA256.',
+      'Provide --team-id/--fingerprint or FMR_IOS_DEVELOPMENT_TEAM/FMR_ANDROID_APP_CERT_SHA256.',
     );
   }
-  const output = await writeAssociationFiles(outputDirectory, { teamID, certificateFingerprint });
+  const branch = env.PORTFOLIO_BRANCH?.replace(/^refs\/heads\//, '');
+  if (branch !== 'main' && branch !== 'dev')
+    throw new Error('Set PORTFOLIO_BRANCH to dev or main.');
+  const output = await writeAssociationFiles(outputDirectory, {
+    teamID,
+    certificateFingerprint,
+    previousCertificateFingerprint: env.FMR_ANDROID_PREVIOUS_APP_CERT_SHA256,
+    development: branch === 'dev',
+  });
   stdout.write(`Wrote association files to ${output}\n`);
 }
 

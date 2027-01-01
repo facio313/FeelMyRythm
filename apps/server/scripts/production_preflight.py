@@ -19,7 +19,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import boto3
 import redis
@@ -32,9 +32,11 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER_ROOT))
 
 from app.config import Settings  # noqa: E402
+from app.storage_capacity import local_capacity  # noqa: E402
 
 EXPECTED_ANDROID_PACKAGE = "work.bonifacio.feelmyrythm"
 EXPECTED_IOS_BUNDLE = "work.bonifacio.feelmyrythm"
+MOBILE_ORIGINS = ("capacitor://app.feelmyrythm.local", "https://app.feelmyrythm.local")
 EXPECTED_LINK_PATHS = {
     "/feelmyrythm/session/*",
     "/feelmyrythm/login",
@@ -54,42 +56,61 @@ def validate_s3_configuration(
     lifecycle: dict[str, Any],
     *,
     web_origin: str,
+    mobile_origins: Sequence[str] = (),
     minimum_staging_retention_seconds: int = 0,
 ) -> dict[str, int]:
-    matching_rules = [
-        rule for rule in cors.get("CORSRules", []) if web_origin in rule.get("AllowedOrigins", [])
-    ]
-    allowed_methods = {
-        str(method).upper() for rule in matching_rules for method in rule.get("AllowedMethods", [])
-    }
-    allowed_headers = {
-        str(header).lower() for rule in matching_rules for header in rule.get("AllowedHeaders", [])
-    }
-    if not {"GET", "POST"}.issubset(allowed_methods):
-        raise ValueError("S3 CORS must allow GET and POST from the public web origin")
-    if "*" not in allowed_headers and "content-type" not in allowed_headers:
-        raise ValueError("S3 CORS must allow the Content-Type request header")
+    matched: set[int] = set()
+    for origin in (web_origin, *mobile_origins):
+        methods: set[str] = set()
+        upload_allowed = False
+        for index, rule in enumerate(cors.get("CORSRules", [])):
+            if origin not in rule.get("AllowedOrigins", []):
+                continue
+            matched.add(index)
+            allowed = {str(method).upper() for method in rule.get("AllowedMethods", [])}
+            methods.update(allowed)
+            headers = {str(header).lower() for header in rule.get("AllowedHeaders", [])}
+            if "POST" in allowed and ("*" in headers or "content-type" in headers):
+                upload_allowed = True
+        if not {"GET", "POST"}.issubset(methods):
+            raise ValueError("S3 CORS must allow GET and POST from each required origin")
+        if not upload_allowed:
+            raise ValueError("S3 CORS must allow the Content-Type request header on POST")
 
     staging_rules = []
     for rule in lifecycle.get("Rules", []):
         if rule.get("Status") != "Enabled" or "Expiration" not in rule:
             continue
-        prefix = rule.get("Prefix")
-        if prefix is None:
-            filter_value = rule.get("Filter", {})
-            prefix = filter_value.get("Prefix") if isinstance(filter_value, dict) else None
-        if prefix != "staging/":
-            continue
         expiration = rule["Expiration"]
+        if expiration == {"ExpiredObjectDeleteMarker": True}:
+            continue
+        criteria = rule.get("Filter", {})
+        if not isinstance(criteria, dict) or "Prefix" in rule and "Filter" in rule:
+            raise ValueError("S3 expiration filter cannot be evaluated safely")
+        conjunction = criteria.get("And", {})
+        if not isinstance(conjunction, dict):
+            raise ValueError("S3 expiration filter cannot be evaluated safely")
+        prefix = rule.get("Prefix", criteria.get("Prefix", conjunction.get("Prefix", "")))
+        if not isinstance(prefix, str):
+            raise ValueError("S3 expiration prefix must be a string")
+        if "scores/".startswith(prefix) or prefix.startswith("scores/"):
+            raise ValueError("S3 expiration may delete originals; require exact staging/ retention")
+        if not ("staging/".startswith(prefix) or prefix.startswith("staging/")):
+            continue
         days = expiration.get("Days") if isinstance(expiration, dict) else None
-        if not isinstance(days, int) or isinstance(days, bool) or days < 1:
-            continue
-        if days * 24 * 60 * 60 <= minimum_staging_retention_seconds:
-            continue
-        staging_rules.append(rule)
+        if (
+            not isinstance(days, int)
+            or isinstance(days, bool)
+            or days < 1
+            or days * 86400 <= minimum_staging_retention_seconds
+        ):
+            raise ValueError("S3 lifecycle must protect every staging/ prefix through the late-upload guard")
+        # A tagged or size-limited rule cannot prove that all temporary objects expire.
+        if prefix == "staging/" and not set(criteria) - {"Prefix"}:
+            staging_rules.append(rule)
     if not staging_rules:
         raise ValueError("S3 lifecycle must expire exact staging/ objects after the late-upload guard")
-    return {"corsRules": len(matching_rules), "stagingLifecycleRules": len(staging_rules)}
+    return {"corsRules": len(matched), "stagingLifecycleRules": len(staging_rules)}
 
 
 def validate_association_documents(
@@ -104,16 +125,22 @@ def validate_association_documents(
     matching_apple = []
     for detail in details:
         app_ids = detail.get("appIDs", [])
+        if not isinstance(app_ids, list):
+            raise ValueError("AASA appIDs must be a list")
         if detail.get("appID") == expected_app_id or expected_app_id in app_ids:
             matching_apple.append(detail)
     if not matching_apple:
         raise ValueError("AASA does not delegate to the expected signed iOS app")
-    paths = {
-        component.get("/")
-        for detail in matching_apple
-        for component in detail.get("components", [])
-        if isinstance(component, dict)
-    }
+    if len(matching_apple) != 1 or "paths" in matching_apple[0]:
+        raise ValueError("AASA must contain one unambiguous components list for the signed app")
+    paths: set[str] = set()
+    for component in matching_apple[0].get("components", []):
+        if not isinstance(component, dict) or set(component) - {"/", "comment"}:
+            raise ValueError("AASA link exclusions and additional conditions are not allowed")
+        path = component.get("/")
+        if not isinstance(path, str) or path in paths:
+            raise ValueError("AASA paths must be unique strings")
+        paths.add(path)
     if paths != EXPECTED_LINK_PATHS:
         raise ValueError("AASA link paths are missing or broader than the application contract")
 
@@ -123,6 +150,8 @@ def validate_association_documents(
         for statement in android_document
         if statement.get("target", {}).get("namespace") == "android_app"
         and statement.get("target", {}).get("package_name") == EXPECTED_ANDROID_PACKAGE
+        and isinstance(statement.get("relation"), list)
+        and isinstance(statement.get("target", {}).get("sha256_cert_fingerprints"), list)
         and normalized_fingerprint
         in {
             _normalize_fingerprint(value)
@@ -182,13 +211,20 @@ def run_preflight(args: argparse.Namespace) -> list[CheckResult]:
         results.append(
             _capture(
                 "s3",
-                lambda: _check_s3(settings, exercise=args.exercise_s3),
+                lambda: _check_s3(settings, exercise=args.exercise_s3, mobile=not args.skip_association),
             )
         )
-    results.append(_capture("public-health", lambda: _check_public_health(settings)))
-    if args.skip_association:
-        results.append(CheckResult("association-files", "skipped", "explicitly skipped"))
+    if getattr(args, "recovery_dependencies_only", False):
+        results.append(
+            CheckResult("public-health", "deferred", "recovery only; public checks required after promotion")
+        )
     else:
+        results.append(_capture("public-health", lambda: _check_public_health(settings)))
+    if args.skip_association:
+        results.append(CheckResult("mobile-cors", "skipped", "web scope only"))
+        results.append(CheckResult("association-files", "skipped", "web scope only"))
+    else:
+        results.append(_capture("mobile-cors", lambda: _check_mobile_cors(settings)))
         results.append(
             _capture(
                 "association-files",
@@ -310,7 +346,7 @@ def _check_smtp(settings: Settings, *, test_recipient: str | None) -> str:
     return "TLS/authentication passed" + ("; test message accepted" if test_recipient else "")
 
 
-def _check_s3(settings: Settings, *, exercise: bool) -> str:
+def _check_s3(settings: Settings, *, exercise: bool, mobile: bool = False) -> str:
     client = boto3.client(
         "s3",
         region_name=settings.s3_region,
@@ -322,6 +358,7 @@ def _check_s3(settings: Settings, *, exercise: bool) -> str:
         client.get_bucket_cors(Bucket=bucket),
         client.get_bucket_lifecycle_configuration(Bucket=bucket),
         web_origin=_origin(settings.web_app_base_url),
+        mobile_origins=MOBILE_ORIGINS if mobile else (),
         minimum_staging_retention_seconds=settings.late_upload_guard_seconds,
     )
     if exercise:
@@ -346,7 +383,10 @@ def _check_local_storage(settings: Settings) -> str:
         raise ValueError("local upload root does not exist")
     if not os.access(root, os.R_OK | os.W_OK | os.X_OK):
         raise ValueError("local upload root is not accessible to the runtime user")
-    return "persistent local upload root is accessible"
+    capacity = local_capacity(settings)
+    if not capacity.sufficient:
+        raise RuntimeError("insufficient upload storage; " + capacity.summary())
+    return "persistent local upload root is accessible; " + capacity.summary()
 
 
 def _check_public_health(settings: Settings) -> str:
@@ -365,8 +405,8 @@ def _check_public_associations(
     if team_id is None or certificate_fingerprint is None:
         raise ValueError("signed mobile identities are required")
     origin = _origin(settings.web_app_base_url)
-    apple = _fetch_json(f"{origin}/.well-known/apple-app-site-association")
-    android = _fetch_json(f"{origin}/.well-known/assetlinks.json")
+    apple = _fetch_association(f"{origin}/.well-known/apple-app-site-association")
+    android = _fetch_association(f"{origin}/.well-known/assetlinks.json")
     if not isinstance(apple, dict) or not isinstance(android, list):
         raise TypeError("association documents have the wrong JSON shape")
     validate_association_documents(
@@ -376,6 +416,72 @@ def _check_public_associations(
         certificate_fingerprint=certificate_fingerprint,
     )
     return "AASA and assetlinks identities/paths passed"
+
+
+class _DirectResponse(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        raise ValueError("mobile preflight endpoints must not redirect")
+
+
+def _fetch_association(url: str) -> Any:
+    request = Request(url, headers={"Accept": "application/json"})
+    with build_opener(_DirectResponse()).open(request, timeout=10) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise ValueError("association files require a direct 200 response")
+        if response.headers.get_content_type() != "application/json":
+            raise ValueError("association files require application/json")
+        payload = response.read(1_048_577)
+    if len(payload) > 1_048_576:
+        raise ValueError("association document exceeds 1 MiB")
+    return json.loads(payload)
+
+
+def _check_mobile_cors(settings: Settings) -> str:
+    if not set(MOBILE_ORIGINS).issubset(settings.cors_origins) or "*" in settings.cors_origins:
+        raise ValueError("configure exact installed-app origins in FMR_CORS_ORIGINS")
+    api = settings.public_api_base_url.rstrip("/") + "/api"
+    endpoints = [
+        (_origin(settings.web_app_base_url) + "/sso/mobile/exchange", "POST", "content-type"),
+        (api + "/users/me", "GET", "authorization,content-type"),
+    ]
+    if settings.storage_backend == "local":
+        endpoints.extend(
+            [
+                (api + "/uploads/local/staging/preflight", "PUT", "content-type"),
+                (api + "/uploads/local/preflight", "GET", "content-type"),
+            ]
+        )
+    opener = build_opener(_DirectResponse())
+    for origin in MOBILE_ORIGINS:
+        for url, method, headers in endpoints:
+            request = Request(
+                url,
+                method="OPTIONS",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": method,
+                    "Access-Control-Request-Headers": headers,
+                },
+            )
+            with opener.open(request, timeout=10) as response:
+                allowed = response.headers
+                methods = {
+                    item.strip() for item in allowed.get("Access-Control-Allow-Methods", "").split(",")
+                }
+                names = {
+                    item.strip().lower()
+                    for item in allowed.get("Access-Control-Allow-Headers", "").split(",")
+                }
+                if (
+                    response.status not in {200, 204}
+                    or response.geturl() != url
+                    or allowed.get("Access-Control-Allow-Origin") != origin
+                    or allowed.get("Access-Control-Allow-Credentials") != "true"
+                    or method not in methods
+                    or not set(headers.split(",")).issubset(names)
+                ):
+                    raise ValueError("mobile preflight failed for an installed-app origin")
+    return "installed-app HTTPS preflight passed for authentication and API paths"
 
 
 def _fetch_json(url: str) -> Any:
@@ -407,8 +513,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--ios-team-id", default=None)
-    parser.add_argument("--android-cert-sha256", default=None)
+    parser.add_argument(
+        "--android-cert-sha256", default=None, help="installed app signing certificate, not the upload key"
+    )
     parser.add_argument("--skip-association", action="store_true")
+    parser.add_argument(
+        "--recovery-dependencies-only",
+        action="store_true",
+        help="Web outage recovery only. Reports readiness to test an isolated candidate, never release success.",
+    )
     parser.add_argument(
         "--allow-database-behind",
         action="store_true",
@@ -433,12 +546,46 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = [argument for argument in (sys.argv[1:] if argv is None else argv) if argument != "--"]
     args = build_parser().parse_args(arguments)
+    recovery = args.recovery_dependencies_only
+    if recovery and not args.skip_association:
+        build_parser().error("dependency-only recovery requires --skip-association")
     results = run_preflight(args)
+    required = {
+        "configuration",
+        "postgresql",
+        "redis",
+        "smtp",
+        "public-health",
+        "mobile-cors",
+        "association-files",
+    }
+    by_name = {check.name: check.status for check in results}
+    stores = set(by_name) & {"s3", "local-storage"}
+    valid = required <= set(by_name) and len(stores) == 1 and len(by_name) == len(results)
+    allowed_skips = {"smtp"}
+    if args.skip_association:
+        allowed_skips.update({"mobile-cors", "association-files"})
+    valid = valid and all(
+        check.status == "passed"
+        or (check.name in allowed_skips and check.status == "skipped")
+        or (recovery and check.name == "public-health" and check.status == "deferred")
+        for check in results
+    )
     output = {
-        "passed": all(result.status in {"passed", "skipped"} for result in results),
+        "scope": "recovery-dependencies"
+        if recovery
+        else ("web" if args.skip_association else "web-and-mobile"),
+        "databaseMode": "known-ancestor" if args.allow_database_behind else "exact-head",
+        "passed": valid and not recovery,
+        "dependenciesReady": valid if recovery else None,
+        "requiresPublicVerification": recovery,
+        "skipped": [check.name for check in results if check.status == "skipped"],
         "checks": [asdict(result) for result in results],
     }
     print(json.dumps(output, ensure_ascii=False, indent=2 if args.pretty else None, sort_keys=True))
+    # A dependency-only result must never be consumed as a successful release check.
+    if recovery and valid:
+        return 2
     return 0 if output["passed"] else 1
 
 

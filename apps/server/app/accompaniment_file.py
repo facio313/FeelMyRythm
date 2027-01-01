@@ -11,7 +11,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from .models import ScoreAccompaniment
-from .musicxml_percussion import DrumKit, mapped_drum_key, omit_changing_drums, read_drum_kit
+from .musicxml import decode_musicxml
+from .musicxml_percussion import DrumKit, apply_drum_changes, mapped_drum_key, read_drum_kit
 from .omr_review import FILE_PREFIX, MAX_XML
 from .schemas import AccompanimentOut
 
@@ -44,7 +45,7 @@ def pack_companion_file(content: bytearray, name: str, source_id: str) -> bytes:
     if len(content) > MAX_XML or content.count(b"<") > 400_000:
         raise ValueError("반주 MusicXML의 크기 또는 항목 수 제한을 초과했습니다.")
     try:
-        xml = content.decode("utf-8-sig")
+        xml = decode_musicxml(content)
         root = ElementTree.fromstring(xml)
     except (UnicodeError, ElementTree.ParseError, DefusedXmlException, ValueError) as exc:
         raise ValueError("올바른 UTF-8 MusicXML 문서를 선택해 주세요.") from exc
@@ -56,6 +57,11 @@ def pack_companion_file(content: bytearray, name: str, source_id: str) -> bytes:
         measures = ((part.get("id"), bar) for part in parts for bar in part.iterfind("{*}measure"))
     elif kind == "score-timewise":
         bars = root.findall("{*}measure")
+        for number, bar in enumerate(bars, start=1):
+            if bar.find("{*}part") is None:
+                raise ValueError(
+                    f"{number}마디에 파트 정보가 없습니다. 쉬는 마디에도 파트를 포함해 MusicXML을 다시 내보내 주세요."
+                )
         parts = root.findall("{*}measure/{*}part")
         measures = ((part.get("id"), part) for part in parts)
         part_count = len({part.get("id") for part in parts})
@@ -71,8 +77,12 @@ def pack_companion_file(content: bytearray, name: str, source_id: str) -> bytes:
             kits[part_id] = {} if part_id in kits else read_drum_kit(part)
     for measure_part_id, measure in measures:
         kit = kits.get((measure_part_id or "").strip(), {})
-        omit_changing_drums(measure, kit)
-        for note in measure.iterfind("{*}note"):
+        for note in measure:
+            event = note.tag.rsplit("}", 1)[-1]
+            if event != "note":
+                if kit and event in {"direction", "sound"}:
+                    apply_drum_changes(note, kit)
+                continue
             step = note.findtext("{*}pitch/{*}step", "").strip()
             octave = note.findtext("{*}pitch/{*}octave", "").strip()
             if note.find("{*}unpitched") is not None:

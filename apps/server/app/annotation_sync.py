@@ -159,12 +159,23 @@ class AnnotationSyncHub:
 
         loop.call_soon_threadsafe(spawn)
 
+    @staticmethod
+    async def _close(subscriber: AnnotationSubscriber, code: int, reason: str) -> None:
+        # An unresponsive peer must not keep the repertoire lock indefinitely.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                subscriber.websocket.close(code=code, reason=reason), timeout=SEND_TIMEOUT_SECONDS
+            )
+
     async def ensure_access(self, subscriber: AnnotationSubscriber) -> bool:
+        subscribers = self._subscribers.get(subscriber.repertoire_id, {})
+        if subscribers.get(subscriber.connection_id) is not subscriber:
+            await self._close(subscriber, 1011, "annotation subscription lost")
+            return False
         if self._has_access(subscriber.repertoire_id, subscriber.user_id):
             return True
-        with contextlib.suppress(Exception):
-            await subscriber.websocket.close(code=4401, reason="repertoire membership required")
         await self.leave(subscriber)
+        await self._close(subscriber, 4403, "repertoire membership required")
         return False
 
     @staticmethod
@@ -195,20 +206,20 @@ class AnnotationSyncHub:
             active_user_ids = self._active_user_ids(repertoire_id)
             # Threads may enqueue committed mutations out of order. Only the DB supplies content.
             with self.database.session_factory() as db:
-                row = db.scalar(
-                    select(Annotation)
+                pair = db.execute(
+                    select(Annotation, User.display_name)
+                    .join(User, User.id == Annotation.author_id)
                     .join(Score, Score.id == Annotation.score_id)
                     .where(Annotation.id == annotation_id, Score.repertoire_id == repertoire_id)
-                )
-                current = annotation_out(row) if row else None
+                ).one_or_none()
+                current = annotation_out(pair[0], pair[1]) if pair else None
 
             event_id = str(uuid.uuid4())
 
             async def notify(subscriber: AnnotationSubscriber) -> None:
                 if subscriber.user_id not in active_user_ids:
-                    with contextlib.suppress(Exception):
-                        await subscriber.websocket.close(code=4401, reason="repertoire membership required")
                     subscribers.pop(subscriber.connection_id, None)
+                    await self._close(subscriber, 4403, "repertoire membership required")
                     return
                 previous = subscriber.visible.get(annotation_id)
                 visible = (
@@ -245,6 +256,7 @@ class AnnotationSyncHub:
                     )
                 except Exception:
                     subscribers.pop(subscriber.connection_id, None)
+                    await self._close(subscriber, 1011, "annotation delivery failed")
                     return
                 if visible:
                     subscriber.visible[annotation_id] = (revision_to_send, scope)
@@ -258,8 +270,9 @@ class AnnotationSyncHub:
 
     def _visible_annotations(self, repertoire_id: str, user_id: str) -> list[AnnotationOut]:
         with self.database.session_factory() as db:
-            rows = db.scalars(
-                select(Annotation)
+            rows = db.execute(
+                select(Annotation, User.display_name)
+                .join(User, User.id == Annotation.author_id)
                 .join(Score, Score.id == Annotation.score_id)
                 .where(
                     Score.repertoire_id == repertoire_id,
@@ -267,7 +280,7 @@ class AnnotationSyncHub:
                 )
                 .order_by(Annotation.created_at, Annotation.id)
             ).all()
-            return [annotation_out(row) for row in rows]
+            return [annotation_out(row, name) for row, name in rows]
 
     def _has_access(self, repertoire_id: str, user_id: str) -> bool:
         return user_id in self._active_user_ids(repertoire_id)

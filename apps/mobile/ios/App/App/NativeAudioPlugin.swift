@@ -2,129 +2,166 @@ import AVFoundation
 import Capacitor
 import Darwin
 
-private struct NativeClick {
-    let id: UInt64
-    let atTimeSec: Double
-    let kind: String
-    var scheduled: Bool
-}
+import MediaPlayer
 
 private final class NativeAudioController: @unchecked Sendable {
     static let shared = NativeAudioController()
 
     private let queue = DispatchQueue(label: "work.bonifacio.feelmyrythm.native-audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
-    private var buffers: [String: AVAudioPCMBuffer] = [:]
-    private var clicks: [NativeClick] = []
+    private var renderer: NativeClickRenderer?
+    private var players: [AVAudioPlayerNode] { renderer?.players ?? [] }
+    private var timeline = NativeClickQueue()
     private var timer: DispatchSourceTimer?
-    private var nextID: UInt64 = 1
-    private var volume: Float = 0.8
-    private var interrupted = false
-    private var naturalEndTimeSec: Double?
-    private var interruptionObserver: NSObjectProtocol?
-    private var stopListener: ((String) -> Void)?
+    private let playback = NativePlaybackSession()
+    private var observers: [NSObjectProtocol] = []
+    private var remoteCommands: [(MPRemoteCommand, Any)] = []
+    private var stopListener: ((String, Int) -> Void)?
 
-    private init() {
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: nil,
-            queue: nil
+    private static func now() -> Double {
+        AVAudioTime.seconds(forHostTime: mach_absolute_time())
+    }
+
+    private func observePlayback(_ run: NativePlaybackSession.Run) {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: nil
         ) { [weak self] notification in
-            self?.handleInterruption(notification)
+            self?.handleInterruption(notification, run: run)
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil
+        ) { [weak self] notification in
+            guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+                  [.oldDeviceUnavailable, .newDeviceAvailable, .override, .noSuitableRouteForCategory,
+                   .routeConfigurationChange].contains(reason) else { return }
+            self?.queue.async { [weak self] in
+                if self?.playback.current === run { self?.finish(reason: "routeChanged") }
+            }
+        })
+        observers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                if self?.playback.current === run { self?.finish(reason: "streamError") }
+            }
+        })
+        let commands = MPRemoteCommandCenter.shared()
+        for command in [commands.stopCommand, commands.pauseCommand, commands.togglePlayPauseCommand] {
+            let token = command.addTarget { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    if self?.playback.current === run { self?.finish(reason: "mediaControl") }
+                }
+                return .success
+            }
+            remoteCommands.append((command, token))
         }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: "FeelMyRythm",
+            MPNowPlayingInfoPropertyPlaybackRate: 1.0
+        ]
     }
 
-    deinit {
-        if let interruptionObserver {
-            NotificationCenter.default.removeObserver(interruptionObserver)
-        }
-    }
-
-    func start(volume: Double, completion: @escaping (Result<(Double, Double), Error>) -> Void) {
+    func start(volume: Double, id: Int, from bridge: UUID, completion: @escaping (Result<(Double, Double, Double), Error>) -> Void) {
+        let startedAt = Self.now()
         queue.async {
+            if self.playback.accepts(bridge) { self.finish() }
+            guard let run = self.playback.begin(id, from: bridge) else {
+                completion(.failure(NSError(domain: "NativeAudio", code: 4)))
+                return
+            }
             do {
-                self.volume = Float(volume)
-                try self.prepareEngine()
+                try self.prepareEngine(volume: Float(volume), run: run)
+                self.observePlayback(run)
                 let session = AVAudioSession.sharedInstance()
-                let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
-                completion(.success((now, session.outputLatency + session.ioBufferDuration)))
+                let latency = session.outputLatency + session.ioBufferDuration
+                completion(.success((startedAt, Self.now(), latency)))
             } catch {
+                self.finish()
                 completion(.failure(error))
             }
         }
     }
 
-    func setStopListener(_ listener: @escaping (String) -> Void) {
-        queue.async { self.stopListener = listener }
+    func setStopListener(for bridge: UUID, _ listener: @escaping (String, Int) -> Void) {
+        queue.async {
+            // A replacement WebView cannot control the old renderer or authenticate its owner.
+            self.finish()
+            self.playback.attach(bridge)
+            self.stopListener = listener
+        }
     }
 
-    func schedule(_ incoming: [(Double, String)], completion: @escaping () -> Void) {
+    func schedule(_ incoming: [NativeClickQueue.Click], endTimeSec: Double?, replaceFromSec: Double?,
+                  from bridge: UUID, completion: @escaping (Bool) -> Void) {
         queue.async {
-            for (atTimeSec, kind) in incoming {
-                self.clicks.append(
-                    NativeClick(id: self.nextID, atTimeSec: atTimeSec, kind: kind, scheduled: false)
-                )
-                self.nextID &+= 1
+            guard self.playback.accepts(bridge), self.playback.current != nil else {
+                completion(false)
+                return
             }
-            self.clicks.sort { left, right in
-                left.atTimeSec == right.atTimeSec ? left.id < right.id : left.atTimeSec < right.atTimeSec
-            }
-            self.naturalEndTimeSec = self.clicks.last?.atTimeSec
+            if let cutoff = replaceFromSec { self.removeFuture(from: cutoff) }
+            self.timeline.schedule(incoming, endTimeSec: endTimeSec)
             self.pump()
-            completion()
+            completion(true)
         }
     }
 
-    func cancelScheduled(from cutoff: Double, completion: @escaping () -> Void) {
+    private func removeFuture(from cutoff: Double) {
+        for index in timeline.cancel(from: cutoff, now: Self.now()) {
+            players[index].stop()
+            if !playback.interrupted { players[index].play() }
+        }
+    }
+
+    func cancelScheduled(from cutoff: Double, bridge: UUID, completion: @escaping () -> Void) {
         queue.async {
-            self.clicks.removeAll { $0.atTimeSec + 0.000_001 >= cutoff }
-            self.naturalEndTimeSec = self.clicks.last?.atTimeSec
-            self.rebuildPlayerSchedule()
+            if self.playback.accepts(bridge) { self.removeFuture(from: cutoff) }
             completion()
         }
     }
 
-    func setVolume(_ value: Double, completion: @escaping () -> Void) {
+    func setVolume(_ value: Double, from bridge: UUID, completion: @escaping () -> Void) {
         queue.async {
-            self.volume = Float(value)
-            self.player?.volume = self.volume
-            completion()
-        }
-    }
-
-    func stop(completion: @escaping () -> Void) {
-        queue.async {
-            self.clicks.removeAll()
-            self.naturalEndTimeSec = nil
-            self.timer?.cancel()
-            self.timer = nil
-            self.player?.stop()
-            self.engine?.stop()
-            self.player = nil
-            self.engine = nil
-            self.buffers.removeAll()
-            try? AVAudioSession.sharedInstance().setActive(
-                false,
-                options: [.notifyOthersOnDeactivation]
-            )
-            completion()
-        }
-    }
-
-    private func prepareEngine() throws {
-        if let engine, let player {
-            player.volume = volume
-            if !engine.isRunning && !interrupted {
-                try AVAudioSession.sharedInstance().setActive(true)
-                try engine.start()
-                player.play()
-                rebuildPlayerSchedule()
+            if self.playback.accepts(bridge) {
+                for player in self.players { player.volume = Float(value) }
             }
-            ensureTimer()
-            return
+            completion()
         }
+    }
 
+    func stop(from bridge: UUID, completion: @escaping () -> Void) {
+        queue.async {
+            if self.playback.accepts(bridge) { self.finish() }
+            completion()
+        }
+    }
+
+    private func finish(reason: String? = nil) {
+        guard let id = playback.finish() else { return }
+        timer?.cancel()
+        timer = nil
+        timeline = NativeClickQueue()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        for (command, token) in remoteCommands { command.removeTarget(token) }
+        if !remoteCommands.isEmpty { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
+        remoteCommands.removeAll()
+        for player in players { player.stop() }
+        engine?.stop()
+        engine = nil
+        renderer = nil
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        } catch {
+            NSLog("Could not deactivate the metronome audio session")
+        }
+        if let reason, let listener = stopListener {
+            DispatchQueue.main.async { listener(reason, id) }
+        }
+    }
+
+    private func prepareEngine(volume: Float, run: NativePlaybackSession.Run) throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try session.setPreferredSampleRate(48_000)
@@ -132,138 +169,82 @@ private final class NativeAudioController: @unchecked Sendable {
         try session.setActive(true)
 
         let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
-        let sampleRate = session.sampleRate > 0 ? session.sampleRate : 48_000
+        self.engine = engine
         guard let format = AVAudioFormat(
-            standardFormatWithSampleRate: sampleRate,
-            channels: 2
-        ) else {
-            throw NSError(
-                domain: "NativeAudio",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Could not create the native audio format"]
-            )
-        }
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
-        buffers = Self.makeBuffers(format: format)
-        player.volume = volume
+            standardFormatWithSampleRate: session.sampleRate, channels: 2
+        ) else { throw NSError(domain: "NativeAudio", code: 1) }
+        renderer = try NativeClickRenderer(engine: engine, format: format, volume: volume)
         engine.prepare()
         try engine.start()
-        player.play()
-        self.engine = engine
-        self.player = player
-        ensureTimer()
-    }
-
-    private func ensureTimer() {
-        guard timer == nil else { return }
+        for player in players { player.play() }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(40), leeway: .milliseconds(4))
-        timer.setEventHandler { [weak self] in self?.pump() }
+        timer.setEventHandler { [weak self] in
+            if self?.playback.current === run { self?.pump() }
+        }
         timer.resume()
         self.timer = timer
     }
 
     private func pump() {
-        guard !interrupted, let player, player.isPlaying else { return }
-        let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
-        clicks.removeAll { click in click.scheduled && click.atTimeSec < now - 0.12 }
-        if clicks.isEmpty, let naturalEndTimeSec, now > naturalEndTimeSec + 0.2 {
-            player.stop()
-            engine?.pause()
-            try? AVAudioSession.sharedInstance().setActive(
-                false,
-                options: [.notifyOthersOnDeactivation]
-            )
-            timer?.cancel()
-            timer = nil
-            self.naturalEndTimeSec = nil
-            let stopListener = self.stopListener
-            DispatchQueue.main.async { stopListener?("naturalEnd") }
+        guard playback.current != nil else { return }
+        let now = Self.now()
+        if let end = timeline.endTimeSec, now >= end {
+            finish(reason: "naturalEnd")
             return
         }
-        let horizon = now + 0.75
-        for index in clicks.indices where !clicks[index].scheduled {
-            guard clicks[index].atTimeSec <= horizon else { break }
-            let click = clicks[index]
-            guard click.atTimeSec >= now - 0.02, let buffer = buffers[click.kind] else {
-                clicks[index].scheduled = true
-                continue
-            }
+        guard !playback.interrupted else { return }
+        guard engine?.isRunning == true else {
+            finish(reason: "streamError")
+            return
+        }
+        while let (voice, click) = timeline.next(now: now) {
             let hostTime = AVAudioTime.hostTime(forSeconds: click.atTimeSec)
-            player.scheduleBuffer(buffer, at: AVAudioTime(hostTime: hostTime), options: [])
-            clicks[index].scheduled = true
-        }
-    }
-
-    private func rebuildPlayerSchedule() {
-        guard let player else { return }
-        player.stop()
-        let now = AVAudioTime.seconds(forHostTime: mach_absolute_time())
-        clicks.removeAll { $0.atTimeSec < now - 0.02 }
-        for index in clicks.indices { clicks[index].scheduled = false }
-        if !interrupted {
-            player.play()
-            pump()
-        }
-    }
-
-    private func handleInterruption(_ notification: Notification) {
-        guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-        queue.async {
-            if type == .began {
-                self.interrupted = true
-                self.player?.pause()
-                self.engine?.pause()
+            guard renderer?.schedule(click, voice: voice, at: AVAudioTime(hostTime: hostTime)) == true else {
+                finish(reason: "scheduleError")
                 return
             }
-            self.interrupted = false
-            do {
-                try AVAudioSession.sharedInstance().setActive(true)
-                if let engine = self.engine, !engine.isRunning { try engine.start() }
-                self.rebuildPlayerSchedule()
-            } catch {
-                NSLog("FeelMyRythm native audio resume failed: %@", error.localizedDescription)
-            }
         }
     }
 
-    private static func makeBuffers(format: AVAudioFormat) -> [String: AVAudioPCMBuffer] {
-        let definitions: [String: (Double, Double, Double, Double)] = [
-            "downbeat": (1_760, 2.1, 0.055, 0.95),
-            "beat": (1_180, 2.4, 0.045, 0.72),
-            "sub": (760, 1.7, 0.028, 0.46),
-            "countIn": (2_240, 1.45, 0.060, 0.82)
-        ]
-        var result: [String: AVAudioPCMBuffer] = [:]
-        for (kind, definition) in definitions {
-            let length = AVAudioFrameCount(max(1, ceil(definition.2 * format.sampleRate)))
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: length),
-                  let channels = buffer.floatChannelData else { continue }
-            buffer.frameLength = length
-            for frame in 0..<Int(length) {
-                let time = Double(frame) / format.sampleRate
-                let attack = min(1, time / 0.0008)
-                let envelope = attack * exp(-time * (kind == "sub" ? 115 : 78))
-                let primary = sin(2 * Double.pi * definition.0 * time)
-                let overtone = sin(2 * Double.pi * definition.0 * definition.1 * time + 0.35)
-                let noiseSeed = sin(Double(frame + 1) * 12.9898) * 43_758.5453
-                let transient = ((noiseSeed - floor(noiseSeed)) * 2 - 1) * exp(-time * 260)
-                let sample = Float(
-                    definition.3 * envelope * (0.68 * primary + 0.24 * overtone + 0.08 * transient)
-                )
-                for channel in 0..<Int(format.channelCount) { channels[channel][frame] = sample }
+    private func handleInterruption(_ notification: Notification, run: NativePlaybackSession.Run) {
+        guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        let options = AVAudioSession.InterruptionOptions(
+            rawValue: notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        )
+        queue.async {
+            let action = self.playback.interruption(
+                run,
+                began: type == .began,
+                canResume: options.contains(.shouldResume),
+                now: Self.now(),
+                endTimeSec: self.timeline.endTimeSec
+            ) {
+                try AVAudioSession.sharedInstance().setActive(true)
+                guard let engine = self.engine else { throw NSError(domain: "NativeAudio", code: 3) }
+                if !engine.isRunning { try engine.start() }
+                for player in self.players {
+                    player.stop()
+                    player.play()
+                }
+                self.timeline.resume(now: Self.now())
             }
-            result[kind] = buffer
+            switch action {
+            case .ignore: break
+            case .pause:
+                for player in self.players { player.pause() }
+                self.engine?.pause()
+            case .resumed: self.pump()
+            case .finish(let reason): self.finish(reason: reason)
+            }
         }
-        return result
     }
 }
 
 @objc(NativeAudioPlugin)
 public final class NativeAudioPlugin: CAPPlugin, CAPBridgedPlugin {
+    private let bridgeID = UUID()
     public let identifier = "NativeAudioPlugin"
     public let jsName = "NativeAudio"
     public let pluginMethods: [CAPPluginMethod] = [
@@ -275,21 +256,40 @@ public final class NativeAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     @objc override public func load() {
-        NativeAudioController.shared.setStopListener { [weak self] reason in
+        NativeAudioController.shared.setStopListener(for: bridgeID) { [weak self] reason, playbackID in
             self?.notifyListeners(
                 "stopped",
-                data: ["reason": reason],
-                retainUntilConsumed: true
+                data: ["reason": reason, "playbackId": playbackID],
+                retainUntilConsumed: false
             )
         }
     }
 
+    @objc override public func removeAllListeners(_ call: CAPPluginCall?) {
+        if let call {
+            super.removeAllListeners(call)
+            return
+        }
+        afterDocumentReset { [bridgeID] in
+            NativeAudioController.shared.stop(from: bridgeID) {}
+        }
+    }
+
+    deinit {
+        NativeAudioController.shared.stop(from: bridgeID) {}
+    }
+
     @objc public func start(_ call: CAPPluginCall) {
         guard let volume = boundedVolume(call) else { return }
-        NativeAudioController.shared.start(volume: volume) { result in
+        guard let id = call.getInt("playbackId"), id > 0 else {
+            call.reject("playbackId is required")
+            return
+        }
+        NativeAudioController.shared.start(volume: volume, id: id, from: bridgeID) { result in
             switch result {
-            case .success(let (nativeTimeSec, outputLatencySec)):
+            case .success(let (startTimeSec, nativeTimeSec, outputLatencySec)):
                 call.resolve([
+                    "startTimeSec": startTimeSec,
                     "nativeTimeSec": nativeTimeSec,
                     "outputLatencySec": outputLatencySec
                 ])
@@ -304,7 +304,14 @@ public final class NativeAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("clicks is required")
             return
         }
-        var clicks: [(Double, String)] = []
+        let endTimeSec = call.getDouble("endTimeSec")
+        let replaceFromSec = call.getDouble("replaceFromSec")
+        guard endTimeSec?.isFinite != false, replaceFromSec?.isFinite != false else {
+            call.reject("Schedule boundaries must be finite")
+            return
+        }
+        var clicks: [NativeClickQueue.Click] = []
+        clicks.reserveCapacity(rawClicks.count)
         let validKinds = Set(["downbeat", "beat", "sub", "countIn"])
         for raw in rawClicks {
             guard let atTimeSec = raw["atTimeSec"] as? Double,
@@ -314,9 +321,14 @@ public final class NativeAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Every click requires a finite atTimeSec and valid kind")
                 return
             }
-            clicks.append((atTimeSec, kind))
+            clicks.append(.init(atTimeSec: atTimeSec, kind: kind))
         }
-        NativeAudioController.shared.schedule(clicks) { call.resolve() }
+        NativeAudioController.shared.schedule(
+            clicks, endTimeSec: endTimeSec, replaceFromSec: replaceFromSec, from: bridgeID
+        ) { running in
+            if running { call.resolve() }
+            else { call.reject("Native audio stopped before scheduling") }
+        }
     }
 
     @objc public func cancelScheduledFrom(_ call: CAPPluginCall) {
@@ -324,16 +336,16 @@ public final class NativeAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("atTimeSec must be finite")
             return
         }
-        NativeAudioController.shared.cancelScheduled(from: atTimeSec) { call.resolve() }
+        NativeAudioController.shared.cancelScheduled(from: atTimeSec, bridge: bridgeID) { call.resolve() }
     }
 
     @objc public func setVolume(_ call: CAPPluginCall) {
         guard let volume = boundedVolume(call) else { return }
-        NativeAudioController.shared.setVolume(volume) { call.resolve() }
+        NativeAudioController.shared.setVolume(volume, from: bridgeID) { call.resolve() }
     }
 
     @objc public func stop(_ call: CAPPluginCall) {
-        NativeAudioController.shared.stop { call.resolve() }
+        NativeAudioController.shared.stop(from: bridgeID) { call.resolve() }
     }
 
     private func boundedVolume(_ call: CAPPluginCall) -> Double? {

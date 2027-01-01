@@ -82,6 +82,35 @@ describe('MusicXML rendering lifetime', () => {
     expect(container.childElementCount).toBe(0);
   });
 
+  it('keeps an annotated layout on identical systems while zooming and rotating', async () => {
+    const renderer = makeRenderer();
+    osmd.create.mockReturnValue(renderer);
+    const container = document.createElement('div');
+    const controller = new AbortController();
+    await renderMusicXml(
+      container,
+      '<score-partwise/>',
+      controller.signal,
+      vi.fn(),
+      undefined,
+      'fixed-960',
+    );
+    const surface = container.firstElementChild as HTMLElement;
+    expect(surface.style.width).toBe('960px');
+    for (const target of [320, 960, 1440]) {
+      width = target;
+      resize();
+      const [id, callback] = [...frames][0]!;
+      frames.delete(id);
+      callback(0);
+      expect(surface.style.transform).toBe(`scale(${target / 960})`);
+    }
+    expect(renderer.render).toHaveBeenCalledTimes(1);
+    controller.abort();
+    expect(container.style.height).toBe('');
+    expect(container.childElementCount).toBe(0);
+  });
+
   it('cannot overwrite a new score when an aborted load completes late', async () => {
     let finish!: () => void;
     const old = makeRenderer(

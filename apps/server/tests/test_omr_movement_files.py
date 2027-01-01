@@ -18,9 +18,9 @@ from app import omr
 from app.config import Settings
 from app.main import create_app
 from app.models import OmrDraftJob, ScoreAccompaniment, new_id, utcnow
+from app.security import hash_password
 
 from .conftest import FakeMailSender, auth
-from .conftest import ensemble as make_ensemble
 from .test_omr import _upload_pdf, _wait_for_job
 
 FIRST = b'<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>'
@@ -60,13 +60,35 @@ def test_multiple_movements_keep_only_bounded_valid_numbered_musicxml(
     assert result.additional_movement_files
     with zipfile.ZipFile(io.BytesIO(result.additional_movement_files)) as archive:
         ordinals = [2, 4, 5, 6, 7, 8]
-        assert archive.namelist() == [f"movement-{number:02}.musicxml" for number in ordinals]
+        assert archive.namelist() == [f"photo/movement-{number:02}.musicxml" for number in ordinals]
         for number, entry in zip(ordinals, archive.namelist(), strict=True):
             content = archive.read(entry)
             assert b"/worker" not in content and b"source-file" not in content
             assert ElementTree.fromstring(content).find(".//measure").get("number") == str(number + 19)
     assert any("파일 3" in item for item in result.warnings)
     assert any("7개" in item for item in result.warnings)
+
+
+def test_missing_first_movement_keeps_actual_numbers_across_extensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    source = tmp_path / "작품.pdf"
+    source.write_bytes(b"%PDF")
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "작품.mvt2.musicxml").write_bytes(SECOND)
+    (output / "작품.mvt10.mxl").write_bytes(_archive({"file.xml": FIRST}))
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0))
+    result = omr.AudiverisProcessor(settings).process(source, output)
+    assert result.music_xml and b'number="21"' in result.music_xml
+    assert any("2번 악장" in warning for warning in result.warnings)
+    assert result.additional_movement_files
+    with zipfile.ZipFile(io.BytesIO(result.additional_movement_files)) as archive:
+        assert archive.namelist() == ["작품/movement-10.musicxml"]
+    (output / "작품.mvt1.xml").write_bytes(FIRST)
+    result = omr.AudiverisProcessor(settings).process(source, output)
+    assert result.music_xml and b'number="1"' in result.music_xml
+    assert not any("찾지 못해" in warning for warning in result.warnings)
 
 
 def test_additional_xml_limits_reject_inflated_unsafe_and_partial_files(
@@ -107,7 +129,7 @@ def test_additional_xml_limits_reject_inflated_unsafe_and_partial_files(
     result = omr._additional_movements(paths[1:3], warnings)
     assert result and len(warnings) == 1
     with zipfile.ZipFile(io.BytesIO(result)) as archive:
-        assert archive.namelist() == ["movement-02.musicxml"]
+        assert archive.namelist() == ["movement-03.musicxml"]
 
 
 def test_only_current_review_candidate_movement_files_can_be_downloaded(
@@ -161,7 +183,36 @@ def test_only_current_review_candidate_movement_files_can_be_downloaded(
 
     # Later geometry-only job has no primary candidate. The existing one is still reviewable.
     next_result = omr.OmrDraftResult([], ["geometry only"])
-    assert not recognize()["hasAdditionalMovementFiles"]
+    geometry_only = recognize()
+    assert not geometry_only["hasAdditionalMovementFiles"]
+    assert geometry_only["retainedMovementJobId"] == job["id"]
+    retained = client.get(path, headers=auths["leader"])
+    assert retained.status_code == 200 and retained.content == bundle
+    assert (
+        client.get(path.replace(job["id"], geometry_only["id"]), headers=auths["leader"]).status_code == 404
+    )
+    assert (
+        client.get(f"/api/omr-drafts/{geometry_only['id']}", headers=auths["member"]).json()[
+            "retainedMovementJobId"
+        ]
+        is None
+    )
+
+    class Failure:
+        def process(self, source: Path, output_dir: Path) -> omr.OmrDraftResult:
+            raise omr.OmrProcessingError("timed out")
+
+    processor = client.app.state.omr_drafts.processor
+    client.app.state.omr_drafts.processor = Failure()
+    failed = client.post(
+        f"{api}/omr-drafts", headers=auths["leader"], json={"expectedMeasureMapRevision": 0}
+    ).json()
+    assert _wait_for_job(client, failed["id"], ensemble["leader"]["accessToken"])["status"] == "failed"
+    assert (
+        client.get(f"{api}/omr-drafts/latest", headers=auths["owner"]).json()["retainedMovementJobId"]
+        == job["id"]
+    )
+    client.app.state.omr_drafts.processor = processor
     assert client.get(path, headers=auths["leader"]).status_code == 200
     approved = client.put(
         f"{api}/accompaniment",
@@ -231,18 +282,59 @@ def test_previous_schema_current_candidate_upgrades_with_no_movement_files(
     with TestClient(
         create_app(settings.model_copy(update={"auto_create_schema": False}), mail_sender=FakeMailSender())
     ) as client:
-        users = make_ensemble.__wrapped__(client)
-        score = _upload_pdf(client, users)["id"]
-        headers = auth(users["leader"]["accessToken"])
-        job_id = new_id()
+        # Populate the historical schema directly. Current registration queries fields that
+        # did not exist when movement archives were first introduced.
+        user_id, group, project, piece, score, job_id = (new_id() for _ in range(6))
+        email, password = "leader@example.com", new_id()
         with client.app.state.database.session_factory() as db:
+            tables = sa.MetaData()
+
+            def seed(table: str, **values: Any) -> None:
+                row = sa.Table(table, tables, autoload_with=db.connection())
+                if "created_at" in row.c:
+                    values.update(created_at=utcnow(), updated_at=utcnow())
+                db.execute(row.insert().values(**values))
+
+            seed(
+                "users",
+                id=user_id,
+                email=email,
+                display_name="Leader",
+                password_hash=hash_password(password),
+                email_verified_at=utcnow(),
+                is_active=True,
+                auth_generation=0,
+            )
+            seed("groups", id=group, name="Group", description="")
+            seed(
+                "group_members",
+                id=new_id(),
+                group_id=group,
+                user_id=user_id,
+                joined_at=utcnow(),
+                role="leader",
+            )
+            seed("projects", id=project, group_id=group, name="Project", description="")
+            seed("repertoire_items", id=piece, project_id=project, title="Piece", composer="", notes="")
+            seed(
+                "scores",
+                id=score,
+                repertoire_id=piece,
+                kind="full",
+                instrument="",
+                filename="score.pdf",
+                content_type="application/pdf",
+                storage_key="score.pdf",
+                upload_status="ready",
+                created_by_id=user_id,
+            )
             jobs = sa.Table("omr_draft_jobs", sa.MetaData(), autoload_with=db.connection())
             assert "additional_movement_files" not in jobs.c
             db.execute(
                 jobs.insert().values(
                     id=job_id,
                     score_id=score,
-                    requested_by_id=users["leader"]["user"]["id"],
+                    requested_by_id=user_id,
                     expected_measure_map_revision=0,
                     status="succeeded",
                     regions=[],
@@ -254,6 +346,9 @@ def test_previous_schema_current_candidate_upgrades_with_no_movement_files(
             db.add(ScoreAccompaniment(score_id=score, draft_job_id=job_id, draft_xml=gzip.compress(FIRST)))
             db.commit()
         command.upgrade(cfg, "head")
+        login = client.post("/api/auth/login", json={"email": email, "password": password})
+        assert login.status_code == 200, login.text
+        headers = auth(login.json()["accessToken"])
         reply = client.get(f"/api/omr-drafts/{job_id}", headers=headers)
         assert reply.status_code == 200 and reply.json()["warnings"] == ["old"]
         assert not reply.json()["hasAdditionalMovementFiles"]

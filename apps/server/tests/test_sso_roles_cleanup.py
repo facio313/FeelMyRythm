@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from app.db import Database
 from app.main import create_app
-from app.models import RefreshSession, User, utcnow
+from app.models import RefreshSession, StorageDeletionJob, User, utcnow
 from app.security import hash_password
 from app.sso import SSO_APP_FORBIDDEN, SSO_EDGE_IDENTITY_INVALID, SSO_ROLE_FORBIDDEN
 
@@ -143,6 +143,60 @@ def test_sso_roles_gate_aggregate_inventory_and_idempotent_cleanup(
             "staleRefreshSessions": 1,
         }
 
+        path = "/api/operations/storage-inventory"
+        assert client.get(path, headers=legacy_developer_headers).status_code == 403
+        empty = client.get(path, headers={**bearer, **admin_headers}).json()
+        assert empty["outstanding"] == 0
+        assert empty["oldestOutstandingSeconds"] is None and empty["lastCompletedAt"] is None
+        now = utcnow()
+        with client.app.state.database.session_factory() as db:
+            db.add_all(
+                [
+                    StorageDeletionJob(
+                        storage_key="scores/private-a",
+                        reason="score-delete",
+                        status="completed",
+                        completed_at=now,
+                    ),
+                    StorageDeletionJob(
+                        storage_key="staging/scores/private-b",
+                        reason="staging-promoted",
+                        next_attempt_at=now + timedelta(minutes=1),
+                        guard_until=now + timedelta(hours=24),
+                    ),
+                    StorageDeletionJob(
+                        storage_key="scores/private-c",
+                        reason="score-delete",
+                        attempt_count=3,
+                        created_at=now - timedelta(hours=3),
+                        last_error="Network",
+                        next_attempt_at=now - timedelta(hours=2),
+                    ),
+                    StorageDeletionJob(
+                        storage_key="scores/private-d",
+                        reason="score-delete",
+                        status="leased",
+                        lease_expires_at=now - timedelta(seconds=1),
+                    ),
+                ]
+            )
+            db.commit()
+        response = client.get(path, headers={**bearer, **admin_headers})
+        assert response.status_code == 200
+        assert "private" not in response.text
+        totals = response.json()
+        assert 10800 <= totals.pop("oldestOutstandingSeconds") < 10860
+        assert totals.pop("lastCompletedAt") == now.isoformat().replace("+00:00", "Z")
+        assert totals == {
+            "outstanding": 3,
+            "pendingOriginals": 2,
+            "pendingStaging": 1,
+            "guardedRechecks": 1,
+            "retrying": 1,
+            "expiredLeases": 1,
+            "overdue": 2,
+        }
+
         legacy_developer_cleanup = client.post(
             "/api/admin/auth-cleanup",
             headers=legacy_developer_headers,
@@ -168,6 +222,8 @@ def test_sso_roles_gate_aggregate_inventory_and_idempotent_cleanup(
         assert cleanup.json()["refreshSessionsDeleted"] == 1
         assert cleanup.json()["staleRefreshSessionsDeleted"] == 1
         assert cleanup.json()["activeRefreshSessionsDeleted"] == 1
+        assert cleanup.json()["totalRefreshSessionsDeleted"] == 3
+        assert cleanup.json()["remainingRefreshSessions"] == 0
 
         repeated = client.post(
             "/api/admin/auth-cleanup",
@@ -179,6 +235,8 @@ def test_sso_roles_gate_aggregate_inventory_and_idempotent_cleanup(
         assert repeated.json()["refreshSessionsDeleted"] == 0
         assert repeated.json()["staleRefreshSessionsDeleted"] == 0
         assert repeated.json()["activeRefreshSessionsDeleted"] == 0
+        assert repeated.json()["totalRefreshSessionsDeleted"] == 0
+        assert repeated.json()["remainingRefreshSessions"] == 0
         assert repeated.json()["inventoryBefore"]["totalRefreshSessions"] == 0
         assert repeated.json()["inventoryBefore"]["activeRefreshSessions"] == 0
 

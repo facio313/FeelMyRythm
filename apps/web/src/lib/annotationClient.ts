@@ -1,3 +1,4 @@
+import { ApiError } from './api';
 import { annotationFromRecord, type AnnotationRecord, type VersionedAnnotation } from './scoreApi';
 import { websocketUrl } from './paths';
 
@@ -24,6 +25,7 @@ export interface AnnotationSyncClientOptions {
   onSnapshot: (annotations: VersionedAnnotation[]) => void;
   onEvent: (event: AnnotationSyncEvent) => void;
   onStatus?: (status: AnnotationSyncStatus) => void;
+  onAccessLost?: () => void;
   onUnauthorized?: (rejectedAccessToken: string) => Promise<string | null>;
 }
 
@@ -33,6 +35,9 @@ interface Envelope {
   payload?: unknown;
 }
 
+const PING_INTERVAL_MS = 15_000;
+const PONG_TIMEOUT_MS = 10_000;
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -41,10 +46,33 @@ function requiredString(value: unknown, label: string): string {
   return value;
 }
 
+function parseAnnotation(item: unknown): VersionedAnnotation {
+  if (
+    !isRecord(item) ||
+    !isRecord(item.data) ||
+    (item.scope !== 'project' && item.scope !== 'private') ||
+    typeof item.revision !== 'number' ||
+    !Number.isSafeInteger(item.revision) ||
+    item.revision < 1
+  ) {
+    throw new Error('잘못된 필기 데이터입니다.');
+  }
+  requiredString(item.id, '필기 ID');
+  requiredString(item.scoreId, '악보 ID');
+  requiredString(item.authorId, '필기 작성자');
+  return annotationFromRecord(item as unknown as AnnotationRecord);
+}
+
 export class AnnotationSyncClient {
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastConfirmation = 0;
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
+  private responseTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingNonce: string | null = null;
+  private joined = false;
+  private refreshPending = false;
+  private refreshing = false;
   private reconnectAttempt = 0;
   private closedByUser = false;
   private authRefreshAttempted = false;
@@ -85,11 +113,18 @@ export class AnnotationSyncClient {
       this.patchStatus('offline', '네트워크가 복구되면 공동 필기를 다시 동기화합니다.');
       return;
     }
+    if (this.refreshing) return;
+    if (this.refreshPending) {
+      this.refreshAuthorization();
+      return;
+    }
     this.patchStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
     const socket = new WebSocket(
       websocketUrl(`/repertoires/${encodeURIComponent(this.repertoireId)}/annotations`),
     );
     this.socket = socket;
+    this.joined = false;
+    this.waitForResponse(15_000);
 
     socket.addEventListener('open', () => {
       if (this.socket !== socket) return;
@@ -104,29 +139,28 @@ export class AnnotationSyncClient {
       try {
         this.handle(JSON.parse(String(event.data)) as Envelope);
       } catch (error) {
-        this.patchStatus(
-          this.status.state,
-          error instanceof Error ? error.message : '잘못된 공동 필기 메시지입니다.',
-        );
+        this.recover(error instanceof Error ? error.message : '잘못된 공동 필기 메시지입니다.');
       }
     });
 
     socket.addEventListener('close', (event) => {
       if (this.socket !== socket) return;
       this.socket = null;
-      this.clearPingTimer();
+      this.clearTimers();
       if (this.closedByUser) return;
+      const terminal = this.terminalMessage(event.code);
+      if (terminal) {
+        this.closeTerminal(terminal);
+        if (event.code === 4403 || event.code === 4404) this.options.onAccessLost?.();
+        return;
+      }
+      if (event.code === 4401) this.refreshPending = true;
       if (!this.isOnline()) {
         this.patchStatus('offline', '네트워크가 복구되면 공동 필기를 다시 동기화합니다.');
         return;
       }
-      if (event.code === 4401) {
+      if (this.refreshPending) {
         this.refreshAuthorization();
-        return;
-      }
-      const terminal = this.terminalMessage(event.code);
-      if (terminal) {
-        this.closeTerminal(terminal);
         return;
       }
       this.patchStatus('reconnecting', '공동 필기 연결이 끊겨 최신 상태를 다시 불러옵니다.');
@@ -135,7 +169,7 @@ export class AnnotationSyncClient {
 
     socket.addEventListener('error', () => {
       if (this.socket === socket) {
-        this.patchStatus(this.status.state, '공동 필기 서버에 연결하지 못했습니다.');
+        this.recover('공동 필기 서버에 연결하지 못했습니다.');
       }
     });
   }
@@ -148,27 +182,33 @@ export class AnnotationSyncClient {
         if (payload.repertoireId !== this.repertoireId) {
           throw new Error('다른 레퍼토리의 공동 필기 연결 응답입니다.');
         }
+        this.joined = true;
+        break;
+      case 'ANNOTATION_SNAPSHOT': {
+        if (
+          !this.joined ||
+          payload.repertoireId !== this.repertoireId ||
+          !Array.isArray(payload.annotations)
+        ) {
+          throw new Error('잘못된 공동 필기 스냅샷입니다.');
+        }
+        this.options.onSnapshot(payload.annotations.map(parseAnnotation));
+        this.clearResponseTimer();
         this.reconnectAttempt = 0;
         this.authRefreshAttempted = false;
         this.patchStatus('live');
         this.schedulePing();
         break;
-      case 'ANNOTATION_SNAPSHOT': {
-        if (payload.repertoireId !== this.repertoireId || !Array.isArray(payload.annotations)) {
-          throw new Error('잘못된 공동 필기 스냅샷입니다.');
-        }
-        this.options.onSnapshot(
-          payload.annotations.map((item) => {
-            if (!isRecord(item)) throw new Error('잘못된 필기 데이터입니다.');
-            return annotationFromRecord(item as unknown as AnnotationRecord);
-          }),
-        );
-        break;
       }
       case 'ANNOTATION_EVENT':
+        if (this.status.state !== 'live') throw new Error('공동 필기 전체 목록을 다시 요청합니다.');
         this.options.onEvent(this.parseEvent(payload));
         break;
       case 'ANNOTATION_PONG':
+        if (this.pingNonce && payload.nonce === this.pingNonce) {
+          this.clearResponseTimer();
+          this.schedulePing();
+        }
         break;
       case 'ERROR': {
         const detail = payload.message ?? payload.code;
@@ -209,20 +249,45 @@ export class AnnotationSyncClient {
       revision,
       scope,
       authorId: requiredString(payload.authorId, '필기 작성자'),
-      ...(isRecord(annotation)
-        ? { annotation: annotationFromRecord(annotation as unknown as AnnotationRecord) }
-        : {}),
+      ...(isRecord(annotation) ? { annotation: parseAnnotation(annotation) } : {}),
     };
+  }
+
+  private clearResponseTimer(): void {
+    if (this.responseTimer) clearTimeout(this.responseTimer);
+    this.responseTimer = null;
+    this.pingNonce = null;
+  }
+
+  private waitForResponse(timeout: number): void {
+    this.responseTimer = setTimeout(() => {
+      this.recover('공동 필기 응답이 없어 다시 연결합니다.');
+    }, timeout);
+  }
+
+  private recover(message: string): void {
+    const socket = this.socket;
+    if (!socket || this.closedByUser) return;
+    this.socket = null;
+    this.clearTimers();
+    socket.close(4001, 'resync required');
+    this.patchStatus('reconnecting', message);
+    this.scheduleReconnect();
   }
 
   private schedulePing(): void {
     this.clearPingTimer();
+    this.lastConfirmation = Date.now();
     this.pingTimer = setTimeout(() => {
       this.pingTimer = null;
       if (this.status.state !== 'live') return;
-      this.send('ANNOTATION_PING', { nonce: crypto.randomUUID() });
-      this.schedulePing();
-    }, 15_000);
+      this.pingNonce = crypto.randomUUID();
+      if (!this.send('ANNOTATION_PING', { nonce: this.pingNonce })) {
+        this.recover('공동 필기 연결을 확인하지 못해 다시 연결합니다.');
+        return;
+      }
+      this.waitForResponse(PONG_TIMEOUT_MS);
+    }, PING_INTERVAL_MS);
   }
 
   private refreshAuthorization(): void {
@@ -230,35 +295,45 @@ export class AnnotationSyncClient {
       this.closeTerminal('공동 필기 인증이 만료되었거나 레퍼토리 권한이 없습니다.');
       return;
     }
-    this.authRefreshAttempted = true;
+    this.refreshing = true;
     const rejected = this.token;
     this.patchStatus('connecting', '공동 필기 인증을 갱신하는 중입니다.');
     void this.options
       .onUnauthorized(rejected)
       .then((token) => {
+        this.refreshing = false;
         if (this.closedByUser) return;
         if (!token) {
           this.closeTerminal('공동 필기 인증을 갱신하지 못했습니다.');
           return;
         }
         this.token = token;
+        this.refreshPending = false;
+        this.authRefreshAttempted = true;
         this.openSocket();
       })
-      .catch(() => {
-        if (!this.closedByUser) this.closeTerminal('공동 필기 인증을 갱신하지 못했습니다.');
+      .catch((error: unknown) => {
+        this.refreshing = false;
+        if (this.closedByUser) return;
+        if (error instanceof ApiError && error.status === 401) {
+          this.closeTerminal('공동 필기 인증이 만료되었습니다.');
+        } else if (!this.isOnline()) {
+          this.patchStatus('offline', '네트워크가 복구되면 공동 필기 인증을 다시 시도합니다.');
+        } else {
+          this.patchStatus('reconnecting', '공동 필기 인증 갱신을 다시 시도합니다.');
+          this.scheduleReconnect();
+        }
       });
   }
 
   private send(type: string, payload: Record<string, unknown>): boolean {
     if (this.socket?.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(
-      JSON.stringify({
-        type,
-        requestId: crypto.randomUUID(),
-        payload,
-      }),
-    );
-    return true;
+    try {
+      this.socket.send(JSON.stringify({ type, requestId: crypto.randomUUID(), payload }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -273,6 +348,7 @@ export class AnnotationSyncClient {
   private terminalMessage(code: number): string | undefined {
     if (code === 4000) return '다른 연결이 공동 필기 연결을 대체했습니다.';
     if (code === 4400) return '공동 필기 연결 요청이 올바르지 않습니다.';
+    if (code === 4403) return '이 곡의 공동 필기 권한이 없습니다.';
     if (code === 4404) return '공동 필기 대상 레퍼토리를 찾을 수 없습니다.';
     return undefined;
   }
@@ -298,6 +374,7 @@ export class AnnotationSyncClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.clearPingTimer();
+    this.clearResponseTimer();
   }
 
   private isOnline(): boolean {
@@ -308,6 +385,8 @@ export class AnnotationSyncClient {
     if (this.networkListenersAttached) return;
     window.addEventListener('online', this.onOnline);
     window.addEventListener('offline', this.onOffline);
+    window.addEventListener('pageshow', this.recheckConnection);
+    document.addEventListener('visibilitychange', this.recheckConnection);
     this.networkListenersAttached = true;
   }
 
@@ -315,8 +394,21 @@ export class AnnotationSyncClient {
     if (!this.networkListenersAttached) return;
     window.removeEventListener('online', this.onOnline);
     window.removeEventListener('offline', this.onOffline);
+    window.removeEventListener('pageshow', this.recheckConnection);
+    document.removeEventListener('visibilitychange', this.recheckConnection);
     this.networkListenersAttached = false;
   }
+
+  private readonly recheckConnection = (): void => {
+    // Page suspension can freeze both timers. Only a snapshot or the matching
+    // pong proves we heard from the server within the heartbeat window.
+    if (this.closedByUser || document.visibilityState === 'hidden' || this.status.state !== 'live')
+      return;
+    const age = Date.now() - this.lastConfirmation;
+    if (age < 0 || age >= PING_INTERVAL_MS + PONG_TIMEOUT_MS) {
+      this.recover('공동 필기 연결을 다시 확인합니다.');
+    }
+  };
 
   private readonly onOnline = (): void => {
     if (this.closedByUser || this.socket || this.reconnectTimer) return;

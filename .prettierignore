@@ -16,3 +16,5 @@ apps/mobile/web
 apps/mobile/ios/**/DerivedData
 apps/mobile/ios/App/App/public
 *.pdf
+apps/apple/Resources/ScoreClock.js
+apps/apple/build

@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Any
 
-from fastapi import FastAPI
+from anyio import CapacityLimiter
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from pydantic import TypeAdapter
@@ -39,7 +43,8 @@ from .schemas import (
     WsServerMessage,
 )
 from .security import GoogleAuthVerifier, GoogleTokenVerifier, PasswordVerifier
-from .storage import make_storage
+from .storage import LocalObjectStorage, make_storage
+from .storage_capacity import LOCAL_PROMOTION_LIMIT, LOCAL_TRANSFER_LIMIT, local_capacity
 from .storage_lifecycle import StorageLifecycleWorker
 
 LOGGER = logging.getLogger(__name__)
@@ -108,6 +113,11 @@ def create_app(
         app.state.settings = resolved
         app.state.database = database
         app.state.storage = storage
+        # Leave the default worker pool available for unrelated requests and realtime services.
+        app.state.score_upload_workers = CapacityLimiter(LOCAL_TRANSFER_LIMIT)
+        app.state.local_transfers = CapacityLimiter(LOCAL_TRANSFER_LIMIT)
+        app.state.local_promotions = BoundedSemaphore(LOCAL_PROMOTION_LIMIT)
+        app.state.musicxml_workers = CapacityLimiter(2)
         app.state.storage_lifecycle = storage_lifecycle
         app.state.omr_drafts = omr_drafts
         app.state.google_verifier = google_verifier or GoogleAuthVerifier()
@@ -152,6 +162,7 @@ def create_app(
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["Retry-After"],
     )
     for router in (
         auth.router,
@@ -169,11 +180,25 @@ def create_app(
     ):
         application.include_router(router)
 
+    revision_file = Path("/etc/fmr-source-revision")
+    revision = revision_file.read_text(encoding="ascii") if revision_file.is_file() else None
+    if revision is not None and not re.fullmatch("[0-9a-f]{40}", revision):
+        raise RuntimeError("invalid server image revision")
+
     @application.get("/api/health", tags=["system"])
-    def health() -> dict[str, bool]:
+    def health(response: Response) -> dict[str, bool]:
+        if revision:
+            response.headers["X-FMR-Revision"] = revision
         with application.state.database.session_factory() as db:
             db.execute(text("SELECT 1"))
         application.state.rooms.check_health()
+        if isinstance(application.state.storage, LocalObjectStorage):
+            try:
+                capacity = local_capacity(application.state.settings)
+            except OSError as exc:
+                raise HTTPException(status_code=503, detail="upload storage unavailable") from exc
+            if not capacity.sufficient:
+                raise HTTPException(status_code=503, detail="upload storage capacity low")
         return {"ok": True}
 
     _install_protocol_schemas(application)

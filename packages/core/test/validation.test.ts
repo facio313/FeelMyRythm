@@ -5,6 +5,7 @@ import {
   assertValidTempoMap,
   beatsPerMeasure,
   validateTempoMap,
+  validateEditableTempoMap,
   type TempoMap,
 } from '../src/index.js';
 import { section, tempoMap } from './fixtures.js';
@@ -154,6 +155,26 @@ describe('validateTempoMap', () => {
       ]),
     );
   });
+
+  it.each([
+    ['bpm', 20, 400],
+    ['numerator', 1, 32],
+    ['total plays', 1, 8],
+  ] as const)(
+    'enforces both boundaries for editable %s with a separate historical playback range',
+    (field, minimum, maximum) => {
+      for (const value of [minimum - 1, minimum, minimum + 1, maximum - 1, maximum, maximum + 1]) {
+        const map = tempoMap();
+        if (field === 'bpm') map.sections[0]!.bpm = value;
+        else if (field === 'numerator') map.sections[0]!.timeSignature.num = value;
+        else map.jumps = [{ type: 'repeat', startMeasure: 1, endMeasure: 3, times: value }];
+        expect(validateEditableTempoMap(map).valid, String(value)).toBe(
+          value >= minimum && value <= maximum,
+        );
+        if (value > maximum) expect(validateTempoMap(map).valid).toBe(true);
+      }
+    },
+  );
 
   it('accepts nested repeats and rejects crossing repeat ranges', () => {
     const nested = tempoMap({

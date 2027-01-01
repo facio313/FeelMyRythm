@@ -12,8 +12,10 @@ export class TempoMapValidationError extends Error {
 }
 
 export class TimelineExpansionError extends Error {
-  constructor(message: string) {
+  readonly code: 'range-order' | 'visit-limit' | 'click-limit' | undefined;
+  constructor(message: string, code?: TimelineExpansionError['code']) {
     super(message);
     this.name = 'TimelineExpansionError';
+    this.code = code;
   }
 }

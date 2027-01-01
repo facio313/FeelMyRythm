@@ -11,6 +11,7 @@ const fixtureRoot = resolve(projectRoot, 'e2e/pwa');
 /** @type {Set<import('node:http').ServerResponse>} */
 const blockedWorkerResponses = new Set();
 let blockWorker = false;
+let replacementActive = false;
 
 const contentTypes = new Map([
   ['.css', 'text/css; charset=utf-8'],
@@ -53,6 +54,14 @@ async function sendFile(response, filePath, extraHeaders = {}) {
 
 /** @param {import('node:http').ServerResponse} response */
 async function serveWorker(response) {
+  if (replacementActive) {
+    // Simulate a release that no longer serves the previous lazy settings chunk.
+    const previous = await readFile(resolve(distRoot, 'sw.js'), 'utf8');
+    const next = previous.replace(/\{url:"assets\/SettingsPage-[^"]+\.js",revision:null\},?/, '');
+    if (next === previous) throw new Error('Missing versioned settings module in fixture');
+    sendText(response, 200, next, 'text/javascript; charset=utf-8');
+    return;
+  }
   await sendFile(response, resolve(distRoot, 'sw.js'), {
     'Service-Worker-Allowed': '/feelmyrythm/',
   });
@@ -85,6 +94,15 @@ async function handleRequest(request, response) {
   if (url.pathname === '/__pwa/release-worker' && request.method === 'POST') {
     releaseWorkers();
     sendText(response, 200, 'released');
+    return;
+  }
+  if (request.method === 'POST' && ['/__pwa/replace', '/__pwa/restore'].includes(url.pathname)) {
+    replacementActive = url.pathname === '/__pwa/replace';
+    sendText(response, 200, 'done');
+    return;
+  }
+  if (replacementActive && /^\/feelmyrythm\/assets\/SettingsPage-[^/]+\.js$/.test(url.pathname)) {
+    sendText(response, 404, 'previous version retired');
     return;
   }
   if (url.pathname === '/feelmyrythm/api/pwa-probe') {

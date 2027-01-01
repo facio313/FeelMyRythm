@@ -1,14 +1,3 @@
-export function parsePracticeTags(input: string): string[] {
-  return [
-    ...new Set(
-      input
-        .split(',')
-        .map((tag) => tag.trim())
-        .filter(Boolean),
-    ),
-  ];
-}
-
 function sharedTagError(tags: readonly string[]): string | undefined {
   if (tags.length > 8) return '태그는 8개까지 저장할 수 있습니다.';
   if (tags.some((tag) => Array.from(tag).length > 32)) return '태그 하나를 32자 이내로 입력하세요.';
@@ -21,7 +10,7 @@ export function formatSharedTags(tags: readonly string[]): string {
     .join(', ');
 }
 
-export function readSharedTags(input: string) {
+export function readPracticeTags(input: string) {
   const result = new Set<string>();
   let current = '';
   let quoted = false;
@@ -45,5 +34,16 @@ export function readSharedTags(input: string) {
   }
   finish();
   const tags = [...result];
-  return { tags, error: quoted ? '태그를 감싼 따옴표를 닫아 주세요.' : sharedTagError(tags) };
+  return { tags, error: quoted ? '태그를 감싼 따옴표를 닫아 주세요.' : undefined };
+}
+
+export function readSharedTags(input: string) {
+  const { tags, error } = readPracticeTags(input);
+  return { tags, error: error ?? sharedTagError(tags) };
+}
+
+export function parsePracticeTags(input: string) {
+  const result = readPracticeTags(input);
+  if (result.error) throw new Error(result.error);
+  return result.tags;
 }

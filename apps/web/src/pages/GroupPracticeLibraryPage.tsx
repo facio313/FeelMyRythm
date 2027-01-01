@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { PracticeTagTabs } from '../components/PracticeTagTabs';
 import type { components } from '@feelmyrythm/protocol';
 import { Button, Card, Field } from '@feelmyrythm/ui';
@@ -7,6 +7,8 @@ import { PageHeader } from '../components/PageHeader';
 import { ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useAsync } from '../lib/useAsync';
+import { sharedPracticeDescription } from '../lib/sharedPractice';
+import { practiceCopyLabels } from '../lib/practiceLabels';
 
 export function GroupPracticeLibraryPage() {
   const { groupId } = useParams<{ groupId: string }>();
@@ -15,12 +17,23 @@ export function GroupPracticeLibraryPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const query = params.toString();
-  const library = useAsync(async () => {
-    if (!user || !groupId) return null;
-    return client.get<components['schemas']['GroupPracticeLibraryPage']>(
-      '/groups/' + encodeURIComponent(groupId) + '/practice-versions' + (query ? '?' + query : ''),
-    );
-  }, [client, user?.id, groupId, query]);
+  const searchForm = useRef<HTMLFormElement>(null);
+  const library = useAsync(
+    async (signal) => {
+      if (!user || !groupId) return null;
+      // A route can be replaced in the same commit. Only start the search that survives it.
+      await Promise.resolve();
+      if (signal.aborted) return null;
+      return client.get<components['schemas']['GroupPracticeLibraryPage']>(
+        '/groups/' +
+          encodeURIComponent(groupId) +
+          '/practice-versions' +
+          (query ? '?' + query : ''),
+        signal,
+      );
+    },
+    [client, user?.id, groupId, query],
+  );
   const cursor = params.get('cursor');
   const nextCursor = library.data?.nextCursor;
   const historyState: unknown = location.state;
@@ -30,6 +43,7 @@ export function GroupPracticeLibraryPage() {
     'groupPracticePage' in historyState &&
     historyState.groupPracticePage === true;
   const versions = library.data?.versions;
+  const copyLabels = practiceCopyLabels(versions ?? []);
   const denied = library.error instanceof ApiError && [403, 404].includes(library.error.status);
   // Keep the focused tab in place while the next page loads, scoped to the same signed-in group.
   const [menu, setMenu] = useState<{ userId: string; groupId: string; tags: string[] }>();
@@ -47,12 +61,21 @@ export function GroupPracticeLibraryPage() {
       : undefined) ??
     [];
   const tags = tag && !availableTags.includes(tag) ? [...availableTags, tag] : availableTags;
-  function selectTag(value: string) {
-    if (value === tag) return;
-    const next = new URLSearchParams(params);
-    next.delete('cursor');
-    if (value) next.set('tag', value);
-    else next.delete('tag');
+  function submitFilters(value: string, fromForm = false) {
+    if (!searchForm.current) return;
+    const data = new FormData(searchForm.current);
+    const next = new URLSearchParams();
+    const search = data.get('q');
+    const term = typeof search === 'string' ? search.trim() : '';
+    const kind = data.get('kind');
+    if (value && fromForm) next.set('tag', value);
+    if (term) next.set('q', term);
+    if (kind === 'full' || kind === 'part') next.set('kind', kind);
+    if (value && !fromForm) next.set('tag', value);
+    if (!cursor && ['q', 'kind', 'tag'].every((key) => next.get(key) === params.get(key))) {
+      library.reload();
+      return;
+    }
     setParams(next);
   }
   const buttonClass = 'fmr-button fmr-button--secondary fmr-button--default';
@@ -70,28 +93,25 @@ export function GroupPracticeLibraryPage() {
       {!user ? (
         <Card>
           <p>그룹의 연습 버전을 보려면 로그인하세요.</p>
-          <Link className={buttonClass} to="/login">
+          <Link
+            className={buttonClass}
+            to="/login"
+            state={{ returnTo: location.pathname + location.search }}
+          >
             로그인
           </Link>
         </Card>
       ) : (
         <Card>
           <form
+            ref={searchForm}
             key={(groupId ?? '') + ':' + (params.get('q') ?? '') + ':' + (params.get('kind') ?? '')}
             className="practice-library__form"
             role="search"
             aria-label="그룹 연습 버전 검색"
             onSubmit={(event) => {
               event.preventDefault();
-              const data = new FormData(event.currentTarget);
-              const next = new URLSearchParams();
-              const search = data.get('q');
-              const term = typeof search === 'string' ? search.trim() : '';
-              const kind = data.get('kind');
-              if (tag) next.set('tag', tag);
-              if (term) next.set('q', term);
-              if (kind === 'full' || kind === 'part') next.set('kind', kind);
-              setParams(next);
+              submitFilters(tag, true);
             }}
           >
             <Field
@@ -121,7 +141,7 @@ export function GroupPracticeLibraryPage() {
             label="그룹 연습 태그"
             tags={denied ? [] : tags}
             selected={tag}
-            onSelect={selectTag}
+            onSelect={submitFilters}
             manual
           >
             {library.loading ? <p role="status">연습 버전을 찾고 있습니다.</p> : null}
@@ -146,19 +166,25 @@ export function GroupPracticeLibraryPage() {
               <ul className="practice-library__versions group-practice-results">
                 {versions.map((version) => (
                   <li key={version.id}>
-                    <div>
+                    <div id={'practice-info-' + version.id}>
                       <strong>{version.name}</strong>
                       <span>
                         {version.projectName} · {version.repertoireTitle}
                       </span>
                       <span>
+                        {sharedPracticeDescription(version)}
+                        {copyLabels.has(version.id)
+                          ? ' · 이 페이지의 ' + copyLabels.get(version.id)
+                          : null}
+                      </span>
+                      <span id={'practice-score-' + version.id}>
                         {version.scoreFilename} ·{' '}
                         {version.hasSavedScoreMetadata ? '저장 당시' : '현재 원본 (저장 기록 없음)'}{' '}
                         · {version.kind === 'full' ? '총보' : '파트보'}
                         {version.instrument ? ' · ' + version.instrument : ''}
                       </span>
                       {version.selectedPartIds.length ? (
-                        <span>
+                        <span id={'practice-parts-' + version.id}>
                           반주 파트 ·{' '}
                           {version.selectedPartIds
                             .map((id) => {
@@ -170,13 +196,13 @@ export function GroupPracticeLibraryPage() {
                         </span>
                       ) : null}
                       {version.tags?.length ? (
-                        <div className="group-version-tags">
+                        <div className="group-version-tags" id={'practice-tags-' + version.id}>
                           {version.tags.map((item) => (
                             <Button
                               key={item}
                               variant="ghost"
                               aria-label={item + ' 태그로 찾기'}
-                              onClick={() => selectTag(item)}
+                              onClick={() => submitFilters(item)}
                             >
                               #{item}
                             </Button>
@@ -186,7 +212,23 @@ export function GroupPracticeLibraryPage() {
                     </div>
                     <Link
                       className={buttonClass}
-                      aria-label={version.name + ' 연습 버전 열기'}
+                      aria-label={
+                        copyLabels.has(version.id)
+                          ? `${version.name} 연습 버전 열기 · ${version.projectName} · ${version.repertoireTitle} · ${sharedPracticeDescription(version)} · 이 페이지의 ${copyLabels.get(version.id)}`
+                          : version.name + ' 연습 버전 열기'
+                      }
+                      aria-describedby={
+                        copyLabels.has(version.id)
+                          ? [
+                              'practice-score-' + version.id,
+                              ...(version.selectedPartIds.length
+                                ? ['practice-parts-' + version.id]
+                                : []),
+                              ...(version.tags?.length ? ['practice-tags-' + version.id] : []),
+                            ].join(' ')
+                          : 'practice-info-' + version.id
+                      }
+                      state={{ groupPracticeFrom: { groupId, query } }}
                       to={
                         '/repertoire/' +
                         encodeURIComponent(version.repertoireId) +

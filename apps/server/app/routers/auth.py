@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
+import uuid
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import EmailStr, TypeAdapter, ValidationError
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..dependencies import AppSettings, CurrentUser, DbSession
@@ -30,6 +34,12 @@ from ..models import (
     utcnow,
 )
 from ..schemas import (
+    DeletionGroup,
+    DeletionResolution,
+    DeletionResolutionIn,
+    DeletionReview,
+    EmailLinkIn,
+    EmailLinkPreview,
     EmailVerificationCompleteIn,
     EmailVerificationPendingOut,
     EmailVerificationResendIn,
@@ -171,6 +181,7 @@ def _deliver_verification_attempt(
     db: DbSession,
     settings: AppSettings,
     user: User,
+    return_id: str | None = None,
 ) -> None:
     # Commit the attempt before touching SMTP. A timeout or provider error must not
     # let a caller bypass the per-email cooldown with unlimited retries. Rotating
@@ -178,7 +189,7 @@ def _deliver_verification_attempt(
     user.email_verification_sent_at = utcnow()
     user.auth_generation += 1
     db.execute(delete(RefreshSession).where(RefreshSession.user_id == user.id))
-    token = create_email_verification_token(settings, user)
+    token = create_email_verification_token(settings, user, return_id)
     db.commit()
     base_url = settings.web_app_base_url.rstrip("/")
     verification_url = f"{base_url}/login#verificationToken={quote(token, safe='')}"
@@ -274,11 +285,57 @@ def register(
             settings.email_verification_resend_seconds,
         )
     ):
-        _deliver_verification_attempt(request, db, settings, user)
+        # Change the draft only when we replace its link, never during cooldown or after verification.
+        user.display_name = body.display_name
+        _deliver_verification_attempt(
+            request, db, settings, user, str(body.return_id) if body.return_id else None
+        )
     return EmailVerificationPendingOut(
         email=email,
         expires_in=settings.email_verification_minutes * 60,
         message=REGISTRATION_MESSAGE,
+    )
+
+
+def _email_link_user(
+    db: DbSession, settings: AppSettings, token: str, *, registration: bool, lock: bool = True
+) -> tuple[User, str | None]:
+    return_id: str | None = None
+    detail = (
+        "invalid or expired verification token" if registration else "invalid or expired password reset token"
+    )
+    try:
+        if registration:
+            user_id, email, generation, return_id = decode_email_verification_token(settings, token)
+        else:
+            user_id, email, generation = decode_password_reset_token(settings, token)
+    except TokenError as exc:
+        raise HTTPException(status_code=400, detail=detail) from exc
+    query = select(User).where(User.id == user_id)
+    user = db.scalar(query.with_for_update() if lock else query)
+    if user is None or not user.is_active or user.email != email or user.auth_generation != generation:
+        raise HTTPException(status_code=400, detail=detail)
+    if registration and user.email_verified_at is not None:
+        raise HTTPException(status_code=409, detail="email is already verified")
+    if not registration and (user.email_verified_at is None or user.password_hash is None):
+        raise HTTPException(status_code=400, detail=detail)
+    return user, return_id
+
+
+@router.post("/email-link", response_model=EmailLinkPreview)
+def preview_email_link(
+    body: EmailLinkIn, db: DbSession, settings: AppSettings, response: Response
+) -> EmailLinkPreview:
+    _require_local_account_authentication(settings)
+    response.headers["Cache-Control"] = "no-store"
+    registration = body.kind == "registration"
+    user, return_id = _email_link_user(db, settings, body.token, registration=registration, lock=False)
+    local, domain = user.email.rsplit("@", 1)
+    return EmailLinkPreview(
+        return_id=uuid.UUID(return_id) if return_id else None,
+        user_id=user.id,
+        masked_email=f"{local[:1]}***@{domain}",
+        display_name=user.display_name if registration else None,
     )
 
 
@@ -289,23 +346,9 @@ def verify_email(
     settings: AppSettings,
 ) -> TokenPairOut:
     _require_local_account_authentication(settings)
-    try:
-        user_id, token_email, token_generation = decode_email_verification_token(
-            settings,
-            body.token,
-        )
-    except TokenError as exc:
-        raise HTTPException(status_code=400, detail="invalid or expired verification token") from exc
-    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
-    if (
-        user is None
-        or not user.is_active
-        or user.email != token_email
-        or user.auth_generation != token_generation
-    ):
-        raise HTTPException(status_code=400, detail="invalid or expired verification token")
-    if user.email_verified_at is not None:
-        raise HTTPException(status_code=409, detail="email is already verified")
+    user, _ = _email_link_user(db, settings, body.token, registration=True)
+    if body.display_name is not None:
+        user.display_name = body.display_name
     # Always replace a legacy pre-verification credential. Mailbox ownership, not
     # whoever first submitted the address, chooses the account password.
     user.password_hash = hash_password(body.password)
@@ -342,7 +385,9 @@ def resend_verification(
         settings.email_verification_resend_seconds,
     ):
         return MessageOut(message=RESEND_MESSAGE)
-    _deliver_verification_attempt(request, db, settings, user)
+    _deliver_verification_attempt(
+        request, db, settings, user, str(body.return_id) if body.return_id else None
+    )
     return MessageOut(message=RESEND_MESSAGE)
 
 
@@ -384,20 +429,7 @@ def reset_password(
     settings: AppSettings,
 ) -> MessageOut:
     _require_local_account_authentication(settings)
-    try:
-        user_id, token_email, token_generation = decode_password_reset_token(settings, body.token)
-    except TokenError as exc:
-        raise HTTPException(status_code=400, detail="invalid or expired password reset token") from exc
-    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
-    if (
-        user is None
-        or not user.is_active
-        or user.email_verified_at is None
-        or user.password_hash is None
-        or user.email != token_email
-        or user.auth_generation != token_generation
-    ):
-        raise HTTPException(status_code=400, detail="invalid or expired password reset token")
+    user, _ = _email_link_user(db, settings, body.token, registration=False)
     user.password_hash = hash_password(body.password)
     user.password_reset_sent_at = None
     user.auth_generation += 1
@@ -489,6 +521,28 @@ def google_login(body: GoogleLoginIn, request: Request, db: DbSession, settings:
     return _token_response(db, settings, user)
 
 
+def _trusted_profile(request: Request, remote_user: str) -> tuple[str, str]:
+    remote_email = request.headers.get("Remote-Email", "").strip()
+    if not remote_email:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=SSO_IDENTITY_INVALID)
+    try:
+        email = normalize_email(str(EMAIL_ADAPTER.validate_python(remote_email)))
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=SSO_IDENTITY_INVALID,
+        ) from exc
+    remote_name = request.headers.get("Remote-Name", "").strip()
+    display_name = (
+        remote_name
+        if remote_name
+        and len(remote_name) <= 120
+        and not any(ord(character) < 32 or ord(character) == 127 for character in remote_name)
+        else remote_user[:120]
+    )
+    return email, display_name
+
+
 @router.post(
     "/sso",
     response_model=TokenPairOut,
@@ -509,24 +563,7 @@ def sso_login(request: Request, db: DbSession, settings: AppSettings) -> TokenPa
 
     remote_user = trusted_sso_subject(request, settings)
     assert remote_user is not None
-    remote_email = request.headers.get("Remote-Email", "").strip()
-    if not remote_email:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=SSO_IDENTITY_INVALID)
-    try:
-        email = normalize_email(str(EMAIL_ADAPTER.validate_python(remote_email)))
-    except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=SSO_IDENTITY_INVALID,
-        ) from exc
-    remote_name = request.headers.get("Remote-Name", "").strip()
-    display_name = (
-        remote_name
-        if remote_name
-        and len(remote_name) <= 120
-        and not any(ord(character) < 32 or ord(character) == 127 for character in remote_name)
-        else remote_user[:120]
-    )
+    email, display_name = _trusted_profile(request, remote_user)
 
     subject_user = db.scalar(select(User).where(User.sso_subject == remote_user).with_for_update())
     email_user = db.scalar(select(User).where(User.email == email).with_for_update())
@@ -644,7 +681,24 @@ def logout(
 
 
 @users_router.get("/me", response_model=UserOut)
-def me(user: CurrentUser) -> UserOut:
+def me(request: Request, user: CurrentUser, settings: AppSettings, db: DbSession) -> UserOut:
+    # CurrentUser has already checked the edge secret, grant and stable subject.
+    # Reuse this session instead of minting a fresh token to update display fields.
+    if settings.sso_enabled and user.sso_subject and request.headers.get("Remote-Email"):
+        email, name = _trusted_profile(request, user.sso_subject)
+        if not request.headers.get("Remote-Name", "").strip():
+            name = user.display_name
+        if (user.email, user.display_name) != (email, name):
+            if db.scalar(select(User.id).where(User.email == email, User.id != user.id)):
+                raise HTTPException(status_code=409, detail=SSO_IDENTITY_CONFLICT)
+            user.email = email
+            user.display_name = name
+            try:
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise HTTPException(status_code=409, detail=SSO_IDENTITY_CONFLICT) from exc
+            db.refresh(user)
     return user_out(user)
 
 
@@ -688,6 +742,143 @@ def request_account_delete_challenge(
     return MessageOut(message=ACCOUNT_DELETE_MESSAGE)
 
 
+def _review_digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _deletion_scope(db: DbSession, user_id: str, *, lock: bool = False) -> tuple[list[DeletionGroup], str]:
+    visible = db.execute(
+        select(Group.id, Group.name, GroupMember.role)
+        .join(GroupMember, GroupMember.group_id == Group.id)
+        .where(GroupMember.user_id == user_id)
+        .order_by(Group.id)
+    ).all()
+    owned = [group_id for group_id, _, role in visible if role == "owner"]
+    members_query = (
+        select(GroupMember.group_id, GroupMember.user_id)
+        .where(GroupMember.group_id.in_(owned))
+        .order_by(GroupMember.group_id, GroupMember.user_id)
+    )
+    if lock:
+        members_query = members_query.with_for_update()
+    membership = db.execute(members_query).all()
+    projects = db.execute(
+        select(Project.group_id, Project.id).where(Project.group_id.in_(owned)).order_by(Project.id)
+    ).all()
+    scores = db.execute(
+        select(Project.group_id, Score.id)
+        .join(RepertoireItem, RepertoireItem.project_id == Project.id)
+        .join(Score, Score.repertoire_id == RepertoireItem.id)
+        .where(Project.group_id.in_(owned))
+        .order_by(Score.id)
+    ).all()
+
+    def by_group(rows: list[tuple[str, str]]) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {}
+        for group_id, resource_id in rows:
+            result.setdefault(group_id, []).append(resource_id)
+        return result
+
+    member_ids = by_group([(str(group), str(member)) for group, member in membership])
+    project_ids = by_group([(str(group), str(project)) for group, project in projects])
+    score_ids = by_group([(str(group), str(score)) for group, score in scores])
+    joined = [group_id for group_id, _, role in visible if role != "owner"]
+    notes: dict[tuple[str, str], int] = {}
+    log_counts: dict[str, int] = {}
+    task_counts: dict[str, int] = {}
+    if joined:
+        # Report only this member's contributions. A task by anyone can be
+        # detached from a departing author's log, but is never counted twice.
+        for group_id, scope_name, count in db.execute(
+            select(Project.group_id, Annotation.scope, func.count(Annotation.id))
+            .join(RepertoireItem, RepertoireItem.project_id == Project.id)
+            .join(Score, Score.repertoire_id == RepertoireItem.id)
+            .join(Annotation, Annotation.score_id == Score.id)
+            .where(Project.group_id.in_(joined), Annotation.author_id == user_id)
+            .group_by(Project.group_id, Annotation.scope)
+        ):
+            notes[group_id, scope_name] = count
+        for group_id, logs, tasks in db.execute(
+            select(Project.group_id, func.count(PracticeLog.id.distinct()), func.count(Todo.id))
+            .join(RepertoireItem, RepertoireItem.project_id == Project.id)
+            .join(PracticeLog, PracticeLog.repertoire_id == RepertoireItem.id)
+            .outerjoin(Todo, Todo.practice_log_id == PracticeLog.id)
+            .where(Project.group_id.in_(joined), PracticeLog.author_id == user_id)
+            .group_by(Project.group_id)
+        ):
+            log_counts[group_id] = logs
+            task_counts[group_id] = tasks
+    result = [
+        DeletionGroup(
+            group_id=group_id,
+            name=name,
+            owned=role == "owner",
+            members=len(member_ids.get(group_id, [])),
+            projects=len(project_ids.get(group_id, [])),
+            scores=len(score_ids.get(group_id, [])),
+            private_annotations=notes.get((group_id, "private"), 0),
+            shared_annotations=notes.get((group_id, "project"), 0),
+            practice_logs=log_counts.get(group_id, 0),
+            detached_todos=task_counts.get(group_id, 0),
+        )
+        for group_id, name, role in visible
+    ]
+    scope = _review_digest(
+        json.dumps([[g.model_dump() for g in result], member_ids, project_ids, score_ids], sort_keys=True)
+    )
+    return result, scope
+
+
+def _reserve_deletion_write(db: DbSession, account: User) -> None:
+    # SQLite ignores FOR UPDATE. Reserve the writer before trusting a receipt or
+    # its state, then discard any account fields read before the reservation.
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(update(User).where(User.id == account.id).values(updated_at=User.updated_at))
+        db.refresh(account)
+
+
+@users_router.post("/me/deletion-review", response_model=DeletionReview)
+def review_deletion(
+    db: DbSession, settings: AppSettings, user: CurrentUser, response: Response
+) -> DeletionReview:
+    _require_local_account_authentication(settings)
+    response.headers["Cache-Control"] = "no-store"
+    account = db.scalar(
+        select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
+    )
+    if account is not None:
+        _reserve_deletion_write(db, account)
+    if account is None or not account.is_active:
+        raise HTTPException(status_code=401, detail="session expired")
+    groups, scope = _deletion_scope(db, account.id)
+    receipt = secrets.token_hex(32)
+    account.deletion_review_hash = _review_digest(receipt)
+    account.deletion_scope = scope
+    db.commit()
+    return DeletionReview(review_id=receipt, groups=groups)
+
+
+@users_router.post("/deletion-resolution", response_model=DeletionResolution)
+def resolve_deletion(
+    body: DeletionResolutionIn, db: DbSession, settings: AppSettings, response: Response
+) -> DeletionResolution:
+    # A committed deletion invalidates every bearer. This opaque receipt can only
+    # report its outcome or cancel its pending review; it can never delete a user.
+    _require_local_account_authentication(settings)
+    response.headers["Cache-Control"] = "no-store"
+    digest = _review_digest(body.review_id)
+    account = db.scalar(select(User).where(User.deletion_review_hash == digest).with_for_update())
+    if account is not None:
+        _reserve_deletion_write(db, account)
+    if account is None or account.deletion_review_hash != digest:
+        return DeletionResolution(state="unknown")
+    if account.deletion_scope == "deleted":
+        return DeletionResolution(state="deleted")
+    account.deletion_scope = "cancelled"
+    db.commit()
+    return DeletionResolution(state="cancelled")
+
+
 @users_router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
 def delete_me(
     body: UserDeleteIn,
@@ -697,7 +888,9 @@ def delete_me(
     user: CurrentUser,
 ) -> Response:
     _require_local_account_authentication(settings)
-    account = db.scalar(select(User).where(User.id == user.id).with_for_update())
+    account = db.scalar(
+        select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
+    )
     if account is None or not account.is_active:
         raise HTTPException(status_code=401, detail="inactive or missing user")
     if normalize_email(str(body.email)) != account.email:
@@ -742,7 +935,30 @@ def delete_me(
         else:
             raise HTTPException(status_code=400, detail="account reauthentication is required")
 
+    # Avoid holding SQLite's writer while waiting on password / Google verification.
+    # The proof is invalid if the account changed while that work was in progress.
+    verified = (account.auth_generation, account.email, account.password_hash, account.google_subject)
+    _reserve_deletion_write(db, account)
+    if not account.is_active or verified != (
+        account.auth_generation,
+        account.email,
+        account.password_hash,
+        account.google_subject,
+    ):
+        raise HTTPException(status_code=401, detail="account changed during verification")
+
     owned_groups, owned_scores = _lock_owned_groups_and_scores(db, account.id)
+    if body.review_id is not None:
+        _, scope = _deletion_scope(db, account.id, lock=True)
+        if account.deletion_review_hash != _review_digest(body.review_id) or account.deletion_scope != scope:
+            raise HTTPException(
+                status_code=409, detail="deletion review changed; check affected groups again"
+            )
+        account.deletion_scope = "deleted"
+    else:
+        # Legacy clients did not create a receipt. Do not confirm an unrelated review.
+        account.deletion_review_hash = None
+        account.deletion_scope = None
     enqueue_score_cleanup(
         db,
         owned_scores,
@@ -753,7 +969,14 @@ def delete_me(
     for group in owned_groups:
         db.delete(group)
     db.execute(delete(GroupMember).where(GroupMember.user_id == account.id))
-    db.execute(delete(Annotation).where(Annotation.author_id == account.id))
+    # Only private notes belong to the departing user. Shared directions
+    # keep the anonymized author, like other contributions to surviving groups.
+    db.execute(delete(Annotation).where(Annotation.author_id == account.id, Annotation.scope != "project"))
+    # Lock parents before detaching tasks so concurrent FK inserts cannot slip
+    # between the update and the cascading delete on PostgreSQL.
+    log_ids = select(PracticeLog.id).where(PracticeLog.author_id == account.id)
+    db.execute(log_ids.order_by(PracticeLog.id).with_for_update()).all()
+    db.execute(update(Todo).where(Todo.practice_log_id.in_(log_ids)).values(practice_log_id=None))
     db.execute(delete(PracticeLog).where(PracticeLog.author_id == account.id))
     db.execute(delete(DeviceCalibration).where(DeviceCalibration.user_id == account.id))
     db.execute(delete(RefreshSession).where(RefreshSession.user_id == account.id))

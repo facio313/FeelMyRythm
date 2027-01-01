@@ -370,6 +370,34 @@ def test_pre_alembic_production_schema_is_migrated_without_losing_rows(
         _drop_temporary_database(database_url, database_name)
 
 
+def test_postgresql_assignment_edit_and_removal_share_lock_order(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect import unwrap
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    from .conftest import FakeGoogleVerifier, FakeMailSender, ensemble
+    from .test_workspace_groups import _race_assignment_and_removal, _recheck_pending_todo_edit
+
+    url = os.environ.get("FMR_POSTGRES_TEST_URL")
+    if not url:
+        pytest.skip("FMR_POSTGRES_TEST_URL is not configured")
+    isolated, name = _create_legacy_database(url)
+    try:
+        local = settings.model_copy(update={"database_url": isolated, "auto_create_schema": True})
+        with TestClient(
+            create_app(local, google_verifier=FakeGoogleVerifier(), mail_sender=FakeMailSender())
+        ) as client:
+            group = unwrap(ensemble)(client)
+            _race_assignment_and_removal(client, group, monkeypatch)
+            _recheck_pending_todo_edit(client, group, monkeypatch)
+    finally:
+        _drop_temporary_database(url, name)
+
+
 def test_postgresql_workers_claim_disjoint_outbox_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -461,7 +489,9 @@ def test_file_source_expansion_preserves_old_omr_and_refuses_a_lossy_downgrade(
         cfg.set_main_option("script_location", str(server_root / "alembic"))
         monkeypatch.setenv("FMR_ENVIRONMENT", "test")
         monkeypatch.setenv("FMR_DATABASE_URL", isolated)
-        command.upgrade(cfg, "c1389aec54d7")
+        # Create the authenticated parent records with the schema the live app expects.
+        # Only the legacy accompaniment is created against the historical schema.
+        command.upgrade(cfg, "head")
         local = settings.model_copy(update={"database_url": isolated, "auto_create_schema": False})
         with TestClient(create_app(local, mail_sender=FakeMailSender())) as client:
             group = ensemble.__wrapped__(client)
@@ -469,6 +499,7 @@ def test_file_source_expansion_preserves_old_omr_and_refuses_a_lossy_downgrade(
             score = _uploaded_score(client, group)["id"]
             path = f"/api/scores/{score}/accompaniment"
             raw = gzip.compress(XML.encode())
+            command.downgrade(cfg, "c1389aec54d7")
             with client.app.state.database.session_factory() as db:
                 db.add(
                     ScoreAccompaniment(
@@ -506,4 +537,242 @@ def test_file_source_expansion_preserves_old_omr_and_refuses_a_lossy_downgrade(
             with client.app.state.database.session_factory() as db:
                 assert db.get_one(ScoreAccompaniment, score).draft_xml == raw
     finally:
+        _drop_temporary_database(database_url, database_name)
+
+
+def test_legacy_validation_preserves_unrecognized_inputs_and_shared_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from scripts.prepare_legacy_files import prepare
+
+    url = os.environ.get("FMR_POSTGRES_TEST_URL")
+    if not url:
+        pytest.skip("FMR_POSTGRES_TEST_URL is not configured")
+    database, name = _create_legacy_database(url)
+    engine = create_engine(database)
+    try:
+        _seed_pre_alembic_schema(database)
+        server = Path(__file__).resolve().parents[1]
+        monkeypatch.chdir(server)
+        monkeypatch.setenv("FMR_ENVIRONMENT", "test")
+        monkeypatch.setenv("FMR_DATABASE_URL", database)
+        cfg = Config(str(server / "alembic.ini"))
+        with engine.begin() as db:
+            db.exec_driver_sql("ALTER TABLE users ADD COLUMN extra TEXT DEFAULT 'preserved'")
+            db.exec_driver_sql("ALTER TABLE groups RENAME COLUMN name TO label")
+            db.exec_driver_sql("ALTER TABLE projects ALTER COLUMN name TYPE VARCHAR(200)")
+        with pytest.raises(RuntimeError, match="Unsupported pre-Alembic") as error:
+            command.upgrade(cfg, "head")
+        assert all(
+            part in str(error.value)
+            for part in ["unexpected extra", "missing name", "type or nullability of name"]
+        )
+        with engine.begin() as db:
+            assert db.scalar(text("SELECT extra FROM users")) == "preserved"
+            assert "fmr_legacy" not in inspect(db).get_schema_names()
+            db.exec_driver_sql("ALTER TABLE users DROP COLUMN extra")
+            db.exec_driver_sql("ALTER TABLE groups RENAME COLUMN label TO name")
+            db.exec_driver_sql("ALTER TABLE projects ALTER COLUMN name TYPE VARCHAR(128)")
+            db.exec_driver_sql("UPDATE repertoire_items SET title=repeat('곡',255)")
+            db.exec_driver_sql("UPDATE scores SET content_type=repeat('m',128)")
+            db.exec_driver_sql("""INSERT INTO scores SELECT 'duplicate',repertoire_id,kind,instrument,filename,
+                                stored_name, content_type,measure_map,measure_number_offset FROM scores""")
+            for uid in ("left", "right"):
+                db.execute(
+                    text("INSERT INTO users VALUES (:id,:mail,'disabled','Duplicate',CURRENT_TIMESTAMP)"),
+                    {"id": uid, "mail": uid + "@example.test"},
+                )
+                db.execute(text("INSERT INTO group_members SELECT id,:id,'member' FROM groups"), {"id": uid})
+            for uid, label in [("ambiguous", "Duplicate"), ("missing", "Former member"), ("empty", " ")]:
+                db.execute(
+                    text("INSERT INTO todos SELECT :id,id,'Old task',:label,false FROM repertoire_items"),
+                    {"id": uid, "label": label},
+                )
+
+        with pytest.raises(RuntimeError, match="share 1 object key"):
+            command.upgrade(cfg, "head")
+        uploads = tmp_path / "restore"
+        uploads.mkdir()
+        original = uploads / "stored-legacy.pdf"
+        original.write_bytes(b"unchanged")
+        with engine.begin() as db:
+            assert prepare(db, uploads) == 1
+            assert list(uploads.iterdir()) == [original]
+        with pytest.raises(RuntimeError, match="injected"):
+            with engine.begin() as db:
+                assert prepare(db, uploads, apply=True) == 1
+                raise RuntimeError("injected interruption before commit")
+        with engine.begin() as db:
+            assert db.scalar(text("SELECT count(DISTINCT stored_name) FROM scores")) == 1
+            assert prepare(db, uploads, apply=True) == 1
+            assert prepare(db, uploads, apply=True) == 0
+        command.upgrade(cfg, "head")
+        with engine.begin() as db:
+            assert db.scalar(text("SELECT title FROM repertoire_items")) == "곡" * 255
+            assert db.scalar(text("SELECT content_type FROM scores LIMIT 1")) == "m" * 128
+            todos = {
+                key: (aid, old)
+                for key, aid, old in db.execute(text("SELECT id,assignee_id,legacy_assignee FROM todos"))
+            }
+            assert todos == {
+                "o" * 32: ("u" * 32, None),
+                "ambiguous": (None, "Duplicate"),
+                "missing": (None, "Former member"),
+                "empty": (None, None),
+            }
+            keys = list(db.scalars(text("SELECT storage_key FROM scores ORDER BY id")))
+            assert len(set(keys)) == 2
+            assert all((uploads / key).read_bytes() == b"unchanged" for key in keys)
+            assert not (uploads / keys[0]).samefile(uploads / keys[1])
+            (uploads / keys[0]).unlink()
+            assert (uploads / keys[1]).read_bytes() == b"unchanged"
+    finally:
+        engine.dispose()
+        _drop_temporary_database(url, name)
+
+
+def test_postgres_migration_waits_for_interrupted_owner_and_two_starters_converge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+    import time
+
+    url = os.environ.get("FMR_POSTGRES_TEST_URL")
+    if not url:
+        pytest.skip("FMR_POSTGRES_TEST_URL is not configured")
+    database, name = _create_legacy_database(url)
+    engine = create_engine(database)
+    processes = []
+    try:
+        server = Path(__file__).resolve().parents[1]
+        monkeypatch.setenv("FMR_DATABASE_URL", database)
+        monkeypatch.setenv("FMR_ENVIRONMENT", "test")
+        with engine.connect() as held:
+            held.execute(text("SELECT pg_advisory_xact_lock(1179472466, 581)"))
+            held.execute(text("CREATE TABLE interrupted (id integer)"))
+            for _ in range(2):
+                processes.append(
+                    subprocess.Popen([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=server)
+                )
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                waiting = held.scalar(
+                    text("""SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+                    AND NOT granted AND classid=1179472466 AND objid=581
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())""")
+                )
+                if waiting == 2:
+                    break
+                assert all(proc.poll() is None for proc in processes)
+                time.sleep(0.05)
+            assert waiting == 2
+            held.rollback()
+        assert [proc.wait(timeout=45) for proc in processes] == [0, 0]
+        with engine.begin() as db:
+            assert not inspect(db).has_table("interrupted")
+            assert set(Base.metadata.tables) <= set(inspect(db).get_table_names())
+            assert db.scalar(text("SELECT count(*) FROM alembic_version")) == 1
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+        engine.dispose()
+        _drop_temporary_database(url, name)
+
+
+def test_postgresql_backfill_releases_schema_lock_and_resumes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import migration_backfill
+
+    database_url = os.environ.get("FMR_POSTGRES_TEST_URL")
+    if not database_url:
+        pytest.skip("FMR_POSTGRES_TEST_URL is not configured")
+    isolated, database_name = _create_legacy_database(database_url)
+    engine = create_engine(isolated)
+    try:
+        _seed_pre_alembic_schema(isolated)
+        server = Path(__file__).resolve().parents[1]
+        monkeypatch.chdir(server)
+        monkeypatch.setenv("FMR_DATABASE_URL", isolated)
+        monkeypatch.setenv("FMR_ENVIRONMENT", "test")
+        cfg = Config(str(server / "alembic.ini"))
+        command.upgrade(cfg, "e0a6b3df4281")
+        packed = gzip.compress(
+            b'<score-partwise><part-list><score-part id="P1"><part-name>Cello</part-name></score-part></part-list></score-partwise>'
+        )
+        count = migration_backfill.CHUNK * 8 + 3
+        with engine.begin() as db:
+            db.execute(
+                text(
+                    "INSERT INTO practice_accompaniment_sources SELECT 'original', id, 'saved', :packed FROM scores"
+                ),
+                {"packed": packed},
+            )
+            db.execute(
+                text("""
+                INSERT INTO shared_practice_versions
+                (id,score_id,name,tempo_map_revision,start_measure,with_count_in,selected_part_ids,
+                  approved_job_id,source_id,created_at)
+                SELECT lpad(ordinal::text,8,'0'), scores.id,'Before',3,1,false,
+                    CAST('["P1","P9"]' AS json),'saved','original',now()
+                FROM scores CROSS JOIN generate_series(1,:amount) ordinal
+            """),
+                {"amount": count},
+            )
+        original = migration_backfill.pinned_part_names
+        probes = []
+
+        def inspect_old_client(job_id: str, raw: bytes) -> dict[str, str]:
+            with engine.begin() as db:
+                db.execute(text("SET LOCAL lock_timeout='1s'"))
+                assert (
+                    db.scalar(text("SELECT count(*) FROM shared_practice_versions WHERE name='Before'"))
+                    == count
+                )
+                assert (
+                    db.scalar(text("SELECT source_id FROM shared_practice_versions WHERE id='00000001'"))
+                    == "original"
+                )
+                probes.append(
+                    db.scalar(
+                        text(
+                            "SELECT count(*) FROM shared_practice_versions WHERE selected_part_names->>'P1'='Cello'"
+                        )
+                    )
+                )
+            if len(probes) == 2:
+                raise RuntimeError("injected interruption after one chunk")
+            return original(job_id, raw)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(migration_backfill, "pinned_part_names", inspect_old_client)
+            with pytest.raises(RuntimeError, match="injected interruption"):
+                command.upgrade(cfg, "head")
+        assert probes == [0, migration_backfill.CHUNK]
+        command.upgrade(cfg, "head")
+        with engine.begin() as db:
+            assert not inspect(db).has_table("fmr_part_name_backfill")
+            assert (
+                db.scalar(
+                    text(
+                        "SELECT count(*) FROM shared_practice_versions WHERE selected_part_names->>'P1'='Cello'"
+                    )
+                )
+                == count
+            )
+            assert (
+                db.scalar(
+                    text(
+                        "SELECT count(*) FROM shared_practice_versions WHERE selected_part_names->>'P9' IS NOT NULL"
+                    )
+                )
+                == 0
+            )
+            assert db.scalar(text("SELECT music_xml FROM practice_accompaniment_sources")) == packed
+    finally:
+        engine.dispose()
         _drop_temporary_database(database_url, database_name)

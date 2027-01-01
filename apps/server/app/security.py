@@ -221,18 +221,18 @@ def revoke_refresh_token(
             db.commit()
 
 
-def create_email_verification_token(settings: Settings, user: User) -> str:
+def create_email_verification_token(settings: Settings, user: User, return_id: str | None = None) -> str:
     return _jwt_encode(
         settings,
         subject=user.id,
         token_type="email_verification",
         expires_at=utcnow() + timedelta(minutes=settings.email_verification_minutes),
         jti=secrets.token_hex(24),
-        extra_claims={"email": user.email, "gen": user.auth_generation},
+        extra_claims={"email": user.email, "gen": user.auth_generation, "return_id": return_id},
     )
 
 
-def decode_email_verification_token(settings: Settings, token: str) -> tuple[str, str, int]:
+def decode_email_verification_token(settings: Settings, token: str) -> tuple[str, str, int, str | None]:
     payload = decode_token(settings, token, "email_verification")
     subject = payload.get("sub")
     email = payload.get("email")
@@ -244,7 +244,8 @@ def decode_email_verification_token(settings: Settings, token: str) -> tuple[str
         or isinstance(generation, bool)
     ):
         raise TokenError("verification token is missing identity claims")
-    return subject, normalize_email(email), generation
+    return_id = payload.get("return_id")
+    return subject, normalize_email(email), generation, return_id if isinstance(return_id, str) else None
 
 
 def create_password_reset_token(settings: Settings, user: User) -> str:

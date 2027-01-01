@@ -15,51 +15,16 @@
 #include <time.h>
 #include <vector>
 
+#include "click-mixer.hpp"
+
 namespace {
 
-struct ClickEvent {
-    double atTimeSec;
-    int kind;
-};
+using fmr::ClickEvent;
 
 double monotonicSeconds() {
     timespec value{};
     clock_gettime(CLOCK_MONOTONIC, &value);
     return static_cast<double>(value.tv_sec) + static_cast<double>(value.tv_nsec) / 1'000'000'000.0;
-}
-
-double durationFor(int kind) {
-    switch (kind) {
-        case 0: return 0.055;
-        case 1: return 0.045;
-        case 2: return 0.028;
-        default: return 0.060;
-    }
-}
-
-float clickSample(int kind, double time) {
-    constexpr double pi = 3.14159265358979323846;
-    double frequency;
-    double overtoneRatio;
-    double gain;
-    double decay;
-    switch (kind) {
-        case 0:
-            frequency = 1760.0; overtoneRatio = 2.1; gain = 0.95; decay = 78.0; break;
-        case 1:
-            frequency = 1180.0; overtoneRatio = 2.4; gain = 0.72; decay = 78.0; break;
-        case 2:
-            frequency = 760.0; overtoneRatio = 1.7; gain = 0.46; decay = 115.0; break;
-        default:
-            frequency = 2240.0; overtoneRatio = 1.45; gain = 0.82; decay = 78.0; break;
-    }
-    const double attack = std::min(1.0, time / 0.0008);
-    const double envelope = attack * std::exp(-time * decay);
-    const double primary = std::sin(2.0 * pi * frequency * time);
-    const double overtone = std::sin(2.0 * pi * frequency * overtoneRatio * time + 0.35);
-    const double noiseSeed = std::sin((std::floor(time * 48'000.0) + 1.0) * 12.9898) * 43'758.5453;
-    const double noise = ((noiseSeed - std::floor(noiseSeed)) * 2.0 - 1.0) * std::exp(-time * 260.0);
-    return static_cast<float>(gain * envelope * (0.68 * primary + 0.24 * overtone + 0.08 * noise));
 }
 
 class NativeEngine final : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
@@ -106,8 +71,10 @@ public:
         );
         framesRendered_.store(0, std::memory_order_release);
         fallbackPresentationStart_.store(0, std::memory_order_release);
+        activeStream_.store(stream_.get(), std::memory_order_release);
         result = stream_->requestStart();
         if (result != oboe::Result::OK) {
+            activeStream_.store(nullptr, std::memory_order_release);
             stream_->close();
             stream_.reset();
             throw std::runtime_error("Oboe output stream could not start");
@@ -115,14 +82,22 @@ public:
         return {monotonicSeconds(), outputLatencySec_.load(std::memory_order_acquire)};
     }
 
-    double schedule(const std::vector<ClickEvent>& incoming) {
+    double schedule(const std::vector<ClickEvent>& incoming, double replaceFrom) {
         std::lock_guard<std::mutex> lock(eventsMutex_);
         auto current = std::atomic_load_explicit(&events_, std::memory_order_acquire);
         auto next = std::make_shared<std::vector<ClickEvent>>(current ? *current : std::vector<ClickEvent>{});
+        if (std::isfinite(replaceFrom)) {
+            const auto cut = std::lower_bound(next->begin(), next->end(), replaceFrom - 0.000'001,
+                [](const ClickEvent& event, double cutoff) { return event.atTimeSec < cutoff; });
+            next->erase(cut, next->end());
+        }
         next->insert(next->end(), incoming.begin(), incoming.end());
-        std::stable_sort(next->begin(), next->end(), [](const ClickEvent& left, const ClickEvent& right) {
+        const auto byTime = [](const ClickEvent& left, const ClickEvent& right) {
             return left.atTimeSec < right.atTimeSec;
-        });
+        };
+        if (!std::is_sorted(next->begin(), next->end(), byTime)) {
+            std::stable_sort(next->begin(), next->end(), byTime);
+        }
         const double end = lastTime(*next);
         std::atomic_store_explicit(
             &events_,
@@ -155,6 +130,7 @@ public:
 
     void stop() {
         std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+        activeStream_.store(nullptr, std::memory_order_release);
         {
             std::lock_guard<std::mutex> eventsLock(eventsMutex_);
             std::atomic_store_explicit(
@@ -164,8 +140,11 @@ public:
             );
         }
         if (stream_) {
-            stream_->requestStop();
-            stream_->close();
+            // An Oboe error callback may have already closed and invalidated the stream.
+            if (stream_->getState() != oboe::StreamState::Closed) {
+                stream_->requestStop();
+                stream_->close();
+            }
             stream_.reset();
         }
     }
@@ -189,35 +168,23 @@ public:
         }
         const double presentationStart = streamClockStart
             + static_cast<double>(firstFrame) / static_cast<double>(sampleRate_);
-        const double presentationEnd = presentationStart
-            + static_cast<double>(numFrames) / static_cast<double>(sampleRate_);
-        auto snapshot = std::atomic_load_explicit(&events_, std::memory_order_acquire);
-        if (!snapshot || snapshot->empty()) return oboe::DataCallbackResult::Continue;
-
-        const auto first = std::lower_bound(
-            snapshot->begin(),
-            snapshot->end(),
-            presentationStart - 0.061,
-            [](const ClickEvent& event, double time) { return event.atTimeSec < time; }
-        );
-        const float volume = volume_.load(std::memory_order_acquire);
-        for (auto event = first; event != snapshot->end() && event->atTimeSec < presentationEnd; ++event) {
-            const double duration = durationFor(event->kind);
-            for (int32_t frame = 0; frame < numFrames; ++frame) {
-                const double eventTime = presentationStart
-                    + static_cast<double>(frame) / static_cast<double>(sampleRate_)
-                    - event->atTimeSec;
-                if (eventTime < 0 || eventTime >= duration) continue;
-                const float sample = volume * clickSample(event->kind, eventTime);
-                for (int32_t channel = 0; channel < channels; ++channel) {
-                    output[frame * channels + channel] += sample;
-                }
-            }
+        const auto snapshot = std::atomic_load_explicit(&events_, std::memory_order_acquire);
+        if (snapshot && !snapshot->empty()) {
+            fmr::mixClicks(*snapshot, output, numFrames, channels, sampleRate_, presentationStart,
+                           volume_.load(std::memory_order_acquire));
         }
         return oboe::DataCallbackResult::Continue;
     }
 
-    void onErrorAfterClose(oboe::AudioStream*, oboe::Result) override {}
+    void onErrorAfterClose(oboe::AudioStream* closed, oboe::Result) override {
+        // Never call JNI or acquire the lifecycle lock on an Oboe callback thread.
+        // A delayed callback from a replaced stream cannot stop the new owner.
+        activeStream_.compare_exchange_strong(closed, nullptr, std::memory_order_acq_rel);
+    }
+
+    bool streamFailed() const {
+        return activeStream_.load(std::memory_order_acquire) == nullptr;
+    }
 
 private:
     static double lastTime(const std::vector<ClickEvent>& events) {
@@ -227,6 +194,7 @@ private:
     std::mutex lifecycleMutex_;
     std::mutex eventsMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
+    std::atomic<oboe::AudioStream*> activeStream_{nullptr};
     std::shared_ptr<const std::vector<ClickEvent>> events_ =
         std::make_shared<const std::vector<ClickEvent>>();
     std::atomic<float> volume_{0.8F};
@@ -244,6 +212,12 @@ void throwJava(JNIEnv* env, const char* message) {
 }
 
 }  // namespace
+
+// Bridge timestamps, stop deadlines and the first render must share one clock origin.
+extern "C" JNIEXPORT jdouble JNICALL
+Java_work_bonifacio_feelmyrythm_NativeAudioPlugin_nativeTime(JNIEnv*, jclass) {
+    return monotonicSeconds();
+}
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_work_bonifacio_feelmyrythm_NativeAudioPlugin_nativeStart(JNIEnv* env, jclass, jfloat volume) {
@@ -264,7 +238,8 @@ Java_work_bonifacio_feelmyrythm_NativeAudioPlugin_nativeSchedule(
     JNIEnv* env,
     jclass,
     jdoubleArray times,
-    jintArray kinds
+    jintArray kinds,
+    jdouble replaceFrom
 ) {
     const jsize count = env->GetArrayLength(times);
     if (env->GetArrayLength(kinds) != count) {
@@ -273,14 +248,21 @@ Java_work_bonifacio_feelmyrythm_NativeAudioPlugin_nativeSchedule(
     }
     std::vector<jdouble> timeValues(static_cast<size_t>(count));
     std::vector<jint> kindValues(static_cast<size_t>(count));
-    env->GetDoubleArrayRegion(times, 0, count, timeValues.data());
-    env->GetIntArrayRegion(kinds, 0, count, kindValues.data());
+    if (count > 0) {
+        env->GetDoubleArrayRegion(times, 0, count, timeValues.data());
+        env->GetIntArrayRegion(kinds, 0, count, kindValues.data());
+    }
     std::vector<ClickEvent> incoming;
     incoming.reserve(static_cast<size_t>(count));
     for (jsize index = 0; index < count; ++index) {
         incoming.push_back({timeValues[index], kindValues[index]});
     }
-    return engine.schedule(incoming);
+    return engine.schedule(incoming, replaceFrom);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_work_bonifacio_feelmyrythm_NativeAudioPlugin_nativeStreamFailed(JNIEnv*, jclass) {
+    return engine.streamFailed() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jdouble JNICALL

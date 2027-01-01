@@ -33,14 +33,78 @@ function revealScoreRegion(stage: HTMLElement, selector = '.measure-region--curr
   }
 }
 
+/** Pause only for reader movement that originated on this score. Some WebKit scrolls
+ * retarget wheel to the control under the pointer after the viewport has moved. */
+export function pauseOnManualScoreScroll(stage: HTMLElement, pause: () => void): () => void {
+  const viewport = stage.closest<HTMLElement>('.app-content') ?? stage;
+  const position = () => ({ top: viewport.scrollTop, left: stage.scrollLeft });
+  type Position = ReturnType<typeof position>;
+  const moved = (before: Position) =>
+    before.top !== viewport.scrollTop || before.left !== stage.scrollLeft;
+  let mouse: (Position & { x: number; y: number }) | undefined;
+  let touch: Position | undefined;
+  let gesture: (Position & { time: number }) | undefined;
+  const confirm = () => {
+    if (gesture && performance.now() - gesture.time < 400 && moved(gesture)) {
+      gesture = undefined;
+      pause();
+    }
+  };
+  const point = (event: MouseEvent) => {
+    mouse = event.composedPath().includes(stage)
+      ? { ...position(), x: event.clientX, y: event.clientY }
+      : undefined;
+  };
+  const wheel = (event: WheelEvent) => {
+    const origin =
+      mouse && mouse.x === event.clientX && mouse.y === event.clientY && moved(mouse)
+        ? mouse
+        : event.composedPath().includes(stage)
+          ? position()
+          : undefined;
+    gesture = origin && { ...origin, time: performance.now() };
+    confirm();
+  };
+  const start = () => {
+    touch = position();
+  };
+  const swipe = () => {
+    gesture = touch && { ...touch, time: performance.now() };
+    confirm();
+  };
+  const events = { passive: true, capture: true };
+  viewport.addEventListener('mousemove', point, events);
+  viewport.addEventListener('wheel', wheel, events);
+  viewport.addEventListener('scroll', confirm, events);
+  stage.addEventListener('touchstart', start, events);
+  stage.addEventListener('touchmove', swipe, events);
+  return () => {
+    viewport.removeEventListener('mousemove', point, true);
+    viewport.removeEventListener('wheel', wheel, true);
+    viewport.removeEventListener('scroll', confirm, true);
+    stage.removeEventListener('touchstart', start, true);
+    stage.removeEventListener('touchmove', swipe, true);
+  };
+}
+
 export function followScoreRegion(stage: HTMLElement, selector?: string): () => void {
   // PDF pages may have different sizes and finish rendering after the transport moves to them.
   const surface = stage.querySelector('.score-page-surface');
-  const observer = new ResizeObserver(() => revealScoreRegion(stage, selector));
-  if (surface) observer.observe(surface);
+  const observer =
+    typeof ResizeObserver === 'undefined'
+      ? undefined
+      : new ResizeObserver(() => revealScoreRegion(stage, selector));
+  if (surface) observer?.observe(surface);
+  const page = stage.closest('.score-page');
+  const toolbar = page?.querySelector('.score-toolbar');
+  const playback = page?.querySelector('.score-playback');
+  if (toolbar) observer?.observe(toolbar);
+  if (playback) observer?.observe(playback);
+  // Run before the first paint with the new highlight. Recheck after layout has settled.
+  revealScoreRegion(stage, selector);
   const frame = requestAnimationFrame(() => revealScoreRegion(stage, selector));
   return () => {
     cancelAnimationFrame(frame);
-    observer.disconnect();
+    observer?.disconnect();
   };
 }

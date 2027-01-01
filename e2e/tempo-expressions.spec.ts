@@ -6,6 +6,9 @@ for (const countIn of [false, true]) {
   test(`automatically resumes after a fermata and breath with reentry count-in ${countIn ? 'on' : 'off'}`, async ({
     page,
   }) => {
+    // File import and persistence precede a full, real-time performance.
+    // Bound each musical transition separately below, including the final stop.
+    test.setTimeout(60_000);
     await page.addInitScript(() => {
       localStorage.setItem('fmr.countInEnabled', 'false');
       localStorage.setItem('fmr.countInMeasures', '1');

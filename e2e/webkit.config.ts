@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 import baseConfig from '../playwright.config';
 
-// Opt-in engine coverage. Both viewport profiles run the installed desktop WebKit binary.
+// Opt-in engine coverage. Device profiles and the two-player test use desktop WebKit.
 export default defineConfig({
   ...baseConfig,
   testDir: '.',
@@ -11,6 +11,11 @@ export default defineConfig({
     : {}),
   workers: 1,
   projects: [
+    {
+      name: 'webkit-session-scores',
+      testMatch: ['**/session-score-follow.spec.ts'],
+      use: { browserName: 'webkit' },
+    },
     {
       name: 'webkit-phone',
       testMatch: [
@@ -26,8 +31,8 @@ export default defineConfig({
     },
     {
       name: 'webkit-tablet',
-      testMatch: '**/accompaniment.spec.ts',
-      grep: /at 75 percent/,
+      testMatch: ['**/accompaniment.spec.ts', '**/library-upgrade.spec.ts'],
+      grep: /at 75 percent|opens an existing musician’s score after an older tab releases the library upgrade|keeps a readable v2 score/,
       use: { ...devices['iPad Mini'], browserName: 'webkit' },
     },
   ],

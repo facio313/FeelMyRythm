@@ -32,6 +32,7 @@ const props: Props = {
   client,
   userId: 'leader-a',
   scoreId: 'score-a',
+  scoreName: '제1곡.pdf',
   canManage: true,
   draft,
   onRefresh: vi.fn(),
@@ -92,7 +93,7 @@ it('downloads the unchanged ZIP with authenticated GET, avoids concurrent reques
   expect(new Headers(init?.headers).get('accept')).toBe('application/zip');
   expect(new Headers(init?.headers).get('authorization')).toBe('Bearer test-access');
   await act(async () => finish?.(zipResponse()));
-  expect(downloads).toEqual([{ name: 'additional-movements.zip', url: 'blob:download' }]);
+  expect(downloads).toEqual([{ name: '제1곡-job-a-추가악장.zip', url: 'blob:download' }]);
   const blob = create.mock.calls[0]![0];
   expect(new Uint8Array(await blob.arrayBuffer())).toEqual(archive);
   fireEvent.click(screen.getByRole('button', { name: buttonName }));
@@ -139,6 +140,60 @@ it.each([
     !next.draft.hasAdditionalMovementFiles
   )
     expect(screen.queryByRole('button')).toBeNull();
+});
+
+it.each(['failed', 'succeeded'] as const)(
+  'requests only the retained archive after a %s job with no new notes',
+  async (status) => {
+    const http = vi.fn<typeof fetch>().mockResolvedValue(zipResponse());
+    vi.stubGlobal('fetch', http);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(
+      <OmrMovementDownload
+        {...props}
+        draft={{
+          ...draft,
+          id: 'no-new-notes',
+          status,
+          hasAdditionalMovementFiles: false,
+          retainedMovementJobId: 'previous',
+        }}
+      />,
+    );
+    expect(screen.getByText(/이전에 인식한 반주 후보/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: buttonName }));
+    await waitFor(() => expect(click).toHaveBeenCalledOnce());
+    expect(http.mock.calls[0]?.[0]).toMatch(/omr-drafts\/previous\/movement-files$/);
+  },
+);
+
+it('distinguishes different scores and reanalysis jobs with a common ID prefix in one folder', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async () => zipResponse()),
+  );
+  const files: string[] = [];
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    files.push(this.download);
+  });
+  const jobs = [
+    'abcdef01-0000-4000-8000-000000000001',
+    'abcdef01-0000-4000-8000-000000000002',
+    'abcdef01-0000-4000-8000-000000000003',
+  ];
+  const names = ['제1곡', '제2곡', '제1곡'];
+  for (const [i, id] of jobs.entries()) {
+    const view = render(
+      <OmrMovementDownload {...props} scoreName={names[i] + '.pdf'} draft={{ ...draft, id }} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: buttonName }));
+    await waitFor(() => expect(files).toHaveLength(i + 1));
+    view.unmount();
+  }
+  expect(new Set(files).size).toBe(3);
+  expect(files).toEqual(jobs.map((id, i) => names[i] + '-' + id + '-추가악장.zip'));
 });
 
 it('ignores an already-resolved response when the account signs out before its continuation runs', async () => {

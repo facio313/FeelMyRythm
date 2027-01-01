@@ -6,7 +6,8 @@ from xml.etree.ElementTree import Element
 SUPPORTED_PERCUSSION_KEYS = frozenset(
     {35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 59}
 )
-type DrumKit = dict[str, int | None]
+type DrumSetting = tuple[int | None, int | None, int | None, int | None]
+type DrumKit = dict[str, DrumSetting | None]
 
 
 def _midi_value(instrument: Element, tag: str, fallback: int | None = None) -> int | None:
@@ -42,30 +43,36 @@ def read_drum_kit(part: Element) -> DrumKit:
             and _midi_value(instrument, "midi-program", 1) == 1
             and key in SUPPORTED_PERCUSSION_KEYS
         )
-        kit[identifier] = key if usable else None
+        kit[identifier] = (10, 1, 1, key) if usable else None
         seen.add(identifier)
     return kit
 
 
-def omit_changing_drums(measure: Element, kit: DrumKit) -> None:
-    if not kit:
-        return
-    for setting in measure.iterfind(".//{*}sound/{*}midi-instrument"):
-        identifier = (setting.get("id") or "").strip()
-        if (
-            identifier
-            and identifier in kit
-            and any(
-                setting.find("{*}" + tag) is not None
-                for tag in ("midi-channel", "midi-bank", "midi-program", "midi-unpitched")
+def apply_drum_changes(event: Element, kit: DrumKit) -> None:
+    for sound in (event,) if event.tag.rsplit("}", 1)[-1] == "sound" else event.iterfind("{*}sound"):
+        for setting in sound.iterfind("{*}midi-instrument"):
+            identifier = (setting.get("id") or "").strip()
+            current = kit.get(identifier)
+            if current is None:
+                continue
+            channel, bank, program, key = current
+            mapped = _midi_value(setting, "midi-unpitched", key + 1 if key is not None else None)
+            kit[identifier] = (
+                _midi_value(setting, "midi-channel", channel),
+                _midi_value(setting, "midi-bank", bank),
+                _midi_value(setting, "midi-program", program),
+                mapped - 1 if mapped is not None and "time-only" not in sound.attrib else None,
             )
-        ):
-            kit[identifier] = None
 
 
 def mapped_drum_key(note: Element, kit: DrumKit) -> int | None:
     refs = note.findall("{*}instrument")
     if not refs:
-        return next(iter(kit.values())) if len(kit) == 1 else None
-    identifier = (refs[0].get("id") or "").strip()
-    return kit.get(identifier) if len(refs) == 1 and identifier else None
+        entry = next(iter(kit.values())) if len(kit) == 1 else None
+    else:
+        identifier = (refs[0].get("id") or "").strip()
+        entry = kit.get(identifier) if len(refs) == 1 and identifier else None
+    if entry is None:
+        return None
+    channel, bank, program, key = entry
+    return key if channel == 10 and bank == 1 and program == 1 and key in SUPPORTED_PERCUSSION_KEYS else None

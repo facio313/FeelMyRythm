@@ -9,6 +9,8 @@ export type AudioErrorCode =
   | 'tuner-unsupported'
   | 'tuner-start-failed'
   | 'clock-mapping-uninitialized'
+  | 'start-boundary-expired'
+  | 'timeline-transition-ended'
   | 'timeline-transition-unavailable';
 
 /** A predictable, user-presentable failure at a browser/platform boundary. */

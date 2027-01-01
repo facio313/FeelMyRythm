@@ -11,7 +11,7 @@ from typing import Any
 from defusedxml import ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
 
-from .musicxml_alignment import written_measure_axis
+from .musicxml_alignment import missing_measure_warning, written_measure_axis
 
 DEFAULT_QUARTER_BPM = 100.0
 MAX_REPEAT_TIMES = 1_000
@@ -142,11 +142,25 @@ def _warn(warnings: list[str], message: str) -> None:
         warnings.append(message)
 
 
+def decode_musicxml(content: bytes | bytearray) -> str:
+    message = "MusicXML을 UTF-8로 다시 내보내 주세요. 한글 제목과 파트명을 그대로 유지할 수 있습니다."
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeError as exc:
+        raise ValueError(message) from exc
+    encoding = re.match(r"""^\s*<\?xml\s+[^?]*\bencoding\s*=\s*['"]([^'"]+)['"]""", text, re.I)
+    if "\0" in text or "\ufffd" in text or (encoding and encoding[1].lower() not in {"utf8", "utf-8"}):
+        raise ValueError(message)
+    return text
+
+
 def _read_mxl_entry(archive: zipfile.ZipFile, entry: zipfile.ZipInfo, limit: int) -> bytes:
     if entry.file_size > limit or (entry.compress_size == 0 and entry.file_size > 0):
         raise ValueError("unsafe MXL entry")
     if entry.compress_size and entry.file_size / entry.compress_size > 100:
-        raise ValueError("MXL compression ratio is too high")
+        raise ValueError(
+            "MXL compression ratio is too high. 압축률이 100배를 넘습니다. 압축하지 않은 표준 MusicXML(.musicxml)로 다시 내보내 주세요."
+        )
     return archive.read(entry)
 
 
@@ -172,7 +186,7 @@ def _extract_xml(
             if "META-INF/container.xml" in names:
                 manifest = _read_mxl_entry(archive, archive.getinfo("META-INF/container.xml"), 64 * 1024)
                 try:
-                    root = DefusedET.fromstring(manifest)
+                    root = DefusedET.fromstring(decode_musicxml(manifest))
                 except (DefusedET.ParseError, DefusedXmlException, LookupError) as exc:
                     raise ValueError("invalid MXL container") from exc
                 rootfiles = _elements(root, "rootfile")
@@ -200,20 +214,31 @@ def _measure_views(root: Any, warnings: list[str]) -> list[MeasureView]:
         if not parts:
             raise ValueError("MusicXML document has no part")
         axis = written_measure_axis(root)
+        warnings.extend(axis.label_warnings)
         if axis.ambiguous:
             _warn(warnings, "parts contain different measure counts; the first part was used")
         elif axis.missing:
             _warn(warnings, "parts contain missing measures; aligned by their written measure numbers")
-        return [MeasureView(measure, measure) for measure in axis.measures]
+        views = [MeasureView(measure, measure) for measure in axis.measures]
+        _check_part_directions(root, views, warnings, aligned=bool(axis.missing))
+        return views
 
     measures = _direct(root, "measure")
     if not measures:
         return []
     first_parts = _direct(measures[0], "part")
     if not first_parts:
-        raise ValueError("MusicXML timewise score has no part")
+        raise ValueError(
+            "1마디에 파트 정보가 없습니다. 쉬는 마디에도 파트를 포함해 MusicXML을 다시 내보내 주세요."
+        )
     part_id = str(first_parts[0].attrib.get("id", ""))
     result: list[MeasureView] = []
+    positions: dict[str, set[int]] = {}
+    for entry in root.findall("{*}part-list/{*}score-part"):
+        if len(positions) >= 64:
+            break
+        if identity := entry.get("id", "").strip():
+            positions[identity] = set()
     for number, measure in enumerate(measures, start=1):
         parts = _direct(measure, "part")
         selected = next(
@@ -221,10 +246,104 @@ def _measure_views(root: Any, warnings: list[str]) -> list[MeasureView]:
             parts[0] if parts else None,
         )
         if selected is None:
-            _warn(warnings, f"measure {number}: primary part is missing")
-            continue
+            raise ValueError(
+                f"{number}마디에 파트 정보가 없습니다. 쉬는 마디에도 파트를 포함해 MusicXML을 다시 내보내 주세요."
+            )
+        for part in parts:
+            identity = part.get("id", "").strip()
+            if identity and (identity in positions or len(positions) < 64):
+                positions.setdefault(identity, set()).add(number)
         result.append(MeasureView(measure, selected))
+    for identity, present in positions.items():
+        if len(present) < len(measures):
+            _warn(warnings, missing_measure_warning(identity, present, len(measures)))
+    _check_part_directions(root, result, warnings)
     return result
+
+
+def _global_directions(measure: Any) -> set[tuple[str, ...]]:
+    values: set[tuple[str, ...]] = set()
+    for item in measure.iter():
+        kind = _local(item.tag)
+        if kind == "sound":
+            for key in ("tempo", "dacapo", "dalsegno", "segno", "tocoda", "coda", "fine"):
+                if key in item.attrib:
+                    values.add((key, item.attrib[key].strip()))
+        elif kind in {"repeat", "ending"}:
+            values.add(
+                (
+                    kind,
+                    item.get("type", ""),
+                    item.get("direction", ""),
+                    item.get("number", ""),
+                    item.get("times", "2"),
+                )
+            )
+        elif kind in {"segno", "coda"}:
+            values.add((kind, item.get("id", "")))
+        elif kind == "metronome":
+            values.add(
+                (
+                    kind,
+                    _first_text(item, "beat-unit") or "",
+                    _first_text(item, "per-minute") or "",
+                    str(len(_elements(item, "beat-unit-dot"))),
+                )
+            )
+        elif kind == "words":
+            text = re.sub(r"[^a-z]", "", (item.text or "").casefold())
+            if re.match(r"^(rit|rall|accel|dc|ds|dacapo|dalsegno|fine|segno|coda|tocoda)", text):
+                values.add((text,))
+    return values
+
+
+def _check_part_directions(
+    root: Any, measures: list[MeasureView], warnings: list[str], *, aligned: bool = False
+) -> None:
+    applied: dict[int, set[tuple[str, ...]]] = {}
+    examples = 0
+
+    def compare(index: int, item: Any, part: Any) -> None:
+        nonlocal examples
+        if index >= len(measures) or examples > 20:
+            return
+        primary = measures[index].content
+        if primary is item:
+            return
+        other = _global_directions(item)
+        if not other:
+            return
+        if index not in applied:
+            applied[index] = _global_directions(primary)
+        if other <= applied[index]:
+            return
+        examples += 1
+        if examples > 20:
+            _warn(warnings, "그 밖에도 파트별 지시가 다릅니다. 첫 파트를 기준으로 적용했습니다.")
+            return
+        name = (part.get("id") or "?")[:64]
+        _warn(
+            warnings,
+            f"{index + 1}마디의 {name} 파트에 다른 템포·반복·이동 지시가 있습니다. 첫 파트 기준을 유지했습니다. 해당 마디를 편집기에서 확인하세요.",
+        )
+
+    if _local(root.tag) == "score-partwise":
+        # Only a proven unique alignment may move a sparse part's comparison index.
+        by_label = (
+            {view.content.get("number", "").strip(): i for i, view in enumerate(measures)} if aligned else {}
+        )
+        for part in _direct(root, "part"):
+            bars = _direct(part, "measure")
+            if by_label:
+                for bar in bars:
+                    compare(by_label[bar.get("number", "").strip()], bar, part)
+            elif len(bars) == len(measures):
+                for index, bar in enumerate(bars):
+                    compare(index, bar, part)
+    else:
+        for index, bar in enumerate(_direct(root, "measure")):
+            for part in _direct(bar, "part"):
+                compare(index, part, part)
 
 
 def _parse_meter(
@@ -716,19 +835,8 @@ def _add_marker(markers: list[Marker], marker: Marker) -> None:
 
 
 def _add_command(commands: list[NavigationCommand], command: NavigationCommand) -> None:
-    for index, existing in enumerate(commands):
-        if (
-            existing.kind == command.kind
-            and existing.at_measure == command.at_measure
-            and existing.target_name == command.target_name
-        ):
-            commands[index] = replace(
-                existing,
-                al_fine=existing.al_fine or command.al_fine,
-                al_coda=existing.al_coda or command.al_coda,
-            )
-            return
-    commands.append(command)
+    if command not in commands:
+        commands.append(command)
 
 
 def _collect_navigation(
@@ -837,7 +945,9 @@ def _collect_navigation(
                 if is_dc:
                     _add_command(commands, NavigationCommand("dc", number, None, al_fine, al_coda))
                 elif is_ds:
-                    _add_command(commands, NavigationCommand("ds", number, None, al_fine, al_coda))
+                    _add_command(
+                        commands, NavigationCommand("ds", number, _marker_name(None), al_fine, al_coda)
+                    )
                 elif not semantic_marker_seen and canonical == "fine" and number not in fines:
                     fines.append(number)
                 elif not semantic_marker_seen and canonical in {"tocoda", "alcoda"}:
@@ -899,11 +1009,24 @@ def _navigation_jumps(measures: list[MeasureView], warnings: list[str]) -> list[
     emitted_fine = False
     emitted_coda = False
     kinds: dict[int, set[str]] = {}
+    choices: dict[int, list[str]] = {}
     for command in commands:
         kinds.setdefault(command.at_measure, set()).add(command.kind)
+        choice = "D.C." if command.kind == "dc" else "D.S. " + (command.target_name or "Segno")[:64]
+        choices.setdefault(command.at_measure, []).append(
+            choice + (" al Fine" if command.al_fine else "") + (" al Coda" if command.al_coda else "")
+        )
     for command in commands:
         if len(kinds[command.at_measure]) > 1:
             _warn(warnings, f"measure {command.at_measure}: simultaneous D.C. and D.S. ignored")
+            continue
+        alternatives = choices[command.at_measure]
+        if len(alternatives) > 1:
+            labels = " / ".join(sorted(alternatives[:4]))
+            _warn(
+                warnings,
+                f"{command.at_measure}마디의 목적지 또는 종료 조건이 다릅니다. {labels} 중 하나를 편집기에서 선택하세요. 이동은 보류합니다.",
+            )
             continue
         wants_fine = command.al_fine
         wants_coda = command.al_coda
@@ -983,7 +1106,7 @@ def _sections(states: list[MeasureState]) -> list[dict[str, Any]]:
 
 
 def parse_musicxml_draft(content: bytes, filename: str, max_bytes: int) -> dict[str, Any]:
-    xml = _extract_xml(content, filename, max_bytes)
+    xml = decode_musicxml(_extract_xml(content, filename, max_bytes))
     try:
         root = DefusedET.fromstring(xml)
     except Exception as exc:
@@ -1003,8 +1126,14 @@ def parse_musicxml_draft(content: bytes, filename: str, max_bytes: int) -> dict[
     anacrusis: dict[str, int] | None = None
     saw_tempo = False
     for number, measure in enumerate(measures, start=1):
+        before_marks = len(warnings)
         current = _parse_meter(measure, number, current, warnings)
         current, found_tempo = _parse_tempo(measure, number, current, warnings)
+        if len(warnings) > before_marks:
+            _warn(
+                warnings,
+                f"{number}마디의 적용 속도는 4분음표 기준 {round(current.quarter_bpm, 3):g} BPM입니다.",
+            )
         saw_tempo = saw_tempo or found_tempo
         divisions = _parse_divisions(measure, number, divisions, warnings)
         if number == 1:

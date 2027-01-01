@@ -10,6 +10,22 @@ import {
 } from '../scripts/association-files.mjs';
 
 describe('mobile association files', () => {
+  it('keeps dev identities separate and supports installed-certificate rotation', () => {
+    const files = buildAssociationFiles({
+      teamID: 'A1B2C3D4E5',
+      development: true,
+      certificateFingerprint: '11'.repeat(32),
+      previousCertificateFingerprint: '22'.repeat(32),
+    });
+    expect(files.appleAppSiteAssociation.applinks.details[0]?.appIDs).toEqual([
+      'A1B2C3D4E5.work.bonifacio.feelmyrythm.dev',
+    ]);
+    expect(files.assetLinks[0]?.target.package_name).toBe('work.bonifacio.feelmyrythm.dev');
+    expect(files.assetLinks[0]?.target.sha256_cert_fingerprints).toEqual([
+      Array(32).fill('11').join(':'),
+      Array(32).fill('22').join(':'),
+    ]);
+  });
   it('generates the exact app identities and narrow public paths', () => {
     const generated = buildAssociationFiles({
       teamID: 'a1b2c3d4e5',

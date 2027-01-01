@@ -1,25 +1,73 @@
-import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
-import { createAppRouter, localPracticeRedirect, RouteLoadingFallback } from './App';
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { Modal } from '@feelmyrythm/ui';
+import { useState } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAppRouter, dismissNativeLayer, practiceSurface, RouteLoadingFallback } from './App';
 
 afterEach(cleanup);
 
+it('dismisses only one layer on Android back before handing off to app history', () => {
+  function Layers() {
+    const [dialog, setDialog] = useState(true);
+    const [tap, setTap] = useState(true);
+    return (
+      <>
+        <Modal open={dialog} onOpenChange={setDialog} title="속도 입력">
+          BPM
+        </Modal>
+        {tap ? (
+          <div
+            data-native-back="tap"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setTap(false);
+              }
+            }}
+          >
+            탭 입력판
+          </div>
+        ) : null}
+      </>
+    );
+  }
+  const exitFocus = vi.fn((event: KeyboardEvent) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) event.preventDefault();
+  });
+  render(<Layers />);
+  act(() => {
+    expect(dismissNativeLayer()).toBe(true);
+  });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByText('탭 입력판')).toBeVisible();
+  act(() => {
+    expect(dismissNativeLayer()).toBe(true);
+  });
+  expect(screen.queryByText('탭 입력판')).toBeNull();
+  document.addEventListener('keydown', exitFocus, { once: true });
+  expect(dismissNativeLayer()).toBe(true);
+  expect(exitFocus).toHaveBeenCalledOnce();
+  expect(dismissNativeLayer()).toBe(false);
+});
+
 describe('route loading fallback', () => {
-  it('announces lazy route loading as a polite busy status', () => {
+  it('announces lazy route loading outside the busy region', () => {
     render(<RouteLoadingFallback />);
 
     expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite');
-    expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByRole('status')).not.toHaveAttribute('aria-busy', 'true');
     expect(screen.getByRole('status')).toHaveTextContent('화면을 준비하는 중');
   });
 });
 
 describe('practice route boundary', () => {
-  it('redirects authenticated local practice routes to the repertoire picker', () => {
-    expect(localPracticeRedirect(true, undefined)).toBe('/dashboard');
-    expect(localPracticeRedirect(true, 'local')).toBe('/dashboard');
-    expect(localPracticeRedirect(true, 'repertoire-1')).toBeNull();
-    expect(localPracticeRedirect(false, undefined)).toBeNull();
+  it('keeps explicit device journals reachable and project links scoped through sign-in', () => {
+    expect(practiceSurface(true, undefined)).toBe('home');
+    expect(practiceSurface(true, 'local')).toBe('personal');
+    expect(practiceSurface(true, 'repertoire-1')).toBe('project');
+    expect(practiceSurface(false, undefined)).toBe('personal');
+    expect(practiceSurface(false, 'local')).toBe('personal');
+    expect(practiceSurface(false, 'repertoire-1')).toBe('project');
   });
 });
 

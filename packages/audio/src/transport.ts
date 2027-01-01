@@ -61,21 +61,24 @@ export class TimelineTransport {
   }
 
   /** Bind a schedule to an engine already running on the sampled audio clock. */
-  startPrepared(options: SchedulerStartOptions): void {
+  startPrepared(options: SchedulerStartOptions): number {
+    let anchorAudioTime: number;
     try {
-      this.scheduler.start(options);
+      anchorAudioTime = this.scheduler.start(options);
     } catch (error) {
       this.binding = null;
       this.pendingBinding = null;
-      this.engine.stop();
+      if (!(error instanceof AudioEnvironmentError && error.code === 'start-boundary-expired'))
+        this.engine.stop();
       throw error;
     }
     this.binding = {
       timeline: options.timeline,
       anchorTimelineTimeSec: options.anchorTimelineTimeSec,
-      anchorAudioTime: options.anchorAudioTime,
+      anchorAudioTime,
     };
     this.pendingBinding = null;
+    return anchorAudioTime;
   }
 
   position(): number | null {
@@ -96,10 +99,17 @@ export class TimelineTransport {
       );
     }
     const position = current.anchorTimelineTimeSec + now - current.anchorAudioTime;
-    const boundary = findFollowingMeasure(current.timeline, position);
+    // A direct start in the middle of a score may spend several measures
+    // counting in. No earlier score visit belongs to this transport.
+    const boundary =
+      now < current.anchorAudioTime
+        ? (current.timeline.entries.find(
+            (entry) => entry.startTimeSec >= current.anchorTimelineTimeSec - Number.EPSILON,
+          ) ?? null)
+        : findFollowingMeasure(current.timeline, position);
     if (boundary === null) {
       throw new AudioEnvironmentError(
-        'timeline-transition-unavailable',
+        'timeline-transition-ended',
         'There is no following measure boundary in the active timeline.',
       );
     }
@@ -112,7 +122,7 @@ export class TimelineTransport {
     }
 
     const transitionAudioTime =
-      current.anchorAudioTime + boundary.startTimeSec - current.anchorTimelineTimeSec;
+      current.anchorAudioTime + (boundary.startTimeSec - current.anchorTimelineTimeSec);
     const replacement: SchedulerStartOptions = {
       timeline: nextTimeline,
       anchorTimelineTimeSec: replacementBoundary.startTimeSec,

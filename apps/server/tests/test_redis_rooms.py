@@ -9,6 +9,7 @@ import pytest
 import redis
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
+from starlette.websockets import WebSocketDisconnect
 
 from app.config import Settings
 from app.main import create_app
@@ -19,12 +20,14 @@ from .conftest import FakeMailSender, auth, register, tempo_map
 def _recv_until(socket: WebSocketTestSession, message_type: str, limit: int = 20) -> dict[str, Any]:
     for _ in range(limit):
         message = socket.receive_json()
+        if message["type"] == "ERROR":
+            pytest.fail(f"Unexpected room error while waiting for {message_type}")
         if message["type"] == message_type:
             return message
     raise AssertionError(f"did not receive {message_type}")
 
 
-def _join(socket: WebSocketTestSession, room_id: str, access_token: str) -> None:
+def _join(socket: WebSocketTestSession, room_id: str, access_token: str) -> str:
     socket.send_json(
         {
             "type": "JOIN_ROOM",
@@ -35,9 +38,10 @@ def _join(socket: WebSocketTestSession, room_id: str, access_token: str) -> None
             },
         }
     )
-    _recv_until(socket, "JOINED")
+    joined = _recv_until(socket, "JOINED")
     _recv_until(socket, "TRANSPORT")
     _recv_until(socket, "ROOM_ROSTER")
+    return str(joined["payload"]["resumeId"])
 
 
 def _create_ensemble(client: TestClient) -> dict[str, Any]:
@@ -66,7 +70,7 @@ def _create_ensemble(client: TestClient) -> dict[str, Any]:
         headers=auth(leader["accessToken"]),
         json={"title": "Redis Piece", "composer": "", "notes": ""},
     ).json()
-    return {"leader": leader, "member": member, "repertoire": repertoire}
+    return {"leader": leader, "member": member, "repertoire": repertoire, "owner": owner, "group": group}
 
 
 @pytest.mark.skipif(
@@ -151,6 +155,35 @@ def test_two_instances_share_room_roster_transport_and_recovery(tmp_path: Path) 
                     assert leader_transport["payload"]["anchor"] == {"measure": 2, "pass": 1}
                     assert member_transport["payload"] == leader_transport["payload"]
                     assert member_transport["requestId"] == "redis-start"
+                    leader_ws.send_json(
+                        {
+                            "type": "CMD_STOP",
+                            "requestId": "redis-stop",
+                            "payload": {"expectedVersion": leader_transport["payload"]["version"]},
+                        }
+                    )
+                    stopped = _recv_until(member_ws, "TRANSPORT")
+                    assert stopped["payload"]["status"] == "stopped"
+                    version = stopped["payload"]["version"]
+                    assert _recv_until(leader_ws, "TRANSPORT")["payload"]["version"] == version
+                    for receipt in [version - 1, version]:
+                        member_ws.send_json(
+                            {"type": "REPORT_RTT", "payload": {"rttMs": 3, "stoppedVersion": receipt}}
+                        )
+                        reported = _recv_until(leader_ws, "ROOM_ROSTER")["payload"]["members"]
+                        member = next(
+                            person for person in reported if person["displayName"] == "Redis Member"
+                        )
+                        assert member["stoppedVersion"] == (version if receipt == version else None)
+                    leader_ws.send_json(
+                        {
+                            "type": "CMD_START",
+                            "requestId": "restart",
+                            "payload": {"expectedVersion": version, "measure": 2, "pass": 1, "countIn": True},
+                        }
+                    )
+                    assert _recv_until(member_ws, "TRANSPORT")["payload"]["version"] > version
+                    assert _recv_until(leader_ws, "TRANSPORT")["requestId"] == "restart"
 
             lock_probe = redis.Redis.from_url(redis_url, decode_responses=True)
             lock_key = f"{key_prefix}:rooms:{room_id}:lock"
@@ -160,11 +193,42 @@ def test_two_instances_share_room_roster_transport_and_recovery(tmp_path: Path) 
             )
             lock_probe.close()
             with second.websocket_connect(f"/ws/rooms/{room_id}") as late_ws:
-                _join(late_ws, room_id, member_token)
+                resume = _join(late_ws, room_id, member_token)
+                # Simulate a single expired heartbeat with the metadata still present.
+                member_id = ensemble["member"]["user"]["id"]
+                presence = f"{key_prefix}:rooms:{room_id}:participant:{member_id}"
+                with redis.Redis.from_url(redis_url, decode_responses=True) as heartbeat:
+                    assert heartbeat.delete(presence) == 1
                 late_ws.send_json({"type": "PING", "requestId": "redis-ping", "payload": {"t0": 123}})
                 assert _recv_until(late_ws, "PONG")["requestId"] == "redis-ping"
                 refreshed_transport = _recv_until(late_ws, "TRANSPORT")
                 assert refreshed_transport["payload"]["anchor"] == {"measure": 2, "pass": 1}
+                with redis.Redis.from_url(redis_url, decode_responses=True) as heartbeat:
+                    assert heartbeat.ttl(presence) > 0
+            with first.websocket_connect(f"/ws/rooms/{room_id}") as current:
+                replacement = _join(current, room_id, member_token)
+                assert replacement != resume
+                with second.websocket_connect(f"/ws/rooms/{room_id}") as old:
+                    old.send_json(
+                        {
+                            "type": "JOIN_ROOM",
+                            "payload": {"roomId": room_id, "accessToken": member_token, "resumeId": resume},
+                        }
+                    )
+                    with pytest.raises(WebSocketDisconnect) as closed:
+                        old.receive_json()
+                    assert closed.value.code == 4000
+                current.send_json({"type": "PING", "requestId": "still-current", "payload": {"t0": 1}})
+                assert _recv_until(current, "PONG")["requestId"] == "still-current"
+                _recv_until(current, "TRANSPORT")
+                removed = second.delete(
+                    f"/api/groups/{ensemble['group']['id']}/members/{member_id}",
+                    headers=auth(ensemble["owner"]["accessToken"]),
+                )
+                assert removed.status_code == 204
+                with pytest.raises(WebSocketDisconnect) as revoked:
+                    current.receive_json()
+                assert revoked.value.code == 4403
     finally:
         cleanup = redis.Redis.from_url(redis_url, decode_responses=True)
         keys = list(cleanup.scan_iter(match=f"{key_prefix}:*"))

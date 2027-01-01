@@ -3,6 +3,40 @@ import { children, firstChild } from './musicxml-elements';
 export const maxMusicXmlParts = 64;
 export const maxMusicXmlMeasureSlots = 32_000;
 
+/** Timewise scores already have a fixed measure axis. Never move a later entrance. */
+export function reportTimewiseGaps(root: Element, warn: (message: string) => void) {
+  const positions = new Map<string, Set<number>>();
+  const list = firstChild(root, 'part-list');
+  if (list) {
+    for (const entry of children(list, 'score-part')) {
+      if (positions.size >= maxMusicXmlParts) break;
+      const id = entry.getAttribute('id')?.trim();
+      if (id) positions.set(id, new Set());
+    }
+  }
+  let width = 0;
+  for (const measure of children(root, 'measure')) {
+    width++;
+    for (const part of children(measure, 'part')) {
+      const id = part.getAttribute('id')?.trim();
+      if (!id) continue;
+      if (!positions.has(id) && positions.size < maxMusicXmlParts) positions.set(id, new Set());
+      positions.get(id)?.add(width);
+    }
+  }
+  for (const [id, present] of positions) {
+    const missing = width - present.size;
+    if (!missing) continue;
+    const sample: number[] = [];
+    for (let number = 1; number <= width && sample.length < 5; number++) {
+      if (!present.has(number)) sample.push(number);
+    }
+    warn(
+      `${id.slice(0, 64)} 파트의 누락 마디 ${missing}개(순서 ${sample.join(', ')}마디${missing > sample.length ? ' 외' : ''})는 해당 파트만 쉽니다.`,
+    );
+  }
+}
+
 /** Reconcile a sparse part only when its written labels identify every retained position uniquely. */
 export function alignPartwiseMeasures(
   root: Element,
@@ -36,7 +70,23 @@ export function alignPartwiseMeasures(
     part.remove();
     warn('마디가 없는 파트는 악보 표시와 반주에서 제외했습니다.');
   }
-  if (nonempty.every(({ bars }) => bars.length === width)) return referenceForGap;
+  if (nonempty.every(({ bars }) => bars.length === width)) {
+    const reference = nonempty[0]!.bars.map((bar) => bar.getAttribute('number')?.trim() ?? '');
+    for (const { part, bars } of nonempty.slice(1)) {
+      const disagreements: number[] = [];
+      for (const [index, bar] of bars.entries()) {
+        if ((bar.getAttribute('number')?.trim() ?? '') !== reference[index])
+          disagreements.push(index + 1);
+      }
+      if (disagreements.length) {
+        const id = part.getAttribute('id') ?? '?';
+        warn(
+          `${id} 파트의 악보 번호가 첫 파트와 ${disagreements.length}곳에서 다릅니다(순서 ${disagreements.slice(0, 5).join(', ')}마디). 위치는 옮기지 않았습니다. 누락된 마디와 진입을 확인하세요.`,
+        );
+      }
+    }
+    return referenceForGap;
+  }
   if (nonempty.length * width > maxMusicXmlMeasureSlots) {
     warn('누락 마디를 채우면 전체 마디 수 제한을 초과해 파트 위치를 보완하지 않았습니다.');
     return referenceForGap;

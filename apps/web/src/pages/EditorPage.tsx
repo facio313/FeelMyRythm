@@ -1,9 +1,14 @@
+import { storageErrorMessage } from '../components/StoragePressureNotice';
+import { isNetworkFailure } from '../lib/requestTransport';
+import { useEditorSaveBar } from '../lib/useEditorSaveBar';
+import { assertWritableTempoMap } from '../lib/tempoMapRevision';
 import {
   assertValidTempoMap,
   beatsPerMeasure,
   expandTimeline,
   tempoAtMeasureStart,
   validateTempoMap,
+  validateEditableTempoMap,
   type Accent,
   type JumpDirective,
   type MeasureExpression,
@@ -52,30 +57,51 @@ import {
   type BlockerFunction,
 } from 'react-router-dom';
 import { TempoMapHistory } from '../components/TempoMapHistory';
-import { readTapMode, recordSectionTempoTap } from '../lib/tapTempo';
+import { LocalTempoMaps } from '../components/LocalTempoMaps';
+import { TempoMapPreview, TempoBoundary } from '../components/TempoMapPreview';
+import {
+  focusTempoIssue,
+  issueLocation,
+  sectionTitle,
+  sectionRange,
+  timelineLayout,
+} from '../lib/tempoMapView';
+import './editor-timeline.css';
+import { readTapMode, recordTempoTap } from '../lib/tapTempo';
 import { NOTE_VALUE_LABELS, tempoMapFromServer } from '../lib/tempoMapRevision';
 import { PageHeader } from '../components/PageHeader';
 import { ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { createDefaultTempoMap } from '../lib/defaultTempoMap';
+import { downloadBlob, fileSaveError } from '../lib/download';
 import { localDb } from '../lib/localDb';
-import { rebaseTempoMapDraft } from '../lib/tempoMapMerge';
+import {
+  splitTempoSection,
+  restoreSectionLayout,
+  sectionLayout,
+  resizeWarnings,
+  compareTempoContent,
+} from '../lib/tempoMapEditing';
+import {
+  LocalTempoMapConflict,
+  combineTempoChanges,
+  rebaseTempoMapDraft,
+} from '../lib/tempoMapMerge';
 
 type ServerTempoMap = components['schemas']['TempoMapOut'];
 type JumpType = JumpDirective['type'];
-
-interface LoadConflict {
-  local: TempoMap;
-  server: TempoMap;
-}
 
 interface SaveConflict {
   draft: TempoMap;
   latest: TempoMap;
   rebased: TempoMap;
+  merged: TempoMap | undefined;
 }
 
 interface UndoDelete {
+  after: string;
+  resized?: boolean;
+  merged?: boolean;
   map: TempoMap;
   selectedId: string;
   label: string;
@@ -166,6 +192,22 @@ function sectionBpm(section: TempoSection): number {
   return section.tempoChange?.type === 'aTempo' ? section.tempoChange.targetBpm : section.bpm;
 }
 
+function mergeSummary(section: TempoSection): string {
+  const accents =
+    section.accentPattern?.map((value) => ['쉼', '보통', '강'][value]).join('·') ?? '기본 강세';
+  const tempo = section.tempoChange;
+  const tempoText =
+    tempo?.type === 'rit' || tempo?.type === 'accel'
+      ? section.bpm + ' → ' + tempo.targetBpm
+      : String(sectionBpm(section));
+  return [
+    section.timeSignature.num + '/' + section.timeSignature.denom,
+    NOTE_VALUE_LABELS[section.beatUnit] + ' ' + tempoText + ' BPM',
+    accents,
+    (section.subdivision ?? 1) + '분할',
+  ].join(' · ');
+}
+
 function updateMeasureExpression(
   map: TempoMap,
   index: number,
@@ -251,7 +293,7 @@ function primaryBeatsAtMeasure(map: TempoMap, measure: number): number[] {
   );
   if (!section) return [];
   const count = beatsPerMeasure(section);
-  if (!Number.isInteger(count) || count < 1 || count > 64) return [];
+  if (!Number.isInteger(count) || count < 1 || count > 1024) return [];
   const first = measure === 1 && map.anacrusis ? count - map.anacrusis.beats + 1 : 1;
   if (!Number.isInteger(first) || first < 1 || first > count) return [];
   return Array.from({ length: count - first + 1 }, (_, index) => first + index);
@@ -259,7 +301,7 @@ function primaryBeatsAtMeasure(map: TempoMap, measure: number): number[] {
 
 function accentsFor(section: TempoSection, previous: Accent[] = []): Accent[] {
   const count = beatsPerMeasure(section);
-  if (!Number.isInteger(count) || count < 1 || count > 64) return previous;
+  if (!Number.isInteger(count) || count < 1 || count > 1024) return previous;
   return Array.from({ length: count }, (_, index) => previous[index] ?? (index === 0 ? 2 : 1));
 }
 
@@ -333,36 +375,6 @@ function moveTempoSection(map: TempoMap, id: string, direction: -1 | 1): TempoMa
   return { ...map, sections: repositioned };
 }
 
-function splitTempoSection(
-  map: TempoMap,
-  id: string,
-  splitMeasure: number,
-  newId: string,
-): TempoMap {
-  const selected = map.sections.find((section) => section.id === id);
-  if (!selected || splitMeasure <= selected.startMeasure || splitMeasure > selected.endMeasure) {
-    throw new Error('선택한 구간 안의 나눌 마디를 입력하세요.');
-  }
-  const next: TempoSection = {
-    ...cloneSection(selected),
-    id: newId,
-    label: selected.label ? `${selected.label} 2` : 'New',
-    startMeasure: splitMeasure,
-  };
-  const opening = cloneSection(selected);
-  delete opening.fermata;
-  delete opening.breath;
-  return {
-    ...map,
-    sections: map.sections
-      .map((section) =>
-        section.id === selected.id ? { ...opening, endMeasure: splitMeasure - 1 } : section,
-      )
-      .concat(next)
-      .sort((left, right) => left.startMeasure - right.startMeasure),
-  };
-}
-
 function mergeTempoSectionWithPrevious(map: TempoMap, id: string): TempoMap {
   const index = map.sections.findIndex((section) => section.id === id);
   const selected = map.sections[index];
@@ -434,7 +446,7 @@ function SectionTapTempo({ onTempo }: { onTempo: (bpm: number) => void }) {
               ? (pressedAt.current ?? activatedAt)
               : activatedAt;
           pressedAt.current = undefined;
-          const { taps: series, bpm } = recordSectionTempoTap(taps.current, when, mode);
+          const { taps: series, bpm } = recordTempoTap(taps.current, when, mode);
           taps.current = series;
           if (bpm === null) {
             setStatus(
@@ -442,8 +454,9 @@ function SectionTapTempo({ onTempo }: { onTempo: (bpm: number) => void }) {
             );
             return;
           }
-          onTempo(bpm);
-          setStatus(`${mode === 'classic' ? '탭 평균' : '탭 측정'} ${bpm} BPM`);
+          const rounded = Math.round(bpm);
+          onTempo(rounded);
+          setStatus('탭 측정 ' + rounded + ' BPM');
         }}
       >
         탭 템포
@@ -451,10 +464,6 @@ function SectionTapTempo({ onTempo }: { onTempo: (bpm: number) => void }) {
       <small aria-live="polite">{status}</small>
     </div>
   );
-}
-
-function isNetworkFailure(error: unknown): error is TypeError {
-  return error instanceof TypeError;
 }
 
 function createJump(type: JumpType, map: TempoMap, section: TempoSection): JumpDirective {
@@ -483,6 +492,7 @@ function updateJump(map: TempoMap, index: number, jump: JumpDirective): TempoMap
 }
 
 function friendlyIssue(issue: TempoMapValidationIssue): string {
+  if (/[가-힣]/.test(issue.message)) return issue.message;
   if (issue.path.endsWith('.fermata.extraBeats')) return '0보다 크고 16 이하인 박 수를 입력하세요.';
   if (issue.path.endsWith('.breath.durationSec')) return '0보다 크고 300 이하인 초를 입력하세요.';
   if (issue.path.endsWith('.fermata.beat')) return '해당 마디에서 실제 연주하는 박을 선택하세요.';
@@ -580,6 +590,52 @@ function SelectField({
   );
 }
 
+function AccentGroup({
+  first,
+  pattern,
+  issues,
+  path,
+  onChange,
+}: {
+  first: number;
+  pattern: Accent[];
+  issues: TempoMapValidationIssue[];
+  path: string;
+  onChange: (index: number, next: Accent) => void;
+}) {
+  const [open, setOpen] = useState(first === 0);
+  const end = Math.min(first + 16, pattern.length);
+  const fields = open && (
+    <div className="accent-grid">
+      {pattern.slice(first, end).map((accent, offset) => {
+        const index = first + offset;
+        return (
+          <SelectField
+            key={index}
+            label={String(index + 1) + '박'}
+            value={accent}
+            error={issueFor(issues, path + '[' + index + ']')}
+            onChange={(event) => onChange(index, Number(event.target.value) as Accent)}
+          >
+            <option value={0}>0 · 무음</option>
+            <option value={1}>1 · 보통</option>
+            <option value={2}>2 · 강박</option>
+          </SelectField>
+        );
+      })}
+    </div>
+  );
+  if (pattern.length <= 16) return fields;
+  return (
+    <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        {first + 1}–{end}박
+      </summary>
+      {fields}
+    </details>
+  );
+}
+
 function CheckboxField({
   label,
   checked,
@@ -627,7 +683,11 @@ function MeasureExpressionFields({
     (section) => section.endMeasure === expression.measure && (section.fermata || section.breath),
   );
   return (
-    <fieldset className="jump-editor" aria-label={`${expression.measure}마디 연주 표현`}>
+    <fieldset
+      id={'tempo-expression-' + index}
+      className="jump-editor"
+      aria-label={`${expression.measure}마디 연주 표현`}
+    >
       <legend>{expression.measure}마디</legend>
       <div className="jump-editor__header">
         <EditorField
@@ -859,6 +919,7 @@ function JumpFields({
   onChange: (jump: JumpDirective) => void;
 }) {
   const path = `jumps[${index}]`;
+  const [emptyRepeatCount, setEmptyRepeatCount] = useState(false);
   if (jump.type === 'repeat') {
     const endings = jump.endings ?? [];
     const updateEnding = (endingIndex: number, next: VoltaEnding) => {
@@ -867,21 +928,38 @@ function JumpFields({
       );
       onChange({ ...jump, endings: nextEndings });
     };
+    const canAdd =
+      Number.isSafeInteger(jump.times) &&
+      jump.times >= 2 &&
+      jump.times <= 8 &&
+      Number.isSafeInteger(jump.startMeasure) &&
+      Number.isSafeInteger(jump.endMeasure) &&
+      jump.startMeasure >= 1 &&
+      jump.startMeasure <= jump.endMeasure &&
+      jump.endMeasure <= map.totalMeasures;
+    const occupied = [...endings].sort((a, b) => a.measures[0] - b.measures[0]);
+    function freeBar(from: number) {
+      let candidate = from;
+      for (const {
+        measures: [start, end],
+      } of occupied) {
+        if (candidate < start) break;
+        if (candidate <= end) candidate = end + 1;
+      }
+      return candidate;
+    }
+    const usedPasses = new Set(endings.flatMap((ending) => ending.forPass));
+    const pass = canAdd
+      ? Array.from({ length: jump.times }, (_, i) => i + 1).find((value) => !usedPasses.has(value))
+      : undefined;
+    const preferred = freeBar(Math.max(jump.startMeasure, jump.endMeasure - jump.times + 1));
+    const nextBar = preferred <= jump.endMeasure ? preferred : freeBar(jump.startMeasure);
+    const full = nextBar > jump.endMeasure;
     const addEnding = () => {
-      const usedPasses = new Set(endings.flatMap((ending) => ending.forPass));
-      const pass = Array.from({ length: jump.times }, (_, item) => item + 1).find(
-        (item) => !usedPasses.has(item),
-      );
-      const offset = Math.min(endings.length, jump.endMeasure - jump.startMeasure);
+      if (!pass || full) return;
       onChange({
         ...jump,
-        endings: [
-          ...endings,
-          {
-            measures: [jump.endMeasure - offset, jump.endMeasure - offset],
-            forPass: [pass ?? 1],
-          },
-        ],
+        endings: [...endings, { measures: [nextBar, nextBar], forPass: [pass] }],
       });
     };
     return (
@@ -910,22 +988,11 @@ function JumpFields({
             type="number"
             min={1}
             max={8}
-            value={jump.times}
+            value={emptyRepeatCount && jump.times === 0 ? '' : jump.times}
             error={issueFor(issues, `${path}.times`)}
             onChange={(event) => {
-              const times = Number(event.target.value);
-              onChange({
-                ...jump,
-                times,
-                ...(jump.endings
-                  ? {
-                      endings: jump.endings.map((ending) => ({
-                        ...ending,
-                        forPass: ending.forPass.filter((pass) => pass <= times),
-                      })),
-                    }
-                  : {}),
-              });
+              setEmptyRepeatCount(event.target.value === '');
+              onChange({ ...jump, times: Number(event.target.value) });
             }}
           />
         </div>
@@ -935,10 +1002,17 @@ function JumpFields({
               <strong>1st / 2nd ending</strong>
               <p>엔딩 마디와 이 엔딩을 연주할 패스를 선택합니다.</p>
             </div>
-            <Button onClick={addEnding}>
+            <Button onClick={addEnding} disabled={!pass || full}>
               <Plus size={16} aria-hidden /> 볼타 엔딩 추가
             </Button>
           </div>
+          {canAdd && full ? (
+            <p className="subtle">
+              엔딩을 더 놓을 빈 마디가 없습니다. 반복 범위나 엔딩 위치를 조정하세요.
+            </p>
+          ) : canAdd && !pass ? (
+            <p className="subtle">모든 회차에 엔딩이 배정됐습니다.</p>
+          ) : null}
           {endings.length === 0 ? (
             <p className="subtle">볼타 엔딩이 없습니다.</p>
           ) : (
@@ -982,26 +1056,30 @@ function JumpFields({
                     role="group"
                     aria-label={`${endingIndex + 1}번 엔딩 패스`}
                   >
-                    {Array.from({ length: Math.max(0, jump.times) }, (_, passIndex) => {
-                      const pass = passIndex + 1;
-                      return (
-                        <label key={pass}>
-                          <input
-                            type="checkbox"
-                            checked={ending.forPass.includes(pass)}
-                            onChange={(event) =>
-                              updateEnding(endingIndex, {
-                                ...ending,
-                                forPass: event.target.checked
-                                  ? [...ending.forPass, pass].sort((left, right) => left - right)
-                                  : ending.forPass.filter((item) => item !== pass),
-                              })
-                            }
-                          />
-                          {pass}번째 패스
-                        </label>
-                      );
-                    })}
+                    {Array.from(
+                      { length: Math.min(1000, Math.max(0, jump.times, ...ending.forPass)) },
+                      (_, passIndex) => {
+                        const pass = passIndex + 1;
+                        return (
+                          <label key={pass}>
+                            <input
+                              type="checkbox"
+                              disabled={pass > jump.times && !ending.forPass.includes(pass)}
+                              checked={ending.forPass.includes(pass)}
+                              onChange={(event) =>
+                                updateEnding(endingIndex, {
+                                  ...ending,
+                                  forPass: event.target.checked
+                                    ? [...ending.forPass, pass].sort((left, right) => left - right)
+                                    : ending.forPass.filter((item) => item !== pass),
+                                })
+                              }
+                            />
+                            {pass}번째 패스
+                          </label>
+                        );
+                      },
+                    )}
                   </div>
                   {issueFor(issues, `${endingPath}.forPass`, true) ? (
                     <p className="inline-issue">
@@ -1126,22 +1204,54 @@ function JumpFields({
 }
 
 export function EditorPage() {
+  const { user } = useAuth();
+  const { tempoMapId } = useParams();
+  const [query] = useSearchParams();
+  return <EditorWorkspace key={JSON.stringify([user?.id, tempoMapId, query.get('source')])} />;
+}
+
+interface TemporaryTempoDraft {
+  draft: TempoMap;
+  base: TempoMap;
+}
+
+function EditorWorkspace() {
   const { tempoMapId } = useParams();
   const { user, client } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const localSource = searchParams.get('source') === 'local';
   const scoreId = searchParams.get('score');
+  const recoveryKey =
+    user && !localSource && tempoMapId
+      ? 'fmr.tempoDraft.v1.' + JSON.stringify([user.id, tempoMapId])
+      : undefined;
+  const [recovery, setRecovery] = useState<TemporaryTempoDraft>();
+  const [draftWarning, setDraftWarning] = useState<string>();
+  const discardRecovery = useCallback(() => {
+    setRecovery(undefined);
+    setDraftWarning(undefined);
+    if (!recoveryKey) return;
+    try {
+      sessionStorage.removeItem(recoveryKey);
+    } catch {
+      setDraftWarning('이 탭의 임시 초안을 지우지 못했습니다.');
+    }
+  }, [recoveryKey]);
   const { notify } = useToast();
   const [map, setMap] = useState<TempoMap>(() => createDefaultTempoMap());
   const [selectedId, setSelectedId] = useState(map.sections[0]?.id ?? '');
   const [zoom, setZoom] = useState(1);
   const [tableMode, setTableMode] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(() => searchParams.get('library') === '1');
   const [historyOpen, setHistoryOpen] = useState(false);
   const [splitOpen, setSplitOpen] = useState(false);
-  const [splitMeasure, setSplitMeasure] = useState(2);
+  const [splitMeasure, setSplitMeasure] = useState('2');
+  const [splitFailure, setSplitFailure] = useState<string>();
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const saveBar = useEditorSaveBar(loadState === 'ready');
   const [loadError, setLoadError] = useState('');
+  const [legacyRevision, setLegacyRevision] = useState<number>();
   const [cacheNotice, setCacheNotice] = useState<string>();
   const [offlineReadOnlyFor, setOfflineReadOnlyFor] = useState<{
     tempoMapId: string;
@@ -1150,10 +1260,19 @@ export function EditorPage() {
   const [reloadKey, setReloadKey] = useState(0);
   const [serverSnapshot, setServerSnapshot] = useState<TempoMap>();
   const [remoteRole, setRemoteRole] = useState<'owner' | 'leader' | 'member'>();
-  const [loadConflict, setLoadConflict] = useState<LoadConflict>();
+  const [lengthText, setLengthText] = useState<string>();
+  const [shortenTo, setShortenTo] = useState<number>();
+  const [mergeConfirm, setMergeConfirm] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
+  const [pendingImport, setPendingImport] = useState<TempoMap>();
+  const pendingOperation = useRef(false);
+  const sourceGeneration = useRef(0);
+  const storedMap = useRef<TempoMap | undefined>(undefined);
+  const [newMapPath, setNewMapPath] = useState<string>();
   const [saveConflict, setSaveConflict] = useState<SaveConflict>();
   const [rebasedPending, setRebasedPending] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [savedFingerprint, setSavedFingerprint] = useState('');
   const [undoDelete, setUndoDelete] = useState<UndoDelete>();
   const [newJumpType, setNewJumpType] = useState<JumpType>('repeat');
@@ -1169,11 +1288,12 @@ export function EditorPage() {
     offlineReadOnlyFor.userId === user?.id;
   const isReadOnly = isOfflineReadOnly || remoteRole === 'member';
 
+  const editLocked = isReadOnly || isSaving || isImporting || !!pendingImport || !!recovery;
   const editMap = useCallback(
     (next: SetStateAction<TempoMap>) => {
-      if (!isReadOnly) setMap(next);
+      if (!editLocked && !pendingOperation.current) setMap(next);
     },
-    [isReadOnly],
+    [editLocked],
   );
 
   const cacheMap = useCallback(
@@ -1184,7 +1304,7 @@ export function EditorPage() {
       } catch (error) {
         notify({
           title: '로컬 캐시를 동기화하지 못했습니다.',
-          description: error instanceof Error ? error.message : String(error),
+          description: storageErrorMessage(error),
           tone: 'info',
         });
         return false;
@@ -1193,9 +1313,25 @@ export function EditorPage() {
     [notify, remoteCacheScope],
   );
 
+  const fetchProjectAccess = useCallback(
+    async (repertoireId: string, signal?: AbortSignal) => {
+      const access = await client.get<components['schemas']['RepertoireAccessOut']>(
+        `/repertoire/${encodeURIComponent(repertoireId)}/access`,
+        signal,
+      );
+      if (!access || !['leader', 'owner', 'member'].includes(access.role))
+        throw new Error('프로젝트 역할을 확인할 수 없습니다.');
+      return access;
+    },
+    [client],
+  );
+
   const fetchServerMap = useCallback(
-    async (repertoireItemId: string): Promise<TempoMap> => {
-      const response = await client.get<ServerTempoMap>(`/repertoire/${repertoireItemId}/tempomap`);
+    async (repertoireItemId: string, signal?: AbortSignal): Promise<TempoMap> => {
+      const response = await client.get<ServerTempoMap>(
+        `/repertoire/${repertoireItemId}/tempomap`,
+        signal,
+      );
       return tempoMapFromServer(response, repertoireItemId);
     },
     [client],
@@ -1203,14 +1339,24 @@ export function EditorPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const request = new AbortController();
+    sourceGeneration.current += 1;
     const load = async () => {
       await Promise.resolve();
       if (cancelled) return;
       setLoadState('loading');
       setLoadError('');
+      setLegacyRevision(undefined);
       setCacheNotice(undefined);
       setOfflineReadOnlyFor(undefined);
-      setLoadConflict(undefined);
+      setLengthText(undefined);
+      setShortenTo(undefined);
+      setMergeConfirm(false);
+      setIsImporting(false);
+      setPendingImport(undefined);
+      setIsSaving(false);
+      pendingOperation.current = false;
+      storedMap.current = undefined;
       setSaveConflict(undefined);
       setRebasedPending(false);
       setServerSnapshot(undefined);
@@ -1254,32 +1400,29 @@ export function EditorPage() {
           setMap(next);
           setSelectedId(next.sections[0]?.id ?? '');
           setServerSnapshot(undefined);
-          setSavedFingerprint('');
+          setSavedFingerprint(fingerprint(next));
           setLoadState('ready');
           return;
         }
 
-        if (!user || localSource) {
+        if (localSource) {
           const { map: local, error } = await readCachedMap();
           if (cancelled) return;
           if (error) {
             throw error instanceof Error ? error : new Error('로컬 템포맵을 읽지 못했습니다.');
           }
           if (local) {
+            storedMap.current = local;
             setMap(local);
             setSelectedId(local.sections[0]?.id ?? '');
             setSavedFingerprint(fingerprint(local));
             setLoadState('ready');
             return;
           }
-          const next = { ...createDefaultTempoMap(), id: tempoMapId };
-          setMap(next);
-          setSelectedId(next.sections[0]?.id ?? '');
-          setSavedFingerprint('');
-          setLoadState('ready');
-          return;
+          throw new Error('선택한 기기 템포맵이 없습니다. 저장한 목록에서 다시 선택하세요.');
         }
 
+        if (!user) throw new Error('프로젝트 템포맵을 열려면 로그인하세요.');
         // Start the best-effort cache read without allowing IndexedDB to delay or
         // override the authoritative server response. It is only consumed below
         // when fetch itself fails at the network boundary.
@@ -1289,19 +1432,29 @@ export function EditorPage() {
         });
 
         try {
-          const access = await client.get<components['schemas']['RepertoireAccessOut']>(
-            `/repertoire/${encodeURIComponent(tempoMapId)}/access`,
-          );
+          const access = await fetchProjectAccess(tempoMapId, request.signal);
           if (cancelled) return;
           setRemoteRole(access.role);
           let server: TempoMap;
           try {
-            server = await fetchServerMap(tempoMapId);
+            server = await fetchServerMap(tempoMapId, request.signal);
           } catch (error) {
+            if (
+              error instanceof ApiError &&
+              error.status === 422 &&
+              error.payload.code === 'tempo_map_recovery_required' &&
+              access.role !== 'member' &&
+              Number.isSafeInteger(error.payload.actualRevision) &&
+              (error.payload.actualRevision ?? 0) > 0
+            ) {
+              if (!cancelled) setLegacyRevision(error.payload.actualRevision);
+              throw error;
+            }
             if (!(error instanceof ApiError) || error.status !== 404) throw error;
             const revisions = await client
               .get<ServerTempoMap[]>(
                 `/repertoire/${encodeURIComponent(tempoMapId)}/tempomap/revisions`,
+                request.signal,
               )
               .catch((verificationError: unknown) => {
                 if (!isNetworkFailure(verificationError)) throw verificationError;
@@ -1312,7 +1465,7 @@ export function EditorPage() {
                   },
                 );
               });
-            if (revisions.length !== 0) throw error;
+            if (!Array.isArray(revisions) || revisions.length !== 0) throw error;
             if (access.role === 'member') {
               throw new Error(
                 '아직 템포맵이 없습니다. 프로젝트 리더에게 첫 템포맵 작성을 요청하세요.',
@@ -1322,10 +1475,37 @@ export function EditorPage() {
             server = createDefaultTempoMap(tempoMapId, 0);
           }
           if (cancelled) return;
+          if (recoveryKey && access.role !== 'member') {
+            try {
+              const raw = sessionStorage.getItem(recoveryKey);
+              if (raw) {
+                const data: unknown = JSON.parse(raw);
+                if (!data || typeof data !== 'object' || !('draft' in data) || !('base' in data))
+                  throw new Error('잘못된 임시 초안 형식입니다.');
+                assertValidTempoMap(data.draft);
+                assertValidTempoMap(data.base);
+                const draft = tempoMapContract(data.draft),
+                  base = tempoMapContract(data.base);
+                if (
+                  base.repertoireItemId === tempoMapId &&
+                  draft.repertoireItemId === tempoMapId &&
+                  draft.revision === base.revision &&
+                  fingerprint(draft) !== fingerprint(server)
+                )
+                  setRecovery({ base, draft });
+                else sessionStorage.removeItem(recoveryKey);
+              }
+            } catch {
+              setDraftWarning(
+                '이 탭의 임시 초안을 확인하지 못했습니다. 서버에서 확인한 버전을 열었습니다.',
+              );
+            }
+          }
+          storedMap.current = server;
           setMap(server);
           setSelectedId(server.sections[0]?.id ?? '');
           setServerSnapshot(server);
-          setSavedFingerprint(server.revision === 0 ? '' : fingerprint(server));
+          setSavedFingerprint(fingerprint(server));
           setLoadState('ready');
           if (server.revision > 0) {
             void cacheMap(server).then((cached) => {
@@ -1344,6 +1524,7 @@ export function EditorPage() {
               { cause: serverError },
             );
           }
+          storedMap.current = cached;
           setMap(cached);
           setSelectedId(cached.sections[0]?.id ?? '');
           setSavedFingerprint(fingerprint(cached));
@@ -1360,13 +1541,17 @@ export function EditorPage() {
     void load();
     return () => {
       cancelled = true;
+      request.abort();
+      sourceGeneration.current += 1;
     };
   }, [
     cacheMap,
     client,
+    fetchProjectAccess,
     fetchServerMap,
     localSource,
     reloadKey,
+    recoveryKey,
     remoteCacheScope,
     tempoMapId,
     user,
@@ -1374,7 +1559,23 @@ export function EditorPage() {
 
   const selectedIndex = map.sections.findIndex((section) => section.id === selectedId);
   const selected = map.sections[selectedIndex] ?? map.sections[0];
+  const selectedPattern = selected ? (selected.accentPattern ?? accentsFor(selected)) : [];
   const previousSection = map.sections[selectedIndex - 1];
+  const layout = useMemo(() => timelineLayout(map), [map]);
+  const adjustBoundary = (side: 'startMeasure' | 'endMeasure', value: number) => {
+    const start = side === 'startMeasure';
+    const adjacentIndex = selectedIndex + (start ? -1 : 1);
+    editMap((current) => ({
+      ...current,
+      sections: current.sections.map((section, index) =>
+        index === selectedIndex
+          ? { ...section, [side]: value }
+          : index === adjacentIndex
+            ? { ...section, [start ? 'endMeasure' : 'startMeasure']: value + (start ? -1 : 1) }
+            : section,
+      ),
+    }));
+  };
   const mergeBlockedByExpression = Boolean(previousSection?.fermata || previousSection?.breath);
   const expressionMeasureError =
     !Number.isInteger(newExpressionMeasure) ||
@@ -1384,7 +1585,7 @@ export function EditorPage() {
       : map.measureExpressions?.some((expression) => expression.measure === newExpressionMeasure)
         ? '이미 표현이 있는 마디입니다. 아래 설정을 편집하세요.'
         : undefined;
-  const validation = useMemo(() => validateTempoMap(map), [map]);
+  const validation = useMemo(() => validateEditableTempoMap(map), [map]);
   const preview = useMemo(() => {
     if (!validation.valid) {
       return {
@@ -1401,6 +1602,7 @@ export function EditorPage() {
       };
     }
   }, [map, validation]);
+  const duration = Math.round(preview.timeline?.totalDurationSec ?? 0);
   const isRemote = Boolean(user && !localSource && map.repertoireItemId !== 'local');
   const playbackPath = isRemote
     ? `/?repertoire=${encodeURIComponent(map.repertoireItemId)}`
@@ -1410,8 +1612,71 @@ export function EditorPage() {
     : scoreId
       ? `/scores/${encodeURIComponent(scoreId)}`
       : undefined;
-  const isDirty = fingerprint(map) !== savedFingerprint;
+  // A pristine first draft is safe to leave, but has no playable storage address.
+  const needsFirstSave =
+    (!tempoMapId && !newMapPath) || (isRemote && !isOfflineReadOnly && !serverSnapshot?.revision);
+  const mapFingerprint = useMemo(() => fingerprint(map), [map]);
+  const isDirty =
+    mapFingerprint !== savedFingerprint ||
+    (lengthText !== undefined && Number(lengthText) !== map.totalMeasures);
+  const lengthError =
+    lengthText !== undefined &&
+    (!Number.isSafeInteger(Number(lengthText)) ||
+      Number(lengthText) < 1 ||
+      Number(lengthText) > 100000)
+      ? '총 마디 수는 1부터 100000 사이의 정수로 입력하세요.'
+      : undefined;
   const shouldWarnAboutUnsavedChanges = loadState === 'ready' && isDirty;
+  const saveLocked = editLocked || (!isDirty && !needsFirstSave && !rebasedPending);
+  // Keep unsaved changes in this tab, never in server-approved offline snapshots.
+  const recoveryWarning =
+    isRemote && !isReadOnly && serverSnapshot && !recovery && isDirty && !validation.valid
+      ? '이 탭은 마지막으로 유효한 초안까지 복구할 수 있습니다. 오류를 수정하세요.'
+      : draftWarning;
+  const wroteRecovery = useRef(false);
+  useEffect(() => {
+    if (
+      !recoveryKey ||
+      !isRemote ||
+      isReadOnly ||
+      !serverSnapshot ||
+      loadState !== 'ready' ||
+      recovery
+    )
+      return;
+    if (!isDirty) {
+      if (wroteRecovery.current) discardRecovery();
+      wroteRecovery.current = false;
+      return;
+    }
+    if (!validation.valid) return;
+    let warning: string | undefined;
+    try {
+      sessionStorage.setItem(recoveryKey, JSON.stringify({ base: serverSnapshot, draft: map }));
+      wroteRecovery.current = true;
+    } catch {
+      warning =
+        '이 탭에서 초안을 임시 저장할 수 없습니다. 이 화면을 닫기 전에 저장하거나 내보내세요.';
+    }
+    let current = true;
+    queueMicrotask(() => {
+      if (current) setDraftWarning(warning);
+    });
+    return () => {
+      current = false;
+    };
+  }, [
+    recoveryKey,
+    isRemote,
+    isReadOnly,
+    loadState,
+    recovery,
+    isDirty,
+    serverSnapshot,
+    map,
+    validation.valid,
+    discardRecovery,
+  ]);
   const shouldBlockNavigation = useCallback<BlockerFunction>(
     ({ currentLocation, nextLocation }) =>
       shouldWarnAboutUnsavedChanges &&
@@ -1421,6 +1686,11 @@ export function EditorPage() {
     [shouldWarnAboutUnsavedChanges],
   );
   const blocker = useBlocker(shouldBlockNavigation);
+
+  function keepReviewingDraft() {
+    setSaveConflict(undefined);
+    if (blocker.state === 'blocked') blocker.reset();
+  }
 
   useBeforeUnload(
     useCallback(
@@ -1445,6 +1715,11 @@ export function EditorPage() {
     }
   }, [blocker, isSaving, saveConflict, shouldWarnAboutUnsavedChanges]);
 
+  useEffect(() => {
+    if (!newMapPath || isSaving || isDirty || blocker.state !== 'unblocked') return;
+    void navigate(newMapPath, { replace: true });
+  }, [newMapPath, isSaving, isDirty, blocker.state, navigate]);
+
   const applyServerMap = useCallback(
     async (next: TempoMap) => {
       setMap(next);
@@ -1453,13 +1728,18 @@ export function EditorPage() {
           ? current
           : (next.sections[0]?.id ?? ''),
       );
-      setServerSnapshot(next);
+      storedMap.current = next;
+      if (isRemote) {
+        discardRecovery();
+        setLegacyRevision(undefined);
+        setServerSnapshot(next);
+      }
       setSavedFingerprint(fingerprint(next));
       setRebasedPending(false);
       setUndoDelete(undefined);
-      await cacheMap(next);
+      if (isRemote) await cacheMap(next);
     },
-    [cacheMap],
+    [cacheMap, isRemote, discardRecovery],
   );
 
   const save = async (): Promise<boolean> => {
@@ -1472,6 +1752,12 @@ export function EditorPage() {
       });
       return false;
     }
+    if (pendingOperation.current || shortenTo !== undefined || lengthText !== undefined)
+      return false;
+    if (!isDirty && !rebasedPending && storedMap.current && storedMap.current.revision > 0) {
+      notify({ title: '저장할 변경이 없습니다.', tone: 'info' });
+      return true;
+    }
     if (!validation.valid || preview.error) {
       notify({
         title: '템포맵 오류를 먼저 고쳐 주세요.',
@@ -1480,41 +1766,73 @@ export function EditorPage() {
       });
       return false;
     }
+    const generation = sourceGeneration.current;
+    pendingOperation.current = true;
     setIsSaving(true);
     const draft = map;
+    let recentUpdateFailed = false;
     try {
       if (isRemote) {
-        const prepared =
-          serverSnapshot && draft.revision !== serverSnapshot.revision
-            ? rebaseTempoMapDraft(draft, serverSnapshot)
-            : draft;
+        const prepared = draft;
         const response = await client.put<ServerTempoMap>(
           `/repertoire/${prepared.repertoireItemId}/tempomap`,
           { expectedRevision: prepared.revision, data: prepared },
         );
+        if (sourceGeneration.current !== generation) return false;
         const saved = tempoMapFromServer(response, prepared.repertoireItemId);
         await applyServerMap(saved);
       } else {
+        setCacheNotice(undefined);
         const saved = { ...draft, revision: draft.revision + 1 };
-        await localDb.putTempoMap(saved);
-        localStorage.setItem('fmr.activeTempoMap', saved.id);
+        await localDb.putTempoMap(saved, undefined, storedMap.current?.revision ?? null);
+        if (sourceGeneration.current !== generation) return false;
+        storedMap.current = saved;
         setMap(saved);
         setSavedFingerprint(fingerprint(saved));
         setUndoDelete(undefined);
+        setRebasedPending(false);
+        try {
+          localStorage.setItem('fmr.activeTempoMap', saved.id);
+        } catch {
+          recentUpdateFailed = true;
+          const title = '템포맵은 저장했지만 최근 사용 기록을 갱신하지 못했습니다.';
+          // The first save and a pending navigation both unmount this editor.
+          if (tempoMapId && blocker.state === 'unblocked') setCacheNotice(title);
+          else
+            notify({ title, description: '개인 맵 목록에서 다시 열 수 있습니다.', tone: 'info' });
+        }
+        if (!tempoMapId && blocker.state === 'unblocked')
+          setNewMapPath('/editor/' + encodeURIComponent(saved.id) + '?source=local');
       }
-      notify({ title: '템포맵을 저장했습니다.', tone: 'success' });
+      if (sourceGeneration.current !== generation) return false;
+      if (!recentUpdateFailed) notify({ title: '템포맵을 저장했습니다.', tone: 'success' });
       return true;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409 && isRemote) {
+      if (sourceGeneration.current !== generation) return false;
+      if (error instanceof LocalTempoMapConflict && error.latest) {
+        const latest = tempoMapContract(error.latest);
+        setSaveConflict({
+          draft,
+          latest,
+          rebased: rebaseTempoMapDraft(draft, latest),
+          merged: combineTempoChanges(storedMap.current, draft, latest),
+        });
+      } else if (error instanceof ApiError && error.status === 409 && isRemote) {
         try {
           const latest = await fetchServerMap(draft.repertoireItemId);
           if (!latest) {
             throw new Error('서버 최신 revision을 찾지 못했습니다.', { cause: error });
           }
+          if (sourceGeneration.current !== generation) return false;
           const rebased = rebaseTempoMapDraft(draft, latest);
-          await cacheMap(rebased);
-          setServerSnapshot(latest);
-          setSaveConflict({ draft, latest, rebased });
+          await cacheMap(latest);
+          if (sourceGeneration.current !== generation) return false;
+          setSaveConflict({
+            draft,
+            latest,
+            rebased,
+            merged: combineTempoChanges(storedMap.current, draft, latest),
+          });
         } catch (refreshError) {
           notify({
             title: '충돌 후 서버 최신본을 불러오지 못했습니다.',
@@ -1526,13 +1844,16 @@ export function EditorPage() {
       } else {
         notify({
           title: '저장하지 못했습니다.',
-          description: error instanceof Error ? error.message : String(error),
+          description: storageErrorMessage(error),
           tone: 'danger',
         });
       }
       return false;
     } finally {
-      setIsSaving(false);
+      if (sourceGeneration.current === generation) {
+        pendingOperation.current = false;
+        setIsSaving(false);
+      }
     }
   };
 
@@ -1564,18 +1885,24 @@ export function EditorPage() {
     setNewExpressionMeasure(nextMeasure);
   };
 
+  const splitNumber = Number(splitMeasure);
+  const splitError =
+    selected &&
+    (!Number.isSafeInteger(splitNumber) ||
+      splitNumber <= selected.startMeasure ||
+      splitNumber > selected.endMeasure)
+      ? selected.startMeasure + 1 + '부터 ' + selected.endMeasure + ' 사이의 정수로 입력하세요.'
+      : undefined;
+
   const split = () => {
-    if (!selected) return;
+    if (!selected || splitError || editLocked) return;
     try {
       const nextId = crypto.randomUUID();
-      editMap((current) => splitTempoSection(current, selected.id, splitMeasure, nextId));
+      editMap(splitTempoSection(map, selected.id, splitNumber, nextId));
       setSelectedId(nextId);
       setSplitOpen(false);
     } catch (error) {
-      notify({
-        title: error instanceof Error ? error.message : String(error),
-        tone: 'danger',
-      });
+      setSplitFailure(error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -1583,64 +1910,178 @@ export function EditorPage() {
     if (!selected || mergeBlockedByExpression) return;
     const previous = map.sections[selectedIndex - 1];
     if (!previous) return;
-    editMap((current) => mergeTempoSectionWithPrevious(current, selected.id));
+    const musicalSettings = (section: TempoSection) =>
+      JSON.stringify([
+        section.bpm,
+        section.tempoChange,
+        section.beatUnit,
+        section.timeSignature,
+        section.accentPattern,
+        section.subdivision,
+      ]);
+    if (!mergeConfirm && musicalSettings(previous) !== musicalSettings(selected)) {
+      setMergeConfirm(true);
+      return;
+    }
+    setMergeConfirm(false);
+    const merged = mergeTempoSectionWithPrevious(map, selected.id);
+    setUndoDelete({
+      merged: true,
+      map,
+      after: fingerprint(merged),
+      selectedId: selected.id,
+      label: sectionTitle(selected, selectedIndex),
+    });
+    editMap(merged);
     setSelectedId(previous.id);
   };
 
   const removeSection = () => {
     if (!selected || map.sections.length === 1) return;
+    const result = deleteTempoSection(map, selected.id);
     setUndoDelete({
+      after: sectionLayout(result.map),
       map,
       selectedId: selected.id,
       label: selected.label ?? `${selected.startMeasure}–${selected.endMeasure}마디`,
     });
-    const result = deleteTempoSection(map, selected.id);
     editMap(result.map);
     setSelectedId(result.selectedId);
   };
 
-  const exportJson = () => {
-    const url = URL.createObjectURL(
-      new Blob([JSON.stringify(map, null, 2)], { type: 'application/json' }),
-    );
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `feelmyrythm-${map.id}.json`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+  const applyLength = (length: number) => {
+    const next = resizeTempoMap(map, length);
+    if (length < map.totalMeasures)
+      setUndoDelete({
+        map,
+        selectedId,
+        label: '마디 수',
+        resized: true,
+        after: sectionLayout(next),
+      });
+    setShortenTo(undefined);
+    setLengthText(undefined);
+    editMap(next);
+    if (!next.sections.some((section) => section.id === selectedId))
+      setSelectedId(next.sections.at(-1)?.id ?? '');
+  };
+  const commitLength = () => {
+    if (lengthText === undefined || lengthError || editLocked) return;
+    const length = Number(lengthText);
+    if (length === map.totalMeasures) {
+      setLengthText(undefined);
+      return;
+    }
+    if (resizeWarnings(map, length).length) {
+      setShortenTo(length);
+      return;
+    }
+    applyLength(length);
+  };
+  const exportJson = async () => {
+    if (!preview.timeline || lengthText !== undefined || isExporting) return;
+    setIsExporting(true);
+    try {
+      const body = new Blob([JSON.stringify(map)], { type: 'application/json' });
+      if (body.size > 8 * 1024 * 1024) {
+        notify({ title: '다시 가져올 수 있는 템포맵 크기는 8MB 이하입니다.', tone: 'danger' });
+        return;
+      }
+      const result = await downloadBlob(body, `feelmyrythm-${map.id}.json`);
+      if (result === 'saved') notify({ title: '템포맵을 저장했습니다.', tone: 'success' });
+      if (result === 'cancelled') notify({ title: '템포맵 저장을 취소했습니다.', tone: 'info' });
+    } catch {
+      notify({ title: fileSaveError, tone: 'danger' });
+    } finally {
+      setIsExporting(false);
+    }
   };
 
-  const importJson = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    if (isReadOnly) {
-      event.target.value = '';
+  function applyImportedMap(imported: TempoMap) {
+    setPendingImport(undefined);
+    setUndoDelete(undefined);
+    setLengthText(undefined);
+    setMap(imported);
+    setSelectedId(imported.sections[0]?.id ?? '');
+    notify({ title: '템포맵을 가져왔습니다.', tone: 'success' });
+  }
+
+  const importJson = async (source: { file: File } | { draft: TempoMap }) => {
+    const confirming = 'draft' in source;
+    if (confirming && source.draft !== pendingImport) return;
+    if (pendingOperation.current || (editLocked && !confirming) || isReadOnly) {
       notify({ title: '읽기 전용 상태에서는 가져올 수 없습니다.', tone: 'info' });
       return;
     }
+    if (confirming) setPendingImport(undefined);
+    const generation = sourceGeneration.current;
+    pendingOperation.current = true;
+    setIsImporting(true);
     try {
-      const imported: unknown = JSON.parse(await file.text());
-      assertValidTempoMap(imported);
-      expandTimeline(imported);
-      editMap({
-        ...imported,
-        id: map.id,
-        repertoireItemId: map.repertoireItemId,
-        revision: map.revision,
-      });
-      setSelectedId(imported.sections[0]?.id ?? '');
-      notify({ title: '템포맵을 가져왔습니다.', tone: 'success' });
+      let next: TempoMap;
+      if (!confirming) {
+        if (source.file.size > 8 * 1024 * 1024) throw new Error('8MB 이하의 템포맵을 선택하세요.');
+        const text = await source.file.text();
+        if (generation !== sourceGeneration.current) return;
+        const imported: unknown = JSON.parse(text);
+        assertWritableTempoMap(imported);
+        next = tempoMapContract({
+          ...imported,
+          id: map.id,
+          repertoireItemId: map.repertoireItemId,
+          revision: map.revision,
+        });
+      } else {
+        next = source.draft;
+      }
+      // Both reading the file and waiting for confirmation can outlive a role change.
+      if (isRemote) {
+        const access = await fetchProjectAccess(map.repertoireItemId);
+        if (generation !== sourceGeneration.current) return;
+        setRemoteRole(access.role);
+        if (access.role === 'member') {
+          notify({ title: '편집 권한이 변경되어 파일을 적용하지 않았습니다.', tone: 'info' });
+          return;
+        }
+      }
+      if (!confirming && isDirty) setPendingImport(next);
+      else applyImportedMap(next);
     } catch (error) {
+      if (generation !== sourceGeneration.current) return;
+      if (isRemote && error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+        setLoadError('이 곡에 접근할 권한이 없거나 곡이 삭제되었습니다.');
+        setLoadState('error');
+        return;
+      }
       notify({
-        title: '올바른 템포맵 JSON이 아닙니다.',
-        description: error instanceof Error ? error.message : String(error),
+        title: '템포맵 파일을 가져오지 못했습니다.',
+        description:
+          error instanceof SyntaxError
+            ? '올바른 템포맵 JSON이 아닙니다.'
+            : error instanceof Error
+              ? error.message
+              : String(error),
         tone: 'danger',
       });
     } finally {
-      event.target.value = '';
+      if (generation === sourceGeneration.current) {
+        pendingOperation.current = false;
+        setIsImporting(false);
+      }
     }
   };
 
+  const acceptDraft = (draft: TempoMap, latest: TempoMap) => {
+    storedMap.current = latest;
+    setMap(draft);
+    setSelectedId(draft.sections[0]?.id ?? '');
+    if (isRemote) setServerSnapshot(latest);
+    setSavedFingerprint(fingerprint(latest));
+    setUndoDelete(undefined);
+    setRebasedPending(true);
+    setSaveConflict(undefined);
+    if (blocker.state === 'blocked') blocker.reset();
+  };
   const saveLabel = rebasedPending ? '재기준 초안 저장' : isSaving ? '저장 중…' : '저장';
   const editorActions =
     loadState === 'ready' ? (
@@ -1650,28 +2091,59 @@ export function EditorPage() {
           type="file"
           accept="application/json,.json"
           hidden
-          disabled={isReadOnly}
-          onChange={(event) => void importJson(event)}
+          disabled={editLocked}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = '';
+            if (file) void importJson({ file });
+          }}
         />
-        <Button onClick={() => importRef.current?.click()} disabled={isReadOnly}>
+        {!isRemote && (
+          <Button
+            disabled={isSaving || isImporting}
+            onClick={() => setLibraryOpen(true)}
+            aria-haspopup="dialog"
+          >
+            개인 맵 목록
+          </Button>
+        )}
+        <Button onClick={() => importRef.current?.click()} disabled={editLocked}>
           <Upload size={17} aria-hidden /> 가져오기
         </Button>
-        <Button onClick={exportJson}>
+        <Button
+          onClick={() => void exportJson()}
+          disabled={!preview.timeline || lengthText !== undefined || isExporting || isImporting}
+          aria-describedby={
+            !preview.timeline || lengthText !== undefined ? 'tempo-export-blocked' : undefined
+          }
+        >
           <Download size={17} aria-hidden /> 내보내기
         </Button>
-        <Button variant="primary" onClick={() => void save()} disabled={isSaving || isReadOnly}>
+        <Button
+          variant="primary"
+          onClick={() => void save()}
+          disabled={saveLocked}
+          aria-busy={isSaving}
+        >
           <Save size={17} aria-hidden /> {saveLabel}
         </Button>
-        <Button onClick={() => void navigate(playbackPath)} disabled={isSaving}>
+        <Button
+          onClick={() => void navigate(playbackPath)}
+          disabled={needsFirstSave || isSaving || isImporting}
+        >
           <Play size={17} aria-hidden /> 메트로놈에서 열기
         </Button>
         {isRemote && !isOfflineReadOnly && serverSnapshot && serverSnapshot.revision > 0 ? (
-          <Button onClick={() => setHistoryOpen(true)} disabled={isSaving} aria-haspopup="dialog">
+          <Button
+            onClick={() => setHistoryOpen(true)}
+            disabled={isSaving || isImporting || !!recovery}
+            aria-haspopup="dialog"
+          >
             버전 기록
           </Button>
         ) : null}
         {scorePath ? (
-          <Button onClick={() => void navigate(scorePath)} disabled={isSaving}>
+          <Button onClick={() => void navigate(scorePath)} disabled={isSaving || isImporting}>
             <BookOpen size={17} aria-hidden /> 악보로 돌아가기
           </Button>
         ) : null}
@@ -1680,6 +2152,14 @@ export function EditorPage() {
 
   return (
     <div className="page editor-page" aria-busy={loadState === 'loading'}>
+      {libraryOpen && !isRemote && (
+        <LocalTempoMaps
+          current={localSource ? tempoMapId : undefined}
+          dirty={isDirty}
+          onUpdated={(next) => void applyServerMap(tempoMapContract(next))}
+          onClose={() => setLibraryOpen(false)}
+        />
+      )}
       <PageHeader
         eyebrow="Tempo map"
         title="템포맵 편집기"
@@ -1695,13 +2175,78 @@ export function EditorPage() {
       {loadState === 'error' ? (
         <Card className="error-panel" role="alert">
           <strong>템포맵을 불러오지 못했습니다.</strong>
+          {localSource && <Button onClick={() => setLibraryOpen(true)}>개인 맵 목록</Button>}
           <p>{loadError}</p>
+          {legacyRevision && tempoMapId && remoteRole !== 'member' ? (
+            <>
+              <p>
+                기존 버전 {legacyRevision}의 원본은 그대로 남습니다. 새 초안의 기본 박자와 길이는
+                이전 악보에서 가져온 값이 아닙니다. 실제 악보에 맞게 수정하거나 백업 JSON을
+                가져오세요.
+              </p>
+              <Button
+                onClick={() => {
+                  const fresh = createDefaultTempoMap(tempoMapId, legacyRevision);
+                  setMap(fresh);
+                  setSavedFingerprint('');
+                  setSelectedId(fresh.sections[0]?.id ?? '');
+                  setLoadState('ready');
+                }}
+              >
+                원본을 보존하고 새 버전 작성
+              </Button>
+            </>
+          ) : null}
           <Button onClick={() => setReloadKey((current) => current + 1)}>다시 시도</Button>
         </Card>
       ) : null}
 
       {loadState === 'ready' ? (
         <>
+          {isImporting && <p role="status">템포맵 파일을 확인하고 있습니다.</p>}
+          {(!preview.timeline || lengthText !== undefined) && (
+            <p id="tempo-export-blocked">
+              마디 수를 확정하고 오류를 고쳐야 다시 불러올 수 있는 JSON 파일로 내보낼 수 있습니다.
+            </p>
+          )}
+          {legacyRevision ? (
+            <Card role="status">
+              버전 {legacyRevision}을 보존한 새 초안입니다. 기본값을 악보와 대조한 뒤 저장하세요.
+            </Card>
+          ) : null}
+          {recoveryWarning ? <Card role="status">{recoveryWarning}</Card> : null}
+          {recovery && !isReadOnly && serverSnapshot ? (
+            <Card role="status">
+              <p>
+                이 탭에 저장하지 않은 초안이 있습니다. 같은 계정의 임시 초안이며 서버에는 반영되지
+                않았습니다.
+              </p>
+              <Button
+                onClick={() => {
+                  const { draft, base } = recovery;
+                  const latest = serverSnapshot;
+                  setRecovery(undefined);
+                  if (latest.revision !== base.revision) {
+                    setSaveConflict({
+                      draft,
+                      latest,
+                      rebased: rebaseTempoMapDraft(draft, latest),
+                      merged: combineTempoChanges(base, draft, latest),
+                    });
+                    setMap(draft);
+                    storedMap.current = base;
+                    setServerSnapshot(base);
+                    setSavedFingerprint(fingerprint(base));
+                  } else setMap({ ...draft, id: latest.id });
+                  setSelectedId(draft.sections[0]?.id ?? '');
+                  wroteRecovery.current = true;
+                }}
+              >
+                임시 초안 복구
+              </Button>
+              <Button onClick={discardRecovery}>임시 초안 버리기</Button>
+            </Card>
+          ) : null}
           {historyOpen && isRemote && !isOfflineReadOnly && serverSnapshot && user && remoteRole ? (
             <TempoMapHistory
               key={user.id + '/' + serverSnapshot.repertoireItemId}
@@ -1709,9 +2254,22 @@ export function EditorPage() {
               canManage={remoteRole !== 'member'}
               draftDirty={isDirty}
               onClose={() => setHistoryOpen(false)}
-              onRestore={(historical) => {
+              onRestore={(historical, latest) => {
                 if (isReadOnly || isDirty) return;
-                const draft = rebaseTempoMapDraft(historical, serverSnapshot);
+                setLengthText(undefined);
+                if (historical.revision === latest.revision) {
+                  void applyServerMap(latest);
+                  setHistoryOpen(false);
+                  notify({ title: '최신 버전 ' + latest.revision + '을 열었습니다.' });
+                  return;
+                }
+                if (latest.revision !== serverSnapshot.revision) {
+                  storedMap.current = latest;
+                  setServerSnapshot(latest);
+                  setSavedFingerprint(fingerprint(latest));
+                  void cacheMap(latest);
+                }
+                const draft = rebaseTempoMapDraft(historical, latest);
                 setMap(draft);
                 setSelectedId(draft.sections[0]?.id ?? '');
                 setUndoDelete(undefined);
@@ -1744,11 +2302,11 @@ export function EditorPage() {
             </Card>
           ) : null}
           <fieldset
-            disabled={isReadOnly}
+            disabled={editLocked}
             aria-label={isReadOnly ? '읽기 전용 편집기' : undefined}
             style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}
           >
-            <Card className="map-settings" aria-label="곡 전체 설정">
+            <Card id="tempo-settings" className="map-settings" aria-label="곡 전체 설정">
               <header>
                 <div>
                   <span className="eyebrow">Whole score</span>
@@ -1756,9 +2314,13 @@ export function EditorPage() {
                 </div>
                 <div className="cluster">
                   <StatusBadge tone={isDirty ? 'warning' : 'success'}>
-                    {isDirty ? '저장 안 됨' : '저장됨'}
+                    {isDirty ? '저장 안 됨' : needsFirstSave ? '새 초안' : '저장됨'}
                   </StatusBadge>
-                  <span className="revision-label">revision {map.revision}</span>
+                  <span className="revision-label">
+                    {needsFirstSave
+                      ? '저장한 뒤 메트로놈에서 열 수 있습니다.'
+                      : 'revision ' + map.revision}
+                  </span>
                 </div>
               </header>
               <div className="map-settings__grid">
@@ -1766,14 +2328,17 @@ export function EditorPage() {
                   label="총 마디 수"
                   type="number"
                   min={1}
-                  value={map.totalMeasures}
-                  error={issueFor(validation.issues, 'totalMeasures')}
-                  onChange={(event) => {
-                    const next = resizeTempoMap(map, Number(event.target.value));
-                    editMap(next);
-                    if (!next.sections.some((section) => section.id === selectedId)) {
-                      setSelectedId(next.sections[0]?.id ?? '');
+                  max={100000}
+                  value={lengthText ?? map.totalMeasures}
+                  error={lengthError ?? issueFor(validation.issues, 'totalMeasures')}
+                  onChange={(event) => setLengthText(event.target.value)}
+                  onBlur={commitLength}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      commitLength();
                     }
+                    if (event.key === 'Escape') setLengthText(undefined);
                   }}
                 />
                 <SelectField
@@ -1890,7 +2455,11 @@ export function EditorPage() {
                 </p>
               )}
             </Card>
-
+          </fieldset>
+          <fieldset
+            disabled={isSaving || isImporting}
+            style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}
+          >
             <Card className="timeline-card">
               <header className="timeline-card__header">
                 <div className="cluster">
@@ -1902,23 +2471,29 @@ export function EditorPage() {
                   )}
                 </div>
                 <div className="cluster">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="축소"
-                    onClick={() => setZoom((current) => Math.max(0.5, current - 0.25))}
-                  >
-                    <ZoomOut size={18} aria-hidden />
-                  </Button>
-                  <span className="fmr-tabular">{Math.round(zoom * 100)}%</span>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="확대"
-                    onClick={() => setZoom((current) => Math.min(3, current + 0.25))}
-                  >
-                    <ZoomIn size={18} aria-hidden />
-                  </Button>
+                  {!tableMode && (
+                    <>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        aria-label="축소"
+                        disabled={zoom <= 0.5}
+                        onClick={() => setZoom((current) => Math.max(0.5, current - 0.25))}
+                      >
+                        <ZoomOut size={18} aria-hidden />
+                      </Button>
+                      <span className="fmr-tabular">{Math.round(zoom * 100)}%</span>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        aria-label="확대"
+                        disabled={zoom >= 3}
+                        onClick={() => setZoom((current) => Math.min(3, current + 0.25))}
+                      >
+                        <ZoomIn size={18} aria-hidden />
+                      </Button>
+                    </>
+                  )}
                   <Button variant="ghost" onClick={() => setTableMode((current) => !current)}>
                     <Braces size={18} aria-hidden /> {tableMode ? '블록' : '표'}
                   </Button>
@@ -1936,7 +2511,7 @@ export function EditorPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {map.sections.map((section) => (
+                      {map.sections.map((section, index) => (
                         <tr
                           key={section.id}
                           className={
@@ -1947,10 +2522,11 @@ export function EditorPage() {
                             <button
                               type="button"
                               className="section-table__selector"
+                              aria-label={sectionRange(section, index)}
                               aria-pressed={section.id === selected?.id}
                               onClick={() => setSelectedId(section.id)}
                             >
-                              {section.label ?? '—'}
+                              {sectionTitle(section, index)}
                             </button>
                           </th>
                           <td>
@@ -1971,10 +2547,18 @@ export function EditorPage() {
                   </table>
                 </div>
               ) : (
-                <div className="measure-timeline">
+                <div
+                  className="measure-timeline"
+                  style={{ '--repeat-lanes': layout.laneCount } as React.CSSProperties}
+                >
                   <div
                     className="measure-timeline__track"
-                    style={{ width: `${Math.max(100, map.totalMeasures * 18 * zoom)}px` }}
+                    style={
+                      {
+                        width: `max(${map.totalMeasures * layout.perMeasure * zoom}px, ${map.totalMeasures * layout.repeatRemPerMeasure * zoom}rem)`,
+                        '--measure-size': 100 / map.totalMeasures + '%',
+                      } as React.CSSProperties
+                    }
                   >
                     {map.sections.map((section, index) => {
                       const left = ((section.startMeasure - 1) / map.totalMeasures) * 100;
@@ -1988,7 +2572,15 @@ export function EditorPage() {
                               ? 'tempo-block tempo-block--selected'
                               : 'tempo-block'
                           }
-                          title={sectionExpressionSummary(section) || undefined}
+                          title={
+                            sectionRange(section, index) +
+                            ' · ' +
+                            sectionBpm(section) +
+                            ' BPM ' +
+                            sectionExpressionSummary(section)
+                          }
+                          aria-label={sectionRange(section, index)}
+                          aria-pressed={section.id === selected?.id}
                           style={
                             {
                               left: `${left}%`,
@@ -1998,7 +2590,7 @@ export function EditorPage() {
                           }
                           onClick={() => setSelectedId(section.id)}
                         >
-                          <strong>{section.label ?? `S${index + 1}`}</strong>
+                          <strong>{sectionTitle(section, index)}</strong>
                           <span>
                             {section.startMeasure}–{section.endMeasure} · {sectionBpm(section)}
                           </span>
@@ -2008,21 +2600,20 @@ export function EditorPage() {
                         </button>
                       );
                     })}
-                    {map.jumps
-                      .filter((jump) => jump.type === 'repeat')
-                      .map((jump, index) => (
-                        <div
-                          key={index}
-                          className="repeat-arch"
-                          style={{
-                            left: `${((jump.startMeasure - 1) / map.totalMeasures) * 100}%`,
-                            width: `${((jump.endMeasure - jump.startMeasure + 1) / map.totalMeasures) * 100}%`,
-                          }}
-                          aria-label={`${jump.startMeasure}–${jump.endMeasure}마디 ${jump.times}회 반복`}
-                        >
-                          ×{jump.times}
-                        </div>
-                      ))}
+                    {layout.repeats.map((jump, index) => (
+                      <div
+                        key={index}
+                        className="repeat-arch"
+                        style={{
+                          top: `calc(var(--repeat-height) * ${-1 - jump.lane})`,
+                          left: `${((jump.startMeasure - 1) / map.totalMeasures) * 100}%`,
+                          width: `${((jump.endMeasure - jump.startMeasure + 1) / map.totalMeasures) * 100}%`,
+                        }}
+                        aria-label={`${jump.startMeasure}–${jump.endMeasure}마디 ${jump.times}회 반복`}
+                      >
+                        ×{jump.times}
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -2035,60 +2626,97 @@ export function EditorPage() {
                   <>
                     연주 순서로 <strong>{preview.timeline.entries.length}마디</strong> ·{' '}
                     <strong>
-                      {Math.floor(preview.timeline.totalDurationSec / 60)}분{' '}
-                      {Math.round(preview.timeline.totalDurationSec % 60)}초
+                      {Math.floor(duration / 60)}분 {duration % 60}초
                     </strong>
                   </>
                 ) : (
                   <span className="error-text">{preview.error}</span>
                 )}
               </footer>
+              {preview.timeline && (
+                <TempoMapPreview
+                  timeline={preview.timeline}
+                  map={map}
+                  select={(id) => {
+                    setSelectedId(id);
+                    focusTempoIssue('tempo-section', undefined);
+                  }}
+                />
+              )}
             </Card>
-
+          </fieldset>
+          <fieldset disabled={editLocked} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
             {!validation.valid ? (
               <Card className="validation-summary" role="alert" aria-labelledby="validation-title">
                 <strong id="validation-title">
                   저장 전 해결할 항목 {validation.issues.length}개
                 </strong>
                 <ul>
-                  {validation.issues.map((issue, index) => (
-                    <li key={`${issue.path}-${issue.code}-${index}`}>
-                      <code>{issue.path}</code> — {friendlyIssue(issue)}
-                    </li>
-                  ))}
+                  {validation.issues.map((issue, index) => {
+                    const target = issueLocation(map, issue);
+                    return (
+                      <li key={index}>
+                        <Button
+                          variant="ghost"
+                          onClick={() => {
+                            if (target.section) setSelectedId(target.section.id);
+                            focusTempoIssue(target.scope, target.field);
+                          }}
+                        >
+                          {target.name} · {friendlyIssue(issue)}
+                        </Button>
+                      </li>
+                    );
+                  })}
                 </ul>
               </Card>
             ) : null}
 
             {rebasedPending ? (
               <div className="editor-rebase-notice" role="status" aria-live="polite">
-                서버 revision {map.revision}에 재기준했습니다. 내용을 검토한 뒤 ‘재기준 초안 저장’을
-                눌러 명시적으로 반영하세요.
+                {isRemote ? '서버' : '기기'} revision {map.revision}에 재기준했습니다. 내용을 검토한
+                뒤 ‘재기준 초안 저장’을 눌러 명시적으로 반영하세요.
               </div>
             ) : null}
 
-            {undoDelete ? (
+            {undoDelete &&
+            undoDelete.after === (undoDelete.merged ? mapFingerprint : sectionLayout(map)) ? (
               <div className="editor-undo" role="status" aria-live="polite">
-                <span>‘{undoDelete.label}’ 구간을 삭제했습니다.</span>
+                <span>
+                  {undoDelete.merged
+                    ? '구간을 합쳤습니다. 다른 내용을 수정하기 전까지 되돌릴 수 있습니다.'
+                    : undoDelete.resized
+                      ? '마디 수를 줄였습니다.'
+                      : '‘' + undoDelete.label + '’ 구간을 삭제했습니다.'}
+                </span>
                 <Button
                   onClick={() => {
-                    editMap(undoDelete.map);
+                    editMap(
+                      undoDelete.merged
+                        ? undoDelete.map
+                        : restoreSectionLayout(undoDelete.map, map),
+                    );
                     setSelectedId(undoDelete.selectedId);
                     setUndoDelete(undefined);
                   }}
                 >
-                  <RotateCcw size={16} aria-hidden /> 삭제 취소
+                  <RotateCcw size={16} aria-hidden />{' '}
+                  {undoDelete.merged
+                    ? '합치기 취소'
+                    : undoDelete.resized
+                      ? '마디 수 복원'
+                      : '삭제 취소'}
                 </Button>
               </div>
             ) : null}
 
             {selected ? (
               <div className="editor-grid">
-                <Card className="section-properties">
+                <Card id="tempo-section" className="section-properties">
                   <header>
                     <div>
                       <span className="eyebrow">Selected section</span>
-                      <h2>{selected.label ?? '이름 없는 구간'}</h2>
+                      <h2>{sectionTitle(selected, selectedIndex)}</h2>
                     </div>
                     <div className="cluster section-order-actions">
                       <Button
@@ -2162,19 +2790,19 @@ export function EditorPage() {
                         )
                       }
                     />
-                    <EditorField
-                      label="시작 마디"
-                      type="number"
-                      value={selected.startMeasure}
-                      readOnly
-                      error={issueFor(validation.issues, `sections[${selectedIndex}].startMeasure`)}
+                    <TempoBoundary
+                      key={'start-' + selected.id + '-' + selected.startMeasure}
+                      section={selected}
+                      side="startMeasure"
+                      adjacent={previousSection}
+                      change={(value) => adjustBoundary('startMeasure', value)}
                     />
-                    <EditorField
-                      label="끝 마디"
-                      type="number"
-                      value={selected.endMeasure}
-                      readOnly
-                      error={issueFor(validation.issues, `sections[${selectedIndex}].endMeasure`)}
+                    <TempoBoundary
+                      key={'end-' + selected.id + '-' + selected.endMeasure}
+                      section={selected}
+                      side="endMeasure"
+                      adjacent={map.sections[selectedIndex + 1]}
+                      change={(value) => adjustBoundary('endMeasure', value)}
                     />
                     <EditorField
                       label="박자 분자"
@@ -2435,30 +3063,22 @@ export function EditorPage() {
                   <fieldset className="accent-editor">
                     <legend>박별 강세 패턴</legend>
                     <p>0은 무음, 1은 일반 박, 2는 강박입니다.</p>
-                    <div className="accent-grid">
-                      {(selected.accentPattern ?? accentsFor(selected)).map((accent, index) => (
-                        <SelectField
-                          key={index}
-                          label={`${index + 1}박`}
-                          value={accent}
-                          error={issueFor(
-                            validation.issues,
-                            `sections[${selectedIndex}].accentPattern[${index}]`,
-                          )}
-                          onChange={(event) => {
-                            const pattern = [...(selected.accentPattern ?? accentsFor(selected))];
-                            pattern[index] = Number(event.target.value) as Accent;
-                            editMap((current) =>
-                              updateSection(current, selected.id, { accentPattern: pattern }),
-                            );
-                          }}
-                        >
-                          <option value={0}>0 · 무음</option>
-                          <option value={1}>1 · 보통</option>
-                          <option value={2}>2 · 강박</option>
-                        </SelectField>
-                      ))}
-                    </div>
+                    {Array.from({ length: Math.ceil(selectedPattern.length / 16) }, (_, page) => (
+                      <AccentGroup
+                        key={selected.id + '-' + page + '-' + selectedPattern.length}
+                        first={page * 16}
+                        pattern={selectedPattern}
+                        issues={validation.issues}
+                        path={'sections[' + selectedIndex + '].accentPattern'}
+                        onChange={(index, accent) => {
+                          const pattern = [...selectedPattern];
+                          pattern[index] = accent;
+                          editMap((current) =>
+                            updateSection(current, selected.id, { accentPattern: pattern }),
+                          );
+                        }}
+                      />
+                    ))}
                     {issueFor(
                       validation.issues,
                       `sections[${selectedIndex}].accentPattern`,
@@ -2476,7 +3096,10 @@ export function EditorPage() {
                   <div className="section-actions">
                     <Button
                       onClick={() => {
-                        setSplitMeasure(Math.min(selected.endMeasure, selected.startMeasure + 1));
+                        setSplitFailure(undefined);
+                        setSplitMeasure(
+                          String(Math.min(selected.endMeasure, selected.startMeasure + 1)),
+                        );
                         setSplitOpen(true);
                       }}
                       disabled={selected.startMeasure === selected.endMeasure}
@@ -2545,7 +3168,11 @@ export function EditorPage() {
                   ) : (
                     <div className="jump-list">
                       {map.jumps.map((jump, index) => (
-                        <fieldset className="jump-editor" key={`${index}-${jump.type}`}>
+                        <fieldset
+                          id={'tempo-jump-' + index}
+                          className="jump-editor"
+                          key={`${index}-${jump.type}`}
+                        >
                           <legend>
                             {index + 1}. {JUMP_LABELS[jump.type]}
                           </legend>
@@ -2601,18 +3228,21 @@ export function EditorPage() {
               </div>
             ) : null}
 
-            <div className="editor-save-bar" aria-live="polite">
+            <div ref={saveBar} className="editor-save-bar" aria-live="polite">
               <span>
                 {rebasedPending
-                  ? `서버 revision ${map.revision}에 재기준했습니다. 검토 후 명시적으로 저장하세요.`
+                  ? `${isRemote ? '서버' : '기기'} revision ${map.revision}에 재기준했습니다. 검토 후 명시적으로 저장하세요.`
                   : isDirty
                     ? '저장되지 않은 변경이 있습니다.'
-                    : `revision ${map.revision} 저장됨`}
+                    : needsFirstSave
+                      ? '처음 저장하면 재생할 수 있습니다.'
+                      : `revision ${map.revision} 저장됨`}
               </span>
               <Button
                 variant="primary"
                 onClick={() => void save()}
-                disabled={isSaving || isReadOnly}
+                disabled={saveLocked}
+                aria-busy={isSaving}
               >
                 <Save size={17} aria-hidden /> {saveLabel}
               </Button>
@@ -2633,16 +3263,18 @@ export function EditorPage() {
           <Button
             variant="primary"
             onClick={() => void saveAndContinueNavigation()}
-            disabled={isSaving}
+            disabled={isSaving || isImporting}
+            aria-busy={isSaving}
           >
             <Save size={17} aria-hidden /> {isSaving ? '저장 중…' : '저장 후 이동'}
           </Button>
           <Button
             variant="danger"
             onClick={() => {
+              discardRecovery();
               if (blocker.state === 'blocked') blocker.proceed();
             }}
-            disabled={isSaving}
+            disabled={isSaving || isImporting}
           >
             변경 버리고 이동
           </Button>
@@ -2650,7 +3282,7 @@ export function EditorPage() {
             onClick={() => {
               if (blocker.state === 'blocked') blocker.reset();
             }}
-            disabled={isSaving}
+            disabled={isSaving || isImporting}
           >
             계속 편집
           </Button>
@@ -2670,65 +3302,103 @@ export function EditorPage() {
             min={(selected?.startMeasure ?? 1) + 1}
             max={selected?.endMeasure}
             value={splitMeasure}
-            onChange={(event) => setSplitMeasure(Number(event.target.value))}
+            error={splitError}
+            onChange={(event) => {
+              setSplitMeasure(event.target.value);
+              setSplitFailure(undefined);
+            }}
           />
-          <Button variant="primary" onClick={split}>
+          {splitFailure && <p role="alert">{splitFailure}</p>}
+          <Button variant="primary" disabled={!!splitError || editLocked} onClick={split}>
             <Scissors size={18} aria-hidden /> 나누기
           </Button>
         </div>
       </Modal>
 
       <Modal
-        open={Boolean(loadConflict)}
-        onOpenChange={() => undefined}
-        title="같은 revision의 내용이 다릅니다"
-        description="로컬 초안과 서버본 중 사용할 내용을 직접 선택해야 합니다. 자동으로 덮어쓰지 않습니다."
+        open={shortenTo !== undefined}
+        onOpenChange={(open) => {
+          if (!open) {
+            setLengthText(undefined);
+            setShortenTo(undefined);
+          }
+        }}
+        title="마디 수를 줄일까요?"
+        description="범위를 벗어나는 마디별 표현과 이동 지시는 삭제하지 않습니다. 저장 전에 위치를 고치세요."
       >
-        {loadConflict ? (
-          <div className="conflict-dialog">
-            <div className="conflict-compare">
-              <div>
-                <strong>로컬 초안 · revision {loadConflict.local.revision}</strong>
-                <span>첫 구간 {loadConflict.local.sections[0]?.bpm ?? '—'} BPM</span>
-              </div>
-              <div>
-                <strong>서버본 · revision {loadConflict.server.revision}</strong>
-                <span>첫 구간 {loadConflict.server.sections[0]?.bpm ?? '—'} BPM</span>
-              </div>
-            </div>
-            <div className="conflict-actions">
-              <Button
-                onClick={() => {
-                  const chosen = loadConflict.local;
-                  setMap(chosen);
-                  setSelectedId(chosen.sections[0]?.id ?? '');
-                  setSavedFingerprint(fingerprint(loadConflict.server));
-                  setLoadConflict(undefined);
-                  void cacheMap(chosen);
-                }}
-              >
-                로컬 초안 사용
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  const chosen = loadConflict.server;
-                  setLoadConflict(undefined);
-                  void applyServerMap(chosen);
-                }}
-              >
-                서버본 사용
-              </Button>
-            </div>
-          </div>
+        {shortenTo !== undefined ? (
+          <>
+            <ul>
+              {resizeWarnings(map, shortenTo).map((message, i) => (
+                <li key={i}>{message}</li>
+              ))}
+            </ul>
+            <Button
+              onClick={() => {
+                setLengthText(undefined);
+                setShortenTo(undefined);
+              }}
+            >
+              취소
+            </Button>
+            <Button variant="danger" onClick={() => applyLength(shortenTo)}>
+              마디 줄이기
+            </Button>
+          </>
         ) : null}
+      </Modal>
+      <Modal
+        open={!!pendingImport}
+        onOpenChange={(open) => {
+          if (!open) setPendingImport(undefined);
+        }}
+        title="파일로 초안을 바꿀까요?"
+        description="아직 저장하지 않은 변경이 사라집니다. 저장해 둔 버전은 다음 저장 전까지 유지됩니다."
+      >
+        {pendingImport && (
+          <p>
+            가져올 파일 · {pendingImport.totalMeasures}마디, 구간 {pendingImport.sections.length}개
+          </p>
+        )}
+        <Button onClick={() => setPendingImport(undefined)}>취소</Button>
+        <Button
+          variant="danger"
+          onClick={() => pendingImport && void importJson({ draft: pendingImport })}
+        >
+          초안 바꾸기
+        </Button>
+      </Modal>
+
+      <Modal
+        open={mergeConfirm}
+        onOpenChange={setMergeConfirm}
+        title="이전 구간 설정으로 합칠까요?"
+        description="뒤 구간의 박자·속도·강세·분할이 앞 구간의 설정으로 바뀝니다."
+      >
+        {selected && previousSection ? (
+          <>
+            <p>
+              {selected.startMeasure}–{selected.endMeasure}마디 현재 설정 · {mergeSummary(selected)}
+            </p>
+            <p>합친 뒤 · {mergeSummary(previousSection)}</p>
+            {selected.fermata || selected.breath ? (
+              <p>뒤 구간 끝의 페르마타와 쉼표는 유지합니다.</p>
+            ) : null}
+          </>
+        ) : null}
+        <Button onClick={() => setMergeConfirm(false)}>취소</Button>
+        <Button variant="danger" onClick={mergePrevious}>
+          이전 설정으로 합치기
+        </Button>
       </Modal>
 
       <Modal
         open={Boolean(saveConflict)}
-        onOpenChange={() => undefined}
+        onOpenChange={(open) => {
+          if (!open) keepReviewingDraft();
+        }}
         title="저장 충돌을 해결하세요"
-        description="다른 멤버가 먼저 저장했습니다. 서버 최신본을 사용하거나 내 초안을 최신 revision에 재기준할 수 있습니다."
+        description="다른 곳에서 먼저 저장했습니다. 내 초안 전체로 교체하면 아래 최신본의 차이가 사라집니다. 닫으면 현재 초안을 유지합니다."
       >
         {saveConflict ? (
           <div className="conflict-dialog">
@@ -2738,15 +3408,32 @@ export function EditorPage() {
                 <span>첫 구간 {saveConflict.draft.sections[0]?.bpm ?? '—'} BPM</span>
               </div>
               <div>
-                <strong>서버 최신본 · revision {saveConflict.latest.revision}</strong>
+                <strong>
+                  {isRemote ? '서버' : '기기'} 최신본 · revision {saveConflict.latest.revision}
+                </strong>
                 <span>첫 구간 {saveConflict.latest.sections[0]?.bpm ?? '—'} BPM</span>
               </div>
             </div>
             <p className="subtle">
               재기준은 아직 저장이 아닙니다. 편집기로 돌아가 내용을 검토한 뒤 ‘재기준 초안 저장’을
-              눌러야 서버에 반영됩니다.
+              눌러야 반영됩니다.
             </p>
+            <ul>
+              {compareTempoContent(saveConflict.latest, saveConflict.draft).map((row) => (
+                <li key={row.key}>
+                  <strong>{row.key}</strong>
+                  <p>최신본 {row.previous ?? '없음'}</p>
+                  <p>내 초안 {row.next ?? '없음'}</p>
+                </li>
+              ))}
+            </ul>
             <div className="conflict-actions">
+              <Button onClick={keepReviewingDraft}>내 초안 계속 검토</Button>
+              {saveConflict.merged ? (
+                <Button onClick={() => acceptDraft(saveConflict.merged!, saveConflict.latest)}>
+                  겹치지 않는 변경 합치기
+                </Button>
+              ) : null}
               <Button
                 onClick={() => {
                   const latest = saveConflict.latest;
@@ -2754,19 +3441,12 @@ export function EditorPage() {
                   void applyServerMap(latest);
                 }}
               >
-                서버 최신본 불러오기
+                {isRemote ? '서버' : '기기'} 최신본 불러오기
               </Button>
               <Button
                 variant="primary"
                 onClick={() => {
-                  const { rebased, latest } = saveConflict;
-                  setMap(rebased);
-                  setSelectedId(rebased.sections[0]?.id ?? '');
-                  setServerSnapshot(latest);
-                  setSavedFingerprint(fingerprint(latest));
-                  setRebasedPending(true);
-                  setSaveConflict(undefined);
-                  void cacheMap(rebased);
+                  acceptDraft(saveConflict.rebased, saveConflict.latest);
                 }}
               >
                 내 초안을 최신 revision에 재기준

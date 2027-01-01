@@ -4,7 +4,13 @@ export const ANDROID_PACKAGE_NAME: string;
 export function normalizeTeamID(value: string): string;
 export function normalizeCertificateFingerprint(value: string): string;
 export function parseKeytoolCertificateFingerprint(output: string): string;
-export function buildAssociationFiles(values: { teamID: string; certificateFingerprint: string }): {
+interface AssociationValues {
+  teamID: string;
+  certificateFingerprint: string;
+  previousCertificateFingerprint?: string;
+  development?: boolean;
+}
+export function buildAssociationFiles(values: AssociationValues): {
   appleAppSiteAssociation: {
     applinks: {
       apps: never[];
@@ -26,5 +32,5 @@ export function buildAssociationFiles(values: { teamID: string; certificateFinge
 
 export function writeAssociationFiles(
   outputDirectory: string,
-  values: { teamID: string; certificateFingerprint: string },
+  values: AssociationValues,
 ): Promise<string>;

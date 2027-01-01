@@ -1,2 +1,3 @@
 *.pdf binary
 *.mxl binary
+scripts/portfolio-auth-mode.sh text eol=lf

@@ -159,14 +159,24 @@ function readNavigation(measures: Measure[], warn: Warn): JumpDirective[] {
       const insert = (type: 'dc' | 'ds', target?: string) => {
         const fine = words.includes('alfine'),
           coda = words.includes('alcoda');
-        const existing = commands.find(
-          (c) => c.type === type && c.measure === measure && c.target === target,
-        );
-        if (existing) {
-          existing.fine ||= fine;
-          existing.coda ||= coda;
-        } else
-          commands.push({ type, measure, ...(target !== undefined ? { target } : {}), fine, coda });
+        const name = type === 'ds' ? (target ?? '') : undefined;
+        if (
+          !commands.some(
+            (item) =>
+              item.type === type &&
+              item.measure === measure &&
+              item.target === name &&
+              item.fine === fine &&
+              item.coda === coda,
+          )
+        )
+          commands.push({
+            type,
+            measure,
+            ...(name === undefined ? {} : { target: name }),
+            fine,
+            coda,
+          });
       };
       for (const sound of sounds) {
         const dc = sound.getAttribute('dacapo')?.toLowerCase() === 'yes';
@@ -233,10 +243,18 @@ function readNavigation(measures: Measure[], warn: Warn): JumpDirective[] {
     }
   }
   const kinds = new Map<number, Set<Command['type']>>();
+  const choices = new Map<number, string[]>();
   for (const command of commands) {
     const group = kinds.get(command.measure) ?? new Set<Command['type']>();
     group.add(command.type);
     kinds.set(command.measure, group);
+    const names = choices.get(command.measure) ?? [];
+    names.push(
+      (command.type === 'dc' ? 'D.C.' : 'D.S. ' + (command.target || 'Segno').slice(0, 64)) +
+        (command.fine ? ' al Fine' : '') +
+        (command.coda ? ' al Coda' : ''),
+    );
+    choices.set(command.measure, names);
   }
   const trigger = triggers.length === 1 ? triggers[0] : undefined;
   const destination = trigger ? resolveMarker(codas, trigger.name) : undefined;
@@ -248,6 +266,16 @@ function readNavigation(measures: Measure[], warn: Warn): JumpDirective[] {
   for (const command of commands) {
     if (kinds.get(command.measure)!.size !== 1) {
       warn(command.measure + '마디에 D.C.와 D.S.가 함께 지정되어 두 이동을 생략했습니다.');
+      continue;
+    }
+    const alternatives = choices.get(command.measure)!;
+    if (alternatives.length > 1) {
+      warn(
+        command.measure +
+          '마디의 목적지 또는 종료 조건이 다릅니다. ' +
+          alternatives.slice(0, 4).sort().join(' / ') +
+          ' 중 하나를 편집기에서 선택하세요. 이동은 보류합니다.',
+      );
       continue;
     }
     const infer = commands.length === 1 && !command.fine && !command.coda;

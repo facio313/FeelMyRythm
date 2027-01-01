@@ -43,6 +43,7 @@ class TimestampMixin:
 
 class User(TimestampMixin, Base):
     __tablename__ = "users"
+    __table_args__ = (Index("uq_users_deletion_review_hash", "deletion_review_hash", unique=True),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
@@ -55,6 +56,8 @@ class User(TimestampMixin, Base):
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     email_verification_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     password_reset_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deletion_review_hash: Mapped[str | None] = mapped_column(String(64))
+    deletion_scope: Mapped[str | None] = mapped_column(String(64))
     account_delete_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     auth_generation: Mapped[int] = mapped_column(Integer, default=0)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -119,7 +122,7 @@ class RepertoireItem(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    title: Mapped[str] = mapped_column(String(240))
+    title: Mapped[str] = mapped_column(String(255))
     composer: Mapped[str] = mapped_column(String(180), default="")
     notes: Mapped[str] = mapped_column(Text, default="")
 
@@ -151,7 +154,7 @@ class Score(TimestampMixin, Base):
     kind: Mapped[str] = mapped_column(String(16))
     instrument: Mapped[str] = mapped_column(String(120), default="")
     filename: Mapped[str] = mapped_column(String(255))
-    content_type: Mapped[str] = mapped_column(String(120))
+    content_type: Mapped[str] = mapped_column(String(128))
     storage_key: Mapped[str] = mapped_column(String(512), unique=True)
     staging_key: Mapped[str | None] = mapped_column(String(512), unique=True, index=True)
     upload_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -268,6 +271,7 @@ class Todo(TimestampMixin, Base):
         ForeignKey("practice_logs.id", ondelete="CASCADE"), index=True
     )
     content: Mapped[str] = mapped_column(Text)
+    legacy_assignee: Mapped[str | None] = mapped_column(String(64))
     assignee_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     due_date: Mapped[date | None] = mapped_column(Date)
     done: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -287,6 +291,9 @@ class PracticeSession(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(16), default="idle")
     anchor_measure: Mapped[int | None] = mapped_column(Integer)
     anchor_pass: Mapped[int | None] = mapped_column(Integer)
+    transport_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    count_in: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    expected_end_ns: Mapped[int | None] = mapped_column(BigInteger)
     server_start_time_ns: Mapped[int | None] = mapped_column(BigInteger)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

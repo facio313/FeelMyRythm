@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from './api';
+import { penStrokes } from './scoreAnnotations';
 import {
+  annotationFromRecord,
   canonicalMeasureNumber,
   createOmrDraft,
   deleteAnnotation,
+  downloadScore,
+  getScoreSettings,
   getMeasureMap,
   listAnnotations,
   listRepertoireAnnotations,
@@ -37,22 +41,129 @@ const score: ScoreRecord = {
   updatedAt: '2026-08-14T00:00:00Z',
 };
 
-const client = (): ApiClient =>
-  new ApiClient(
-    () => ({
-      accessToken: 'access-token',
-      refreshToken: 'refresh-token',
-      tokenType: 'bearer',
-      expiresIn: 3600,
-    }),
+const client = (): ApiClient => {
+  const tokens = {
+    accessToken: 'access-token',
+    refreshToken: 'refresh-token',
+    tokenType: 'bearer' as const,
+    expiresIn: 3600,
+  };
+  return new ApiClient(
+    () => tokens,
     () => undefined,
   );
+};
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe('score API', () => {
+  it('preserves a legacy pen source and restores independently positioned strokes with author and scope intact', () => {
+    const data = {
+      page: 2,
+      strokes: [
+        [
+          { x: 0, y: 0.2 },
+          { x: 1, y: 0.3 },
+        ],
+        {
+          points: [
+            [0.2, 0.6],
+            [0.3, 0.7],
+          ],
+        },
+        {
+          page: 4,
+          points: [
+            [0.4, 0.8],
+            [0.5, 0.9],
+          ],
+        },
+        {
+          page: 1,
+          points: [
+            [0.5, 0.4],
+            [640, 560],
+            [0.5, 0.7],
+          ],
+        },
+      ],
+    };
+    const record = {
+      id: 'old',
+      scoreId: 'score-1',
+      authorId: 'member',
+      authorName: '악장',
+      scope: 'project' as const,
+      revision: 4,
+      createdAt: score.createdAt,
+      updatedAt: score.updatedAt,
+      data,
+    };
+    const note = annotationFromRecord(record);
+    expect(note).toMatchObject({
+      id: 'old',
+      scoreId: 'score-1',
+      kind: 'pen',
+      page: 2,
+      authorId: 'member',
+      authorName: '악장',
+      scope: 'project',
+      revision: 4,
+    });
+    expect(note.legacyPen).toMatchObject({ source: data, unreadable: 1, pages: [2, 4] });
+    expect(penStrokes(note, 1)).toEqual([]);
+    expect(penStrokes(note, 2)).toEqual([
+      data.strokes[0],
+      [
+        { x: 0.2, y: 0.6 },
+        { x: 0.3, y: 0.7 },
+      ],
+    ]);
+    expect(penStrokes(note, 4)).toEqual([
+      [
+        { x: 0.4, y: 0.8 },
+        { x: 0.5, y: 0.9 },
+      ],
+    ]);
+    for (const source of [
+      { strokes: [] },
+      {
+        strokes: [
+          {
+            points: [
+              [0, 0],
+              [1, 1],
+            ],
+          },
+        ],
+      },
+      {
+        page: 0,
+        strokes: [
+          [
+            [0, 0],
+            [1, 1],
+          ],
+        ],
+      },
+    ]) {
+      const old = annotationFromRecord({ ...record, scope: 'private', data: source });
+      expect(old).toMatchObject({
+        kind: 'pen',
+        scope: 'private',
+        legacyPen: { source, lines: [], pages: [] },
+      });
+      expect(penStrokes(old, 1)).toEqual([]);
+    }
+    const current = annotationFromRecord({
+      ...record,
+      data: { kind: 'pen', page: 3, payload: { points: data.strokes[0] } },
+    });
+    expect(current.legacyPen).toBeUndefined();
+    expect(penStrokes(current, 3)).toEqual([data.strokes[0]]);
+  });
   it('keeps a canonical measure while switching scores with numbering offsets', () => {
     expect(canonicalMeasureNumber(1, 10)).toBe(11);
     expect(scoreMeasureNumber(11, 10)).toBe(1);
@@ -92,6 +203,105 @@ describe('score API', () => {
     });
     expect(map.sections[0]).toMatchObject({ label: 'Etude', bpm: 72 });
   });
+
+  it('reads a consistent score/map pair and distinguishes a deleted score from an absent map', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ score, measureMap: null }))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'measure map not found' }, 404))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'score not found' }, 404));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(getScoreSettings(client(), score.id)).resolves.toEqual({
+      score,
+      omrEnabled: false,
+      measureMap: undefined,
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toMatch(/\/scores\/score-1\/settings$/);
+    await expect(getMeasureMap(client(), score.id)).resolves.toBeUndefined();
+    await expect(getMeasureMap(client(), score.id)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it.each([
+    ['%PDF-x', 'application/pdf', 40, '크기'],
+    ['<html>', 'text/html', 6, '문서'],
+    ['<html>', 'application/pdf', 6, 'PDF'],
+  ] as const)(
+    'rejects incorrect successful downloads of %s (%s)',
+    async (body, type, sizeBytes, message) => {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse({ url: 'https://example.invalid/signed' }))
+        .mockResolvedValueOnce(new Response(body, { headers: { 'Content-Type': type } }));
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(downloadScore(client(), { ...score, sizeBytes })).rejects.toThrow(message);
+    },
+  );
+
+  it.each([403, 404, 410])(
+    'distinguishes an expired link (%i) from a deleted score',
+    async (status) => {
+      const cancel = new AbortController();
+      const request = vi.fn<typeof fetch>();
+      vi.stubGlobal('fetch', request);
+      for (const removed of [true, false]) {
+        request
+          .mockResolvedValueOnce(jsonResponse({ url: 'https://example.invalid/signed' }))
+          .mockResolvedValueOnce(new Response('', { status }))
+          .mockResolvedValueOnce(
+            removed ? jsonResponse({ detail: 'score not found' }, 404) : jsonResponse(score),
+          );
+        const result = downloadScore(client(), score, cancel.signal);
+        if (removed) await expect(result).rejects.toMatchObject({ status: 404 });
+        else await expect(result).rejects.toThrow('악보 다운로드 실패');
+        expect(request.mock.calls.at(-1)?.[0]).toMatch(/\/scores\/score-1$/);
+        expect(request.mock.calls.at(-1)?.[1]?.signal).toBeInstanceOf(AbortSignal);
+      }
+    },
+  );
+
+  it('passes cancellation through both the authenticated target and raw download', async () => {
+    const cancel = new AbortController();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ url: 'https://example.invalid/signed' }))
+      .mockResolvedValueOnce(
+        new Response('%PDF-x', { headers: { 'Content-Type': 'application/octet-stream' } }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      downloadScore(client(), { ...score, sizeBytes: 6 }, cancel.signal),
+    ).resolves.toMatchObject({ type: 'application/pdf' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every((call) => call[1]?.signal instanceof AbortSignal)).toBe(true);
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toBeUndefined();
+  });
+
+  it.each([0, 1])(
+    'aborts the in-flight download stage %i when the caller cancels',
+    async (stage) => {
+      const cancel = new AbortController();
+      const request = vi.fn<typeof fetch>();
+      if (stage === 1)
+        request.mockResolvedValueOnce(jsonResponse({ url: 'https://example.invalid/signed' }));
+      let observed: AbortSignal | null | undefined;
+      let started!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      request.mockImplementationOnce(async (_url, init) => {
+        observed = init?.signal;
+        started();
+        return new Promise<Response>(() => {});
+      });
+      vi.stubGlobal('fetch', request);
+      const pending = downloadScore(client(), score, cancel.signal);
+      await ready;
+      cancel.abort();
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(observed?.aborted).toBe(true);
+      expect(request).toHaveBeenCalledTimes(stage + 1);
+    },
+  );
 
   it('updates score kind and instrument metadata', async () => {
     const updated = { ...score, kind: 'part' as const, instrument: 'Violin' };
@@ -171,16 +381,195 @@ describe('score API', () => {
     await expect(
       uploadScore(client(), score.repertoireId, file, {
         contentType: file.type,
-        kind: 'full',
+        kind: 'part',
+        instrument: 'Cello I',
       }),
     ).resolves.toEqual(score);
 
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({
+        filename: file.name,
+        contentType: file.type,
+        sizeBytes: file.size,
+        kind: 'part',
+        instrument: 'Cello I',
+      }),
+    );
     expect(fetchMock).toHaveBeenNthCalledWith(2, 'https://uploads.example/score.pdf', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/pdf', 'x-upload-token': 'signed' },
       body: file,
     });
     expect(fetchMock.mock.calls[2]?.[1]?.body).toBe(JSON.stringify({ sizeBytes: file.size }));
+  });
+
+  it.each([false, true])(
+    'retains a committed score after lost completion responses (both lost %s)',
+    async (bothLost) => {
+      const file = new File(['pdf'], 'score.pdf', { type: score.contentType });
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              scoreId: score.id,
+              uploadUrl: 'https://uploads.example/score.pdf',
+              method: 'PUT',
+              headers: {},
+            },
+            201,
+          ),
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      if (bothLost) fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      fetchMock.mockResolvedValueOnce(jsonResponse(score));
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(
+        uploadScore(client(), score.repertoireId, file, { contentType: file.type, kind: 'full' }),
+      ).resolves.toEqual(score);
+      expect(
+        fetchMock.mock.calls
+          .slice(2, 4)
+          .map(([url]) =>
+            typeof url === 'string' ? url : url instanceof URL ? url.href : url.url,
+          ),
+      ).toEqual([
+        expect.stringContaining('/scores/score-1/complete'),
+        expect.stringContaining('/scores/score-1/complete'),
+      ]);
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+      if (bothLost) expect(fetchMock.mock.calls.at(-1)?.[0]).toMatch(/\/scores\/score-1$/);
+    },
+  );
+
+  it.each(['transfer', 'confirmation'])(
+    'identifies server capacity failures during %s without retrying a full volume',
+    async (phase) => {
+      const file = new File(['pdf'], 'score.pdf', { type: 'application/pdf' });
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        jsonResponse(
+          {
+            scoreId: score.id,
+            uploadUrl: 'https://uploads.example/score.pdf',
+            method: 'PUT',
+            headers: {},
+          },
+          201,
+        ),
+      );
+      if (phase === 'confirmation')
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ detail: 'full' }, 507))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(
+        uploadScore(client(), score.repertoireId, file, { contentType: file.type, kind: 'part' }),
+      ).rejects.toThrow(/서버 저장 공간/);
+      expect(fetchMock).toHaveBeenCalledTimes(phase === 'transfer' ? 3 : 4);
+      expect(fetchMock.mock.lastCall?.[0]).toContain('/scores/score-1?pendingOnly=true');
+      expect(fetchMock.mock.lastCall?.[1]?.method).toBe('DELETE');
+    },
+  );
+
+  it('cancels a presign still waiting for the server without starting a file transfer', async () => {
+    const controller = new AbortController();
+    const file = new File(['pdf'], 'score.pdf', { type: 'application/pdf' });
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      if (!init?.signal) throw new Error('missing abort signal');
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('Cancelled', 'AbortError')),
+          { once: true },
+        );
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const upload = uploadScore(client(), score.repertoireId, file, {
+      contentType: file.type,
+      kind: 'part',
+      signal: controller.signal,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    controller.abort();
+    await expect(upload).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it.each(['PUT', 'POST'])(
+    'can cancel %s at the end of transfer and retry the same file without deleting a committed score',
+    async (method) => {
+      const file = new File(['pdf'], 'score.pdf', { type: 'application/pdf' });
+      const controller = new AbortController();
+      const target = {
+        scoreId: score.id,
+        uploadUrl: 'https://uploads.example/part',
+        method,
+        headers: {},
+        fields: {},
+      };
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse(target, 201))
+        .mockImplementationOnce(async () => {
+          controller.abort();
+          return new Response(null, { status: 204 });
+        })
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        .mockResolvedValueOnce(jsonResponse(target, 201))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        .mockResolvedValueOnce(jsonResponse(score));
+      vi.stubGlobal('fetch', fetchMock);
+      const request = client();
+      await expect(
+        uploadScore(request, score.repertoireId, file, {
+          contentType: file.type,
+          kind: 'part',
+          signal: controller.signal,
+        }),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fetchMock.mock.calls[2]?.[0]).toMatch(/pendingOnly=true$/);
+      expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('DELETE');
+      const retry = new AbortController();
+      await expect(
+        uploadScore(request, score.repertoireId, file, {
+          contentType: file.type,
+          kind: 'part',
+          signal: retry.signal,
+          onPhase: (phase) => {
+            if (phase === 'confirming') retry.abort();
+          },
+        }),
+      ).resolves.toEqual(score);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+      expect(fetchMock.mock.calls[5]?.[0]).toMatch(/score-1\/complete$/);
+    },
+  );
+
+  it('keeps a proxy upload rejection identifiable when the response is HTML', async () => {
+    const file = new File(['pdf'], 'score.pdf', { type: 'application/pdf' });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            scoreId: score.id,
+            uploadUrl: 'https://uploads.example/part',
+            method: 'PUT',
+            headers: {},
+          },
+          201,
+        ),
+      )
+      .mockResolvedValueOnce(new Response('<html>too large</html>', { status: 413 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      uploadScore(client(), score.repertoireId, file, { contentType: file.type, kind: 'part' }),
+    ).rejects.toMatchObject({ status: 413 });
+    expect(fetchMock.mock.calls[2]?.[0]).toMatch(/pendingOnly=true$/);
   });
 
   it('removes a pending score when its raw upload fails', async () => {
@@ -212,6 +601,7 @@ describe('score API', () => {
       }),
     ).rejects.toThrow('악보 원본 업로드 실패 (500)');
     expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('DELETE');
+    expect(fetchMock.mock.calls[2]?.[0]).toMatch(/\/scores\/score-1\?pendingOnly=true$/);
   });
 
   it('deletes an annotation through its canonical endpoint', async () => {

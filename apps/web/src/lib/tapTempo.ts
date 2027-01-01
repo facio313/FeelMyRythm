@@ -1,10 +1,19 @@
+import { readPracticeDefaults } from './practiceDefaults';
 import { median } from '@feelmyrythm/core';
 
 export const TAP_MODE_KEY = 'fmr.tapTempoMode';
 export type TapMode = 'full-range' | 'classic';
 
 export function readTapMode(): TapMode {
-  return localStorage.getItem(TAP_MODE_KEY) === 'classic' ? 'classic' : 'full-range';
+  return readPracticeDefaults().tapMode;
+}
+
+// Use one monotonic clock for press timing and feedback expiry (rAF timestamps).
+export function measureTap(previous: readonly number[], pressedAt?: number) {
+  const activatedAt = performance.now();
+  const mode = readTapMode();
+  const now = mode === 'full-range' ? (pressedAt ?? activatedAt) : activatedAt;
+  return { ...recordTempoTap(previous, now, mode), activatedAt };
 }
 
 export function recordTempoTap(previous: readonly number[], now: number, mode: TapMode) {
@@ -32,14 +41,4 @@ export function recordTempoTap(previous: readonly number[], now: number, mode: T
   const rawBpm = 60_000 / period;
   const bpm = mode === 'classic' ? rawBpm : Math.round(rawBpm);
   return { taps, bpm: bpm >= 20 && bpm <= 400 ? bpm : null };
-}
-
-export function recordSectionTempoTap(previous: readonly number[], now: number, mode: TapMode) {
-  if (mode !== 'classic') return recordTempoTap(previous, now, mode);
-  // Older editor versions used the mean interval and clamped the result to the supported range.
-  const last = previous.at(-1);
-  if (last === undefined || now <= last || now - last > 2000) return { taps: [now], bpm: null };
-  const taps = [...previous.slice(-7), now];
-  const mean = (now - taps[0]!) / (taps.length - 1);
-  return { taps, bpm: Math.max(20, Math.min(400, Math.round(60_000 / mean))) };
 }

@@ -126,3 +126,86 @@ describe('MusicXML playback order', () => {
     expect(warnings.join(' ')).toMatch(/forward-repeat/);
   });
 });
+
+describe('MusicXML tempo and navigation diagnostics', () => {
+  it('states which tempo survived conflicting directions and preserves the first-part policy', () => {
+    const warnings: string[] = [];
+    const map = musicXmlToTempoMap(
+      '<score-partwise><part id="P1"><measure><attributes><divisions>1</divisions></attributes>' +
+        '<direction><offset>1</offset><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>98</per-minute></metronome></direction-type><sound tempo="92"/></direction>' +
+        '<sound tempo="126"/><note><rest/><duration>1</duration></note></measure>' +
+        '<measure><direction><direction-type><words>rit.</words></direction-type></direction></measure></part>' +
+        '<part id="P2"><measure/><measure><sound tempo="150"/><barline><repeat direction="backward"/></barline></measure></part></score-partwise>',
+      'test',
+      (message) => warnings.push(message),
+    );
+    expect(map.sections.map((section) => section.bpm)).toEqual([92]);
+    expect(map.jumps).toEqual([]);
+    expect(map.anacrusis).toBeUndefined();
+    const report = warnings.join(' ');
+    for (const text of [
+      '1마디',
+      '92 BPM',
+      '마디 경계',
+      '재생 속도',
+      '첫 번째',
+      '못갖춘마디 표시',
+      '목표 속도',
+      '2마디의 P2',
+      '첫 파트',
+    ])
+      expect(report).toContain(text);
+  });
+  it.each([
+    ['a', 'b'],
+    ['b', 'a'],
+    ['a', 'a'],
+  ])('requires an unambiguous D.S. destination for %s and %s', (a, b) => {
+    const warnings: string[] = [];
+    const map = musicXmlToTempoMap(
+      '<score-partwise><part><measure><sound segno="a"/></measure><measure><sound segno="b"/></measure><measure><sound dalsegno="' +
+        a +
+        '"/><sound dalsegno="' +
+        b +
+        '"/></measure></part></score-partwise>',
+      'test',
+      (message) => warnings.push(message),
+    );
+    if (a === b) expect(map.jumps).toEqual([{ type: 'ds', atMeasure: 3, segnoMeasure: 1 }]);
+    else {
+      expect(map.jumps).toEqual([]);
+      expect(warnings.join(' ')).toContain('D.S. a / D.S. b');
+    }
+  });
+  it.each([
+    ['<sound tempo="98"/>', false],
+    ['<sound tempo="98"/><barline><repeat direction="backward"/></barline>', true],
+    ['<sound tempo="110"/>', true],
+  ] as const)(
+    'keeps the primary tempo and reports a different secondary direction: %s',
+    (other, warning) => {
+      const warnings: string[] = [];
+      const map = musicXmlToTempoMap(
+        '<score-partwise><part id="P1"><measure><sound tempo="98"/></measure></part>' +
+          '<part id="P2"><measure>' +
+          other +
+          '</measure></part></score-partwise>',
+        'test',
+        (message) => warnings.push(message),
+      );
+      expect(map.sections.map((section) => section.bpm)).toEqual([98]);
+      expect(map.jumps).toEqual([]);
+      expect(warnings.join(' ').includes('1마디의 P2')).toBe(warning);
+    },
+  );
+
+  it('does not warn about identical parts', () => {
+    const warnings: string[] = [];
+    musicXmlToTempoMap(
+      '<score-timewise><measure><part id="a"><sound tempo="98"/></part><part id="b"><sound tempo="98"/></part></measure></score-timewise>',
+      'test',
+      (message) => warnings.push(message),
+    );
+    expect(warnings).toEqual([]);
+  });
+});

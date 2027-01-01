@@ -17,6 +17,7 @@ MAX_XML = 8 * 1024 * 1024
 # A raw XML document cannot begin with NUL. Only the server writes this storage envelope.
 REVIEW_PREFIX = b"\x00FMR-OMR-RELEASE-1\n"
 FILE_PREFIX = b"\x00FMR-FILE-1\n"
+CHECKED_PREFIX = b"\x00FMR-OMR-CHECKED-1\n"
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 EPSILON = 1e-8
 
@@ -209,7 +210,12 @@ def review_candidate(job_id: str, compressed: bytes, *, trim: bool) -> Accompani
 
 
 def pack_review(source: AccompanimentOut) -> bytes:
-    return gzip.compress(REVIEW_PREFIX + source.model_dump_json().encode(), mtime=0)
+    prefix = (
+        FILE_PREFIX
+        if source.source_kind == "file"
+        else (REVIEW_PREFIX if source.trim_measure_overruns else CHECKED_PREFIX)
+    )
+    return gzip.compress(prefix + source.model_dump_json().encode(), mtime=0)
 
 
 def published_source(job_id: str, compressed: bytes) -> AccompanimentOut:
@@ -228,6 +234,11 @@ def published_source(job_id: str, compressed: bytes) -> AccompanimentOut:
             or source.trim_measure_overruns
         ):
             raise ValueError("저장된 동반 파일의 정보가 일치하지 않습니다.")
+        return source
+    if data.startswith(CHECKED_PREFIX):
+        source = AccompanimentOut.model_validate_json(data[len(CHECKED_PREFIX) :])
+        if source.job_id != job_id or source.trim_measure_overruns or source.source_kind != "omr":
+            raise ValueError("저장된 인식 원본의 검토 정보가 일치하지 않습니다.")
         return source
     if data.startswith(REVIEW_PREFIX):
         source = AccompanimentOut.model_validate_json(data[len(REVIEW_PREFIX) :])

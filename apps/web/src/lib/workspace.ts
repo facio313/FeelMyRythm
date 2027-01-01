@@ -78,101 +78,112 @@ function errorMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
 }
 
-export async function loadWorkspace(client: ApiClient): Promise<WorkspaceLoadResult> {
+export const WORKSPACE_LEAF_TIMEOUT_MS = 12_000;
+
+type WorkspaceLoadOptions = {
+  signal?: AbortSignal;
+  onProgress?: (partial: WorkspaceLoadResult) => void;
+};
+
+async function loadLeaf<T>(client: ApiClient, path: string, signal?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+  signal?.addEventListener('abort', abort, { once: true });
+  const timeout = setTimeout(abort, WORKSPACE_LEAF_TIMEOUT_MS);
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener(
+        'abort',
+        () =>
+          reject(
+            signal?.aborted
+              ? new DOMException('Cancelled', 'AbortError')
+              : new Error('응답이 늦어 조회를 중단했습니다. 다시 시도하세요.'),
+          ),
+        { once: true },
+      );
+    });
+    return await Promise.race([client.get<T>(path, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export async function loadWorkspace(
+  client: ApiClient,
+  options: WorkspaceLoadOptions = {},
+): Promise<WorkspaceLoadResult> {
   // The root request remains authoritative: without it there is no safe workspace shape to show.
-  const groups = await client.get<GroupResponse[]>('/groups');
+  const { signal, onProgress } = options;
+  const groups = signal
+    ? await client.get<GroupResponse[]>('/groups', signal)
+    : await client.get<GroupResponse[]>('/groups');
   const limit = createRequestLimiter(WORKSPACE_REQUEST_CONCURRENCY);
-
-  const groupLeafResults = await Promise.allSettled(
-    groups.flatMap((group) => [
-      limit(() => client.get<GroupMemberSummary[]>(`/groups/${group.id}/members`)),
-      limit(() => client.get<ProjectResponse[]>(`/groups/${group.id}/projects`)),
-    ]),
-  );
-
-  const projectsByGroup = new Map<string, ProjectResponse[]>();
-  const membersByGroup = new Map<string, GroupMemberSummary[]>();
+  const leaf = <T>(path: string) => limit(() => loadLeaf<T>(client, path, signal));
+  const completed = new Map<string, GroupSummary>();
   const failures: WorkspaceLoadFailure[] = [];
-
-  groups.forEach((group, index) => {
-    const membersResult = groupLeafResults[index * 2];
-    const projectsResult = groupLeafResults[index * 2 + 1];
-
-    if (membersResult?.status === 'fulfilled') {
-      membersByGroup.set(group.id, membersResult.value as GroupMemberSummary[]);
-    } else {
-      membersByGroup.set(group.id, []);
-      failures.push({
-        section: 'members',
-        groupId: group.id,
-        groupName: group.name,
-        message: errorMessage(membersResult?.reason),
-      });
-    }
-
-    if (projectsResult?.status === 'fulfilled') {
-      projectsByGroup.set(group.id, projectsResult.value as ProjectResponse[]);
-    } else {
-      projectsByGroup.set(group.id, []);
-      failures.push({
-        section: 'projects',
-        groupId: group.id,
-        groupName: group.name,
-        message: errorMessage(projectsResult?.reason),
-      });
-    }
+  const snapshot = (): WorkspaceLoadResult => ({
+    groups: groups.flatMap((group) => completed.get(group.id) ?? []),
+    failures: failures.filter((failure) => completed.has(failure.groupId)),
   });
-
-  const projectEntries = groups.flatMap((group) =>
-    (projectsByGroup.get(group.id) ?? []).map((project) => ({ group, project })),
-  );
-  const repertoireResults = await Promise.allSettled(
-    projectEntries.map(({ project }) =>
-      limit(() => client.get<RepertoireSummary[]>(`/projects/${project.id}/repertoire`)),
-    ),
-  );
-  const hydratedProjectsByGroup = new Map<string, ProjectSummary[]>();
-
-  projectEntries.forEach(({ group, project }, index) => {
-    const result = repertoireResults[index];
-    const projects = hydratedProjectsByGroup.get(group.id) ?? [];
-    if (result?.status === 'fulfilled') {
-      projects.push({ ...project, repertoire: result.value });
-    } else {
-      const message = errorMessage(result?.reason);
-      projects.push({ ...project, repertoire: [], repertoireLoadError: message });
-      failures.push({
-        section: 'repertoire',
-        groupId: group.id,
-        groupName: group.name,
-        projectId: project.id,
-        projectName: project.name,
-        message,
-      });
-    }
-    hydratedProjectsByGroup.set(group.id, projects);
-  });
-
-  return {
-    groups: groups.map((group) => {
-      const members = membersByGroup.get(group.id) ?? [];
-      const membersFailure = failures.find(
-        (failure) => failure.section === 'members' && failure.groupId === group.id,
+  await Promise.all(
+    groups.map(async (group) => {
+      const memberQuery = leaf<GroupMemberSummary[]>(`/groups/${group.id}/members`);
+      const projectQuery = leaf<ProjectResponse[]>(`/groups/${group.id}/projects`).then(
+        (projects) =>
+          Promise.all(
+            projects.map(async (project): Promise<ProjectSummary> => {
+              try {
+                const repertoire = await leaf<RepertoireSummary[]>(
+                  `/projects/${project.id}/repertoire`,
+                );
+                return { ...project, repertoire };
+              } catch (reason) {
+                const message = errorMessage(reason);
+                failures.push({
+                  section: 'repertoire',
+                  groupId: group.id,
+                  groupName: group.name,
+                  projectId: project.id,
+                  projectName: project.name,
+                  message,
+                });
+                return { ...project, repertoire: [], repertoireLoadError: message };
+              }
+            }),
+          ),
       );
-      const projectsFailure = failures.find(
-        (failure) => failure.section === 'projects' && failure.groupId === group.id,
-      );
-      return {
-        ...group,
-        memberCount: members.length,
-        members,
-        ...(membersFailure ? { membersLoadError: membersFailure.message } : {}),
-        projects: hydratedProjectsByGroup.get(group.id) ?? [],
-        ...(projectsFailure ? { projectsLoadError: projectsFailure.message } : {}),
-      };
+      const [membersResult, projectsResult] = await Promise.allSettled([memberQuery, projectQuery]);
+      if (signal?.aborted) return;
+      const members = membersResult.status === 'fulfilled' ? membersResult.value : [];
+      const projects = projectsResult.status === 'fulfilled' ? projectsResult.value : [];
+      const entry: GroupSummary = { ...group, memberCount: members.length, members, projects };
+      if (membersResult.status === 'rejected') {
+        entry.membersLoadError = errorMessage(membersResult.reason);
+        failures.push({
+          section: 'members',
+          groupId: group.id,
+          groupName: group.name,
+          message: entry.membersLoadError,
+        });
+      }
+      if (projectsResult.status === 'rejected') {
+        entry.projectsLoadError = errorMessage(projectsResult.reason);
+        failures.push({
+          section: 'projects',
+          groupId: group.id,
+          groupName: group.name,
+          message: entry.projectsLoadError,
+        });
+      }
+      completed.set(group.id, entry);
+      if (onProgress && completed.size < groups.length) onProgress(snapshot());
     }),
-    failures,
-  };
+  );
+  if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+  return snapshot();
 }
 
 export function repertoireOptions(

@@ -34,7 +34,9 @@
   --beat: #f4f1e8;
   --beat-sub: #6c7280;
   --count-in: #6fbf9e;
-  --danger: #e5484d;
+  --danger: #ff7379;
+  --danger-fill: #b72b36;
+  --on-danger: #ffffff;
   --success: #4caf7d;
   --info: #6aa5dd;
   --on-accent: #0c0d10;
@@ -62,6 +64,8 @@
   --beat-sub: #7d786e;
   --count-in: #347b61;
   --danger: #c62f36;
+  --danger-fill: #c62f36;
+  --on-danger: #ffffff;
   --success: #28734d;
   --info: #326fa7;
   --on-accent: #ffffff;

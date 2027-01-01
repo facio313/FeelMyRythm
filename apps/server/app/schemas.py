@@ -3,9 +3,10 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from datetime import date, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import (
+    UUID4,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -15,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic.alias_generators import to_camel
+from pydantic.json_schema import SkipJsonSchema
 
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Password = Annotated[str, StringConstraints(min_length=8, max_length=128)]
@@ -37,11 +39,44 @@ class UserOut(ApiModel):
     has_password: bool
 
 
+DisplayName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
 class UserUpdate(ApiModel):
-    display_name: NonEmpty
+    display_name: DisplayName
+
+
+DeletionReviewId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+class DeletionGroup(ApiModel):
+    group_id: str
+    name: str
+    owned: bool
+    members: int
+    projects: int
+    scores: int
+    private_annotations: int = 0
+    shared_annotations: int = 0
+    practice_logs: int = 0
+    detached_todos: int = 0
+
+
+class DeletionReview(ApiModel):
+    review_id: DeletionReviewId
+    groups: list[DeletionGroup]
+
+
+class DeletionResolutionIn(ApiModel):
+    review_id: DeletionReviewId
+
+
+class DeletionResolution(ApiModel):
+    state: Literal["deleted", "cancelled", "unknown"]
 
 
 class UserDeleteIn(ApiModel):
+    review_id: DeletionReviewId | None = None
     email: EmailStr
     current_password: Annotated[str, StringConstraints(max_length=128)] | None = None
     google_id_token: NonEmpty | None = None
@@ -56,8 +91,9 @@ class UserDeleteIn(ApiModel):
 
 
 class RegisterIn(ApiModel):
+    return_id: UUID4 | None = None
     email: EmailStr
-    display_name: NonEmpty
+    display_name: DisplayName
 
 
 class LoginIn(ApiModel):
@@ -73,7 +109,20 @@ class RefreshIn(ApiModel):
     refresh_token: NonEmpty
 
 
+class EmailLinkIn(ApiModel):
+    kind: Literal["registration", "password-reset"]
+    token: NonEmpty
+
+
+class EmailLinkPreview(ApiModel):
+    return_id: UUID4 | None = None
+    user_id: str
+    masked_email: str
+    display_name: str | None = None
+
+
 class EmailVerificationCompleteIn(ApiModel):
+    display_name: DisplayName | None = None
     token: NonEmpty
     password: Password
     password_confirmation: Password
@@ -86,6 +135,7 @@ class EmailVerificationCompleteIn(ApiModel):
 
 
 class EmailVerificationResendIn(ApiModel):
+    return_id: UUID4 | None = None
     email: EmailStr
 
 
@@ -135,12 +185,26 @@ class AuthInventoryOut(ApiModel):
     stale_refresh_sessions: int
 
 
+class StorageInventoryOut(ApiModel):
+    outstanding: int
+    pending_originals: int
+    pending_staging: int
+    guarded_rechecks: int
+    retrying: int
+    expired_leases: int
+    overdue: int
+    oldest_outstanding_seconds: int | None
+    last_completed_at: datetime | None
+
+
 class AuthCleanupOut(ApiModel):
     inventory_before: AuthInventoryOut
     users_cleaned: int
     refresh_sessions_deleted: int
     stale_refresh_sessions_deleted: int
     active_refresh_sessions_deleted: int
+    total_refresh_sessions_deleted: int
+    remaining_refresh_sessions: int
 
 
 class AuthCleanupIn(ApiModel):
@@ -163,14 +227,30 @@ ServerMessageType = Literal[
 ]
 
 
+def _reject_null(value: Any) -> Any:
+    if value is None:
+        raise ValueError("omit an unchanged field instead of setting it to null")
+    return value
+
+
+# A field can be absent from a PATCH body without being nullable in the database.
+_PatchField = TypeVar("_PatchField")
+PatchValue = Annotated[_PatchField | SkipJsonSchema[None], BeforeValidator(_reject_null)]
+GroupName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)]
+SongTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+ComposerName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=180)]
+InstrumentName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
+
+
 class GroupCreate(ApiModel):
-    name: NonEmpty
+    name: GroupName
     description: str = ""
 
 
 class GroupUpdate(ApiModel):
-    name: NonEmpty | None = None
-    description: str | None = None
+    name: PatchValue[GroupName] = None
+    description: PatchValue[str] = None
 
 
 class GroupOut(ApiModel):
@@ -199,6 +279,10 @@ class PracticeVersionTagUpdate(ApiModel):
 
 
 class GroupPracticeLibraryEntry(ApiModel):
+    start_measure: int
+    practice_loop: PracticeLoop | None
+    practice_speed_percent: int
+    created_at: datetime
     has_saved_score_metadata: bool = False
     tags: list[str]
     tag_revision: int
@@ -231,6 +315,10 @@ class GroupMemberUpdate(ApiModel):
     role: Literal["leader", "member"]
 
 
+class GroupOwnershipTransfer(ApiModel):
+    new_owner_id: Annotated[str, StringConstraints(min_length=1, max_length=36)]
+
+
 class GroupMemberOut(ApiModel):
     user_id: str
     email: EmailStr
@@ -240,13 +328,13 @@ class GroupMemberOut(ApiModel):
 
 
 class ProjectCreate(ApiModel):
-    name: NonEmpty
+    name: ProjectName
     description: str = ""
 
 
 class ProjectUpdate(ApiModel):
-    name: NonEmpty | None = None
-    description: str | None = None
+    name: PatchValue[ProjectName] = None
+    description: PatchValue[str] = None
 
 
 class ProjectOut(ApiModel):
@@ -259,15 +347,15 @@ class ProjectOut(ApiModel):
 
 
 class RepertoireCreate(ApiModel):
-    title: NonEmpty
-    composer: str = ""
+    title: SongTitle
+    composer: ComposerName = ""
     notes: str = ""
 
 
 class RepertoireUpdate(ApiModel):
-    title: NonEmpty | None = None
-    composer: str | None = None
-    notes: str | None = None
+    title: PatchValue[SongTitle] = None
+    composer: PatchValue[ComposerName] = None
+    notes: PatchValue[str] = None
 
 
 class RepertoireOut(ApiModel):
@@ -285,6 +373,7 @@ class RepertoireOut(ApiModel):
 
 class RepertoireAccessOut(ApiModel):
     role: Role
+    group_id: str
 
 
 NoteValue = Literal[
@@ -434,6 +523,13 @@ class TempoMapData(TempoMapContractModel):
 
     @model_validator(mode="after")
     def validate_semantics(self) -> TempoMapData:
+        if (
+            self.total_measures > 100_000
+            or len(self.jumps) > 1024
+            or len(self.sections) > 100_000
+            or len(self.measure_expressions or []) > 100_000
+        ):
+            raise ValueError("tempo map exceeds supported input size")
         expected_start = 1
         section_ids: set[str] = set()
         section_beat_counts: list[int] = []
@@ -491,6 +587,8 @@ class TempoMapData(TempoMapContractModel):
             if isinstance(jump, TempoMapRepeat):
                 if jump.end_measure < jump.start_measure or jump.end_measure > self.total_measures:
                     raise ValueError("tempo map repeat range must stay within totalMeasures")
+                if len(jump.endings or []) > 1000:
+                    raise ValueError("too many tempo map endings")
                 repeats.append(jump)
                 ending_ranges: list[tuple[int, int]] = []
                 for ending in jump.endings or []:
@@ -609,6 +707,13 @@ class TempoMapWrite(ApiModel):
     expected_revision: int = Field(ge=0)
     data: TempoMapData
 
+    @model_validator(mode="after")
+    def require_playable_edit(self) -> TempoMapWrite:
+        from .tempo_limits import validate_tempo_performance
+
+        validate_tempo_performance(self.data, writing=True)
+        return self
+
 
 class TempoMapRevisionSummary(ApiModel):
     revision: int
@@ -634,11 +739,11 @@ ScoreKind = Literal["full", "part"]
 
 
 class ScorePresignIn(ApiModel):
-    filename: NonEmpty
-    content_type: NonEmpty
+    filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    content_type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     size_bytes: int = Field(gt=0)
     kind: ScoreKind
-    instrument: str = ""
+    instrument: InstrumentName = ""
 
 
 class UploadTargetOut(ApiModel):
@@ -656,8 +761,8 @@ class ScoreCompleteIn(ApiModel):
 
 
 class ScoreUpdate(ApiModel):
-    kind: ScoreKind | None = None
-    instrument: str | None = None
+    kind: PatchValue[ScoreKind] = None
+    instrument: PatchValue[InstrumentName] = None
 
 
 class ScoreOut(ApiModel):
@@ -697,6 +802,7 @@ class ScoreNoteColumn(ApiModel):
 
 
 class MeasureRegion(ApiModel):
+    layout: Literal["fixed-960"] | None = Field(default=None, exclude_if=lambda value: value is None)
     page: int = Field(ge=1)
     measure_number: int = Field(ge=1)
     rect: MeasureRect
@@ -718,11 +824,13 @@ class MeasureRegion(ApiModel):
 
 class MeasureMapWrite(ApiModel):
     expected_revision: int = Field(ge=0)
+    replace_unmapped: bool = False
     regions: list[MeasureRegion]
     measure_number_offset: int = 0
 
 
 class MeasureMapOut(ApiModel):
+    unmapped_numbers: list[int] = Field(default_factory=list, exclude_if=lambda values: not values)
     id: str
     score_id: str
     revision: int
@@ -733,10 +841,16 @@ class MeasureMapOut(ApiModel):
 
 class ScoreSettingsWrite(ApiModel):
     kind: ScoreKind
-    instrument: str = ""
+    instrument: InstrumentName = ""
     expected_measure_map_revision: int = Field(ge=0)
     regions: list[MeasureRegion]
     measure_number_offset: int = 0
+
+
+class ScoreSettingsSnapshot(ApiModel):
+    omr_enabled: bool = False
+    score: ScoreOut
+    measure_map: MeasureMapOut | None
 
 
 class ScoreSettingsOut(ApiModel):
@@ -747,12 +861,29 @@ class ScoreSettingsOut(ApiModel):
 OmrDraftStatus = Literal["pending", "running", "succeeded", "failed"]
 
 
+class AccompanimentReview(ApiModel):
+    tempo_map_revision: int = Field(ge=0)
+    measure_map_revision: int = Field(ge=0)
+    # One-based ordinals in this exact XML, independent of long part labels and language.
+    checked_parts: list[int] = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def valid_positions(self) -> AccompanimentReview:
+        if len(set(self.checked_parts)) != len(self.checked_parts) or any(
+            position < 1 or position > 256 for position in self.checked_parts
+        ):
+            raise ValueError("invalid reviewed part numbers")
+        return self
+
+
 class AccompanimentStatus(ApiModel):
+    linked_versions: list[str] = Field(default_factory=list, exclude_if=lambda names: not names)
     draft_job_id: str | None
     approved_job_id: str | None
 
 
 class AccompanimentOut(ApiModel):
+    review: AccompanimentReview | None = Field(default=None, exclude_if=lambda value: value is None)
     job_id: str
     music_xml: str
     source_kind: Literal["omr", "file"] = Field(
@@ -764,6 +895,8 @@ class AccompanimentOut(ApiModel):
 
 
 class AccompanimentApproval(ApiModel):
+    review: AccompanimentReview | None = None
+    preserve_versions: bool = False
     draft_job_id: str | None
     expected_approved_job_id: str | None
     trim_measure_overruns: bool = Field(default_factory=bool)
@@ -782,6 +915,7 @@ class OmrDraftOut(ApiModel):
     regions: list[MeasureRegion]
     warnings: list[str]
     has_additional_movement_files: bool = False
+    retained_movement_job_id: str | None = None
     error: str | None
     created_at: datetime
     updated_at: datetime
@@ -796,10 +930,12 @@ class AnnotationPoint(ApiModel):
 
 
 class PenAnnotationPayload(ApiModel):
+    layout: Literal["fixed-960"] | None = Field(default=None, exclude_if=lambda value: value is None)
     points: list[AnnotationPoint] = Field(min_length=2)
 
 
 class PositionedAnnotationPayload(ApiModel):
+    layout: Literal["fixed-960"] | None = Field(default=None, exclude_if=lambda value: value is None)
     x: float = Field(ge=0, le=1)
     y: float = Field(ge=0, le=1)
     text: NonEmpty
@@ -857,6 +993,7 @@ class AnnotationUpdate(ApiModel):
 
 
 class AnnotationOut(ApiModel):
+    author_name: str | None = None
     id: str
     score_id: str
     author_id: str
@@ -977,8 +1114,18 @@ class PracticeLogCreate(ApiModel):
 
 
 class PracticeLogUpdate(ApiModel):
-    content: NonEmpty | None = None
-    anchors: list[LogAnchor] | None = None
+    expected_updated_at: PatchValue[datetime] = None
+    content: PatchValue[NonEmpty] = None
+    anchors: PatchValue[list[LogAnchor]] = None
+
+
+class TodoDelete(ApiModel):
+    expected_updated_at: datetime
+
+
+class PracticeLogDelete(ApiModel):
+    expected_updated_at: datetime
+    expected_todos: dict[str, datetime]
 
 
 class PracticeLogOut(ApiModel):
@@ -1000,10 +1147,11 @@ class TodoCreate(ApiModel):
 
 
 class TodoUpdate(ApiModel):
-    content: NonEmpty | None = None
+    expected_updated_at: PatchValue[datetime] = None
+    content: PatchValue[NonEmpty] = None
     assignee_id: str | None = None
     due_date: date | None = None
-    done: bool | None = None
+    done: PatchValue[bool] = None
 
 
 class TodoOut(ApiModel):
@@ -1012,6 +1160,8 @@ class TodoOut(ApiModel):
     practice_log_id: str | None
     content: str
     assignee_id: str | None
+    legacy_assignee: str | None = None
+    assignee_display_name: str | None = None
     due_date: date | None
     done: bool
     created_by_id: str
@@ -1036,11 +1186,16 @@ class DeviceCalibrationOut(ApiModel):
 
 
 class RoomCreate(ApiModel):
+    request_id: Annotated[str, Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")] | None = None
     repertoire_id: str
     tempo_map_revision: Annotated[int, Field(strict=True, gt=0)] | None = None
 
 
 class RoomOut(ApiModel):
+    group_name: str | None = None
+    project_name: str | None = None
+    repertoire_title: str | None = None
+    lead_time_ms: int
     room_id: str
     repertoire_id: str
     leader_id: str
@@ -1075,6 +1230,8 @@ class MusicXmlDraftOut(ApiModel):
 
 # WebSocket protocol. Every frame is an envelope with a stable type and payload.
 class JoinRoomPayload(ApiModel):
+    resume_id: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+    locally_calibrated: bool = False
     room_id: str
     access_token: str
     calibration_id: str | None = None
@@ -1085,18 +1242,29 @@ class PingPayload(ApiModel):
     t0: int
 
 
-class StartPayload(ApiModel):
+class TransportCommand(ApiModel):
+    expected_version: int = Field(default=0, ge=0, strict=True)
+
+
+class TimedCommand(TransportCommand):
+    duration_ms: Annotated[int, Field(gt=0, le=2_147_483_647, strict=True)] | None = None
+
+
+class StartPayload(TimedCommand):
     measure: int = Field(ge=1)
     pass_number: int = Field(default=1, alias="pass", ge=1)
     count_in: bool = True
 
 
-class SeekPayload(ApiModel):
+class SeekPayload(TimedCommand):
     measure: int = Field(ge=1)
     pass_number: int = Field(default=1, alias="pass", ge=1)
 
 
 class ReportRttPayload(ApiModel):
+    locally_calibrated: bool | None = Field(default_factory=lambda: None)
+    bluetooth: bool | None = Field(default_factory=lambda: None)
+    stopped_version: int | None = Field(default=None, ge=0, le=9007199254740991)
     rtt_ms: float = Field(ge=0, le=120_000)
 
 
@@ -1129,7 +1297,7 @@ class EmptyPayload(ApiModel):
 class StopMessage(ApiModel):
     type: Literal["CMD_STOP"]
     request_id: str | None = None
-    payload: EmptyPayload = Field(default_factory=EmptyPayload)
+    payload: TransportCommand = Field(default_factory=TransportCommand)
 
 
 class SeekMessage(ApiModel):
@@ -1174,6 +1342,8 @@ class LateJoinMetadata(ApiModel):
 
 
 class TransportPayload(ApiModel):
+    version: int = 0
+    expected_end_ns: int | None = None
     room_id: str
     repertoire_id: str
     tempo_map_revision: int
@@ -1185,6 +1355,7 @@ class TransportPayload(ApiModel):
 
 
 class RosterMember(ApiModel):
+    stopped_version: int | None = None
     user_id: str
     display_name: str
     role: Role
@@ -1204,6 +1375,9 @@ class FourTimestampPongPayload(PongPayload):
 
 
 class JoinedPayload(ApiModel):
+    output_reports: bool = Field(default_factory=bool)
+    stop_receipts: bool = False
+    resume_id: str | None = None
     user_id: str
     role: Role
 
@@ -1219,6 +1393,8 @@ class ErrorPayload(ApiModel):
 
 
 class RosterPayload(ApiModel):
+    # A previous server may omit the counter during a rolling update.
+    version: int | None = Field(default_factory=lambda: None, ge=0, le=9_007_199_254_740_991, strict=True)
     members: list[RosterMember]
 
 
@@ -1305,6 +1481,7 @@ ConcertAHz = Literal[415, 430, 440, 442, 443]
 
 
 class SharedPracticeVersionCreate(ApiModel):
+    request_id: UUID4 | None = None
     tags: VersionTags = Field(default_factory=list)
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     tempo_map_revision: int = Field(ge=1)

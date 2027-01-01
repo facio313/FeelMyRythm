@@ -185,18 +185,21 @@ def test_database_preflight_only_allows_known_upgrade_ancestors() -> None:
         == 0
     )
     for ancestor, pending_migrations in (
-        ("e63a7fb2d941", 1),
-        ("d7c2e91a8b54", 2),
-        ("bc48e5c7a1d2", 3),
-        ("f159bd680cad", 4),
-        ("e0a6b3df4281", 5),
-        ("c1389aec54d7", 6),
-        ("b86328a0c9d4", 7),
-        ("b718c2d90ea4", 8),
-        ("aa4c932fd127", 9),
-        ("f4c8d1a2b3e5", 10),
-        ("c7f2a9d4e6b1", 12),
-        ("b44b9e7c2d10", 13),
+        ("ac7227211d38", 1),
+        ("b18298af35e7", 2),
+        ("fa51c619d826", 3),
+        ("e63a7fb2d941", 4),
+        ("d7c2e91a8b54", 5),
+        ("bc48e5c7a1d2", 6),
+        ("f159bd680cad", 7),
+        ("e0a6b3df4281", 8),
+        ("c1389aec54d7", 9),
+        ("b86328a0c9d4", 10),
+        ("b718c2d90ea4", 11),
+        ("aa4c932fd127", 12),
+        ("f4c8d1a2b3e5", 13),
+        ("c7f2a9d4e6b1", 15),
+        ("b44b9e7c2d10", 16),
     ):
         assert (
             validate_database_revision_state(
@@ -415,3 +418,110 @@ def test_association_preflight_rejects_broad_or_wrong_signed_delegations() -> No
             team_id="A1B2C3D4E5",
             certificate_fingerprint=fingerprint,
         )
+
+
+@pytest.mark.parametrize(
+    "criteria,days",
+    [
+        ({}, 3),
+        ({"Prefix": "scores/"}, 4),
+        ({"Prefix": "scores/r/"}, 8),
+        ({"And": {"Prefix": "scores/", "Tags": [{"Key": "old", "Value": "yes"}]}}, 90),
+        ({"Prefix": "staging/"}, 1),
+        ({"Prefix": "staging/scores/"}, 1),
+        ({"Prefix": "stage-unrelated/"}, 1),
+        ({"Prefix": "staging/"}, 5),
+    ],
+)
+def test_each_extra_s3_expiration_is_evaluated(criteria: dict[str, object], days: int) -> None:
+    cors = {
+        "CORSRules": [
+            {
+                "AllowedOrigins": ["https://web.test"],
+                "AllowedMethods": ["GET", "POST"],
+                "AllowedHeaders": ["Content-Type"],
+            }
+        ]
+    }
+    good = {"Status": "Enabled", "Filter": {"Prefix": "staging/"}, "Expiration": {"Days": 3}}
+    extra = {"Status": "Enabled", "Filter": criteria, "Expiration": {"Days": days}}
+
+    def validate() -> dict[str, int]:
+        return validate_s3_configuration(
+            cors,
+            {"Rules": [good, extra]},
+            web_origin="https://web.test",
+            minimum_staging_retention_seconds=86400,
+        )
+
+    if criteria.get("Prefix") == "stage-unrelated/" or days == 5:
+        assert validate()["stagingLifecycleRules"] in (1, 2)
+    else:
+        with pytest.raises(ValueError, match="originals|late-upload guard"):
+            validate()
+    extra["Status"] = "Disabled"
+    assert validate()["stagingLifecycleRules"] == 1
+
+
+@pytest.mark.parametrize(
+    "recovery,web,failed,expected",
+    [
+        (False, True, "", 0),
+        (False, False, "", 0),
+        (False, False, "association-files", 1),
+        (False, True, "public-health", 1),
+        (True, True, "public-health", 2),
+        (True, True, "postgresql", 1),
+        (True, True, "redis", 1),
+        (True, True, "local-storage", 1),
+    ],
+)
+def test_preflight_scope_and_outage_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recovery: bool,
+    web: bool,
+    failed: str,
+    expected: int,
+) -> None:
+    import json
+
+    calls = []
+
+    def provider(name: str):
+        def check(*args: object, **kwargs: object) -> str:
+            calls.append(name)
+            if name == failed:
+                raise RuntimeError("test provider unavailable")
+            return "ok"
+
+        return check
+
+    monkeypatch.setattr(
+        production_preflight,
+        "Settings",
+        lambda **kwargs: SimpleNamespace(
+            environment="production", public_email_workflows_enabled=False, storage_backend="local"
+        ),
+    )
+    for name, handler in [
+        ("postgresql", "database"),
+        ("redis", "redis"),
+        ("local-storage", "local_storage"),
+        ("public-health", "public_health"),
+        ("mobile-cors", "mobile_cors"),
+        ("association-files", "public_associations"),
+    ]:
+        monkeypatch.setattr(production_preflight, "_check_" + handler, provider(name))
+    flags = ["--skip-association"] if web else []
+    if recovery:
+        flags.append("--recovery-dependencies-only")
+    assert production_preflight.main(flags) == expected
+    result = json.loads(capsys.readouterr().out)
+    assert result["passed"] is (expected == 0)
+    assert result["requiresPublicVerification"] is recovery
+    assert result["scope"] == ("recovery-dependencies" if recovery else "web" if web else "web-and-mobile")
+    if recovery:
+        assert result["dependenciesReady"] is (expected == 2)
+    assert ("public-health" not in calls) == recovery
+    assert set(result["skipped"]) == ({"smtp", "mobile-cors", "association-files"} if web else {"smtp"})

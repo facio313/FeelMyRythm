@@ -12,7 +12,9 @@ services:
       PORTFOLIO_BRANCH: ${PORTFOLIO_BRANCH:?run through scripts/portfolio-auth-mode.sh}
       PORTFOLIO_AUTH_MODE: ${PORTFOLIO_AUTH_MODE:?run through scripts/portfolio-auth-mode.sh}
       FMR_SSO_ENABLED: 'false'
-      FMR_SSO_EDGE_SECRET: ${FMR_SSO_EDGE_SECRET:-}
+      FMR_WEB_APP_BASE_URL: http://localhost:5175/feelmyrythm
+      FMR_PUBLIC_API_BASE_URL: http://localhost:8000
+      FMR_CORS_ORIGINS: '["http://localhost:5175","http://127.0.0.1:5175","capacitor://dev.app.feelmyrythm.local","https://dev.app.feelmyrythm.local"]'
     ports:
       - '8000:8000'
     restart: unless-stopped

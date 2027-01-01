@@ -105,6 +105,83 @@ describe('PWA runtime cache migration', () => {
     );
   });
 
+  it('accepts a concurrent delete only after fresh keys prove the cache is gone', async () => {
+    const shared = cacheStorage(['fmr-api']);
+    await Promise.all([
+      purgeLegacyRuntimeCaches(shared.storage),
+      purgeLegacyRuntimeCaches(shared.storage),
+    ]);
+    expect(shared.deleteCache.mock.calls.filter(([key]) => key === 'fmr-api')).toHaveLength(2);
+    expect(shared.names.has('fmr-api')).toBe(false);
+
+    const notProven = cacheStorage(['fmr-api']);
+    notProven.deleteCache.mockImplementationOnce(async (key) => {
+      notProven.names.delete(key);
+      notProven.keys.mockRejectedValueOnce(new Error('unavailable'));
+      return false;
+    });
+    await expect(purgeLegacyRuntimeCaches(notProven.storage)).rejects.toThrow(
+      '캐시를 확인할 수 없습니다',
+    );
+  });
+
+  it.each(['cache', 'registry', 'registration'] as const)(
+    'stops at a stalled %s stage and ignores late completions',
+    async (stalled) => {
+      const cache = cacheStorage([]);
+      const registration = asRegistration(new FakeRegistration(null));
+      const container = new FakeServiceWorkerContainer(null);
+      let release!: () => void;
+      const pause = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (stalled === 'cache')
+        cache.keys.mockImplementationOnce(async () => {
+          await pause;
+          return [];
+        });
+      container.getRegistrations.mockImplementation(async () => {
+        if (stalled === 'registry') await pause;
+        return [];
+      });
+      container.register.mockImplementation(async () => {
+        await pause;
+        return registration;
+      });
+      const phases = vi.fn();
+      await expect(
+        establishSafePwaRuntime({
+          serviceWorker: asContainer(container),
+          cacheStorage: cache.storage,
+          locationHref: APP_URL,
+          transitionTimeoutMs: 8,
+          onPhase: phases,
+        }),
+      ).rejects.toThrow('시간이 초과');
+      expect(phases).toHaveBeenLastCalledWith(stalled);
+      const calls = phases.mock.calls.length;
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(phases).toHaveBeenCalledTimes(calls);
+      expect(container.register).toHaveBeenCalledTimes(stalled === 'registration' ? 1 : 0);
+    },
+  );
+
+  it('allows online use when a first registration is rejected without a controller or registration', async () => {
+    const container = new FakeServiceWorkerContainer(null);
+    container.getRegistrations.mockResolvedValue([]);
+    container.register.mockRejectedValue(new Error('offline'));
+    const cache = cacheStorage([]);
+    await expect(
+      establishSafePwaRuntime({
+        serviceWorker: asContainer(container),
+        cacheStorage: cache.storage,
+        locationHref: APP_URL,
+      }),
+    ).resolves.toBe('uncontrolled');
+    expect(cache.keys).toHaveBeenCalledTimes(4);
+  });
+
   it('keeps asset cleanup best-effort only after fmr-api is proven absent', async () => {
     const cache = cacheStorage(['fmr-api', 'fmr-assets', 'fmr-public-assets-v2']);
     cache.deleteCache.mockImplementation(async (name: string) => {

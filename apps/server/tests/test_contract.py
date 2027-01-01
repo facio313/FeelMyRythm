@@ -677,6 +677,16 @@ def test_openapi_exposes_http_and_websocket_source_schemas(client: TestClient) -
         "currentPassword",
         "googleIdToken",
         "accountDeleteToken",
+        "reviewId",
+    }
+    assert "post" in document["paths"]["/api/users/me/deletion-review"]
+    assert "post" in document["paths"]["/api/users/deletion-resolution"]
+    assert set(schemas["DeletionReview"]["required"]) == {"reviewId", "groups"}
+    assert schemas["DeletionResolutionIn"]["required"] == ["reviewId"]
+    assert set(schemas["DeletionResolution"]["properties"]["state"]["enum"]) == {
+        "deleted",
+        "cancelled",
+        "unknown",
     }
     assert set(schemas["RegisterIn"]["required"]) == {"email", "displayName"}
     assert "password" not in schemas["RegisterIn"]["properties"]

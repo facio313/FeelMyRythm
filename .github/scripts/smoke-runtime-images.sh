@@ -9,9 +9,10 @@ set -Eeuo pipefail
 : "${PORTFOLIO_BRANCH:?PORTFOLIO_BRANCH is required}"
 : "${PORTFOLIO_AUTH_MODE:?PORTFOLIO_AUTH_MODE is required}"
 
+[[ "${FMR_SOURCE_REVISION:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "Missing release revision." >&2; exit 1; }
 sh scripts/portfolio-auth-mode.sh check
 [[ "$PORTFOLIO_AUTH_MODE" == "sso" ]] || {
-  echo "The deploy runtime smoke expects a protected main/dev SSO build." >&2
+  echo "The deploy runtime smoke expects a protected main SSO build." >&2
   exit 1
 }
 
@@ -119,24 +120,27 @@ docker run --detach \
   --env AWS_SECRET_ACCESS_KEY=runtime-smoke \
   "$SERVER_RUNTIME_IMAGE" >/dev/null
 
-server_ready=false
-for _ in $(seq 1 90); do
-  if docker exec "$server_container" python -c \
-    "import json, urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)) == {'ok': True}" \
-    >/dev/null 2>&1; then
-    server_ready=true
-    break
+wait_for_api() {
+  server_ready=false
+  for _ in $(seq 1 90); do
+    if docker exec "$server_container" python -c \
+      "import json, urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)) == {'ok': True}" \
+      >/dev/null 2>&1; then
+      server_ready=true
+      break
+    fi
+    if ! docker inspect --format '{{.State.Running}}' "$server_container" 2>/dev/null | grep -qx true; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$server_ready" != true ]]; then
+    docker logs "$server_container"
+    echo "Server runtime image did not migrate and become healthy." >&2
+    exit 1
   fi
-  if ! docker inspect --format '{{.State.Running}}' "$server_container" 2>/dev/null | grep -qx true; then
-    break
-  fi
-  sleep 1
-done
-if [[ "$server_ready" != true ]]; then
-  docker logs "$server_container"
-  echo "Server runtime image did not migrate and become healthy." >&2
-  exit 1
-fi
+}
+wait_for_api
 
 [[ "$(docker exec "$server_container" id -u)" == "10001" ]]
 [[ "$(docker exec "$server_container" id -g)" == "10001" ]]
@@ -173,7 +177,12 @@ printf '%s' "$edge_secret" | docker run --rm --interactive \
   --entrypoint sh \
   "$SERVER_RUNTIME_IMAGE" \
   -c 'umask 027; head -c 4096 > /run/secrets/fmr_sso_edge_secret; chown 0:0 /run/secrets/fmr_sso_edge_secret; chmod 0640 /run/secrets/fmr_sso_edge_secret'
-docker run --rm \
+# Switch the fixture nginx backend to the real, managed storage profile.
+# The preceding standard image still runs its complete startup and contract checks.
+docker rm --force "$server_container" >/dev/null
+docker run --detach \
+  --name "$server_container" \
+  --network-alias fmrServer \
   --user 10001:0 \
   --network "$network_name" \
   --read-only \
@@ -194,9 +203,9 @@ docker run --rm \
   --env FMR_LOCAL_UPLOADS_DIR=/data/uploads \
   --env FMR_WEB_APP_BASE_URL=https://example.com/feelmyrythm \
   --env FMR_PUBLIC_API_BASE_URL=https://example.com/feelmyrythm \
-  --entrypoint python \
-  "$SERVER_RUNTIME_IMAGE" \
-  -c 'import os, stat; from app.config import Settings; from app.storage import LocalObjectStorage; settings = Settings(); metadata = os.stat(settings.sso_edge_secret_file); assert os.geteuid() == 10001 and os.getegid() == 0; assert metadata.st_uid == 0 and metadata.st_gid == 0 and stat.S_IMODE(metadata.st_mode) == 0o640; storage = LocalObjectStorage(settings); candidate = storage.create_temporary_upload_path(); candidate.write_bytes(b"runtime-smoke"); candidate.unlink()'
+  "$SERVER_RUNTIME_IMAGE" >/dev/null
+wait_for_api
+docker exec "$server_container" python -c 'import os, stat; from app.config import Settings; from app.storage import LocalObjectStorage; settings = Settings(); metadata = os.stat(settings.sso_edge_secret_file); assert os.geteuid() == 10001 and os.getegid() == 0; assert metadata.st_uid == 0 and metadata.st_gid == 0 and stat.S_IMODE(metadata.st_mode) == 0o640; storage = LocalObjectStorage(settings); candidate = storage.create_temporary_upload_path(); candidate.write_bytes(b"runtime-smoke"); candidate.unlink()'
 
 docker run --detach \
   --name "$web_container" \
@@ -281,4 +290,6 @@ grep -Eiq '^cache-control:.*public.*immutable' "$asset_headers"
 
 [[ "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "${origin}/")" == "404" ]]
 
-echo "Runtime server migration, non-root execution, nginx, SPA, asset, and API proxy smoke passed."
+python3 apps/server/scripts/verify_release.py --origin "$origin" --revision "$FMR_SOURCE_REVISION"
+SMOKE_EDGE_SECRET="$edge_secret" python3 .github/scripts/smoke-managed-api.py "$web_port" "$server_container"
+echo "Managed SSO and standard runtime server migration, non-root execution, nginx, SPA, asset, and API proxy smoke passed."

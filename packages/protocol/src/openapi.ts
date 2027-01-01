@@ -40,6 +40,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/email-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview Email Link */
+        post: operations["preview_email_link_api_auth_email_link_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/google": {
         parameters: {
             query?: never;
@@ -322,6 +339,40 @@ export interface paths {
         patch: operations["update_member_api_groups__group_id__members__member_id__patch"];
         trace?: never;
     };
+    "/api/groups/{group_id}/membership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Leave Group */
+        delete: operations["leave_group_api_groups__group_id__membership_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/groups/{group_id}/ownership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Transfer Ownership */
+        post: operations["transfer_ownership_api_groups__group_id__ownership_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/groups/{group_id}/practice-versions": {
         parameters: {
             query?: never;
@@ -419,6 +470,23 @@ export interface paths {
         };
         /** Auth Inventory */
         get: operations["auth_inventory_api_operations_auth_inventory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/operations/storage-inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Storage Inventory */
+        get: operations["storage_inventory_api_operations_storage_inventory_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -994,7 +1062,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Get Score Settings */
+        get: operations["get_score_settings_api_scores__score_id__settings_get"];
         /** Update Score Settings */
         put: operations["update_score_settings_api_scores__score_id__settings_put"];
         post?: never;
@@ -1041,6 +1110,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/users/deletion-resolution": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Deletion */
+        post: operations["resolve_deletion_api_users_deletion_resolution_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/users/me": {
         parameters: {
             query?: never;
@@ -1077,6 +1163,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/users/me/deletion-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Review Deletion */
+        post: operations["review_deletion_api_users_me_deletion_review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1087,6 +1190,12 @@ export interface components {
             draftJobId: string | null;
             /** Expectedapprovedjobid */
             expectedApprovedJobId: string | null;
+            /**
+             * Preserveversions
+             * @default false
+             */
+            preserveVersions: boolean;
+            review?: components["schemas"]["AccompanimentReview"] | null;
             /** Trimmeasureoverruns */
             trimMeasureOverruns?: boolean;
         };
@@ -1098,6 +1207,7 @@ export interface components {
             jobId: string;
             /** Musicxml */
             musicXml: string;
+            review?: components["schemas"]["AccompanimentReview"] | null;
             /** Reviewmessages */
             reviewMessages?: string[];
             /**
@@ -1108,12 +1218,23 @@ export interface components {
             /** Trimmeasureoverruns */
             trimMeasureOverruns?: boolean;
         };
+        /** AccompanimentReview */
+        AccompanimentReview: {
+            /** Checkedparts */
+            checkedParts: number[];
+            /** Measuremaprevision */
+            measureMapRevision: number;
+            /** Tempomaprevision */
+            tempoMapRevision: number;
+        };
         /** AccompanimentStatus */
         AccompanimentStatus: {
             /** Approvedjobid */
             approvedJobId: string | null;
             /** Draftjobid */
             draftJobId: string | null;
+            /** Linkedversions */
+            linkedVersions?: string[];
         };
         /** Anchor */
         Anchor: {
@@ -1196,6 +1317,11 @@ export interface components {
         AnnotationOut: {
             /** Authorid */
             authorId: string;
+            /**
+             * Authorname
+             * @default null
+             */
+            authorName: string | null;
             /**
              * Createdat
              * Format: date-time
@@ -1314,8 +1440,12 @@ export interface components {
             inventoryBefore: components["schemas"]["AuthInventoryOut"];
             /** Refreshsessionsdeleted */
             refreshSessionsDeleted: number;
+            /** Remainingrefreshsessions */
+            remainingRefreshSessions: number;
             /** Stalerefreshsessionsdeleted */
             staleRefreshSessionsDeleted: number;
+            /** Totalrefreshsessionsdeleted */
+            totalRefreshSessionsDeleted: number;
             /** Userscleaned */
             usersCleaned: number;
         };
@@ -1344,6 +1474,61 @@ export interface components {
         Body_musicxml_draft_api_repertoire__repertoire_id__musicxml_draft_post: {
             /** File */
             file: string;
+        };
+        /** DeletionGroup */
+        DeletionGroup: {
+            /**
+             * Detachedtodos
+             * @default 0
+             */
+            detachedTodos: number;
+            /** Groupid */
+            groupId: string;
+            /** Members */
+            members: number;
+            /** Name */
+            name: string;
+            /** Owned */
+            owned: boolean;
+            /**
+             * Practicelogs
+             * @default 0
+             */
+            practiceLogs: number;
+            /**
+             * Privateannotations
+             * @default 0
+             */
+            privateAnnotations: number;
+            /** Projects */
+            projects: number;
+            /** Scores */
+            scores: number;
+            /**
+             * Sharedannotations
+             * @default 0
+             */
+            sharedAnnotations: number;
+        };
+        /** DeletionResolution */
+        DeletionResolution: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "deleted" | "cancelled" | "unknown";
+        };
+        /** DeletionResolutionIn */
+        DeletionResolutionIn: {
+            /** Reviewid */
+            reviewId: string;
+        };
+        /** DeletionReview */
+        DeletionReview: {
+            /** Groups */
+            groups: components["schemas"]["DeletionGroup"][];
+            /** Reviewid */
+            reviewId: string;
         };
         /** DeviceCalibrationOut */
         DeviceCalibrationOut: {
@@ -1387,8 +1572,31 @@ export interface components {
             /** Url */
             url: string;
         };
+        /** EmailLinkIn */
+        EmailLinkIn: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "registration" | "password-reset";
+            /** Token */
+            token: string;
+        };
+        /** EmailLinkPreview */
+        EmailLinkPreview: {
+            /** Displayname */
+            displayName?: string | null;
+            /** Maskedemail */
+            maskedEmail: string;
+            /** Returnid */
+            returnId?: string | null;
+            /** Userid */
+            userId: string;
+        };
         /** EmailVerificationCompleteIn */
         EmailVerificationCompleteIn: {
+            /** Displayname */
+            displayName?: string | null;
             /** Password */
             password: string;
             /** Passwordconfirmation */
@@ -1415,9 +1623,9 @@ export interface components {
              * Format: email
              */
             email: string;
+            /** Returnid */
+            returnId?: string | null;
         };
-        /** EmptyPayload */
-        EmptyPayload: Record<string, never>;
         /** ErrorPayload */
         ErrorPayload: {
             /** Code */
@@ -1531,8 +1739,18 @@ export interface components {
              */
             updatedAt: string;
         };
+        /** GroupOwnershipTransfer */
+        GroupOwnershipTransfer: {
+            /** Newownerid */
+            newOwnerId: string;
+        };
         /** GroupPracticeLibraryEntry */
         GroupPracticeLibraryEntry: {
+            /**
+             * Createdat
+             * Format: date-time
+             */
+            createdAt: string;
             /**
              * Hassavedscoremetadata
              * @default false
@@ -1549,6 +1767,9 @@ export interface components {
             kind: "full" | "part";
             /** Name */
             name: string;
+            practiceLoop: components["schemas"]["PracticeLoop"] | null;
+            /** Practicespeedpercent */
+            practiceSpeedPercent: number;
             /** Projectname */
             projectName: string;
             /** Repertoireid */
@@ -1565,6 +1786,8 @@ export interface components {
             selectedPartNames?: {
                 [key: string]: string;
             };
+            /** Startmeasure */
+            startMeasure: number;
             /** Tagrevision */
             tagRevision: number;
             /** Tags */
@@ -1584,9 +1807,9 @@ export interface components {
         /** GroupUpdate */
         GroupUpdate: {
             /** Description */
-            description?: string | null;
+            description?: string;
             /** Name */
-            name?: string | null;
+            name?: string;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -1642,16 +1865,38 @@ export interface components {
              * @default null
              */
             calibrationId: string | null;
+            /**
+             * Locallycalibrated
+             * @default false
+             */
+            locallyCalibrated: boolean;
+            /**
+             * Resumeid
+             * @default null
+             */
+            resumeId: string | null;
             /** Roomid */
             roomId: string;
         };
         /** JoinedPayload */
         JoinedPayload: {
+            /** Outputreports */
+            outputReports?: boolean;
+            /**
+             * Resumeid
+             * @default null
+             */
+            resumeId: string | null;
             /**
              * Role
              * @enum {string}
              */
             role: "owner" | "leader" | "member";
+            /**
+             * Stopreceipts
+             * @default false
+             */
+            stopReceipts: boolean;
             /** Userid */
             userId: string;
         };
@@ -1718,6 +1963,8 @@ export interface components {
             revision: number;
             /** Scoreid */
             scoreId: string;
+            /** Unmappednumbers */
+            unmappedNumbers?: number[];
             /**
              * Updatedat
              * Format: date-time
@@ -1735,6 +1982,11 @@ export interface components {
             measureNumberOffset: number;
             /** Regions */
             regions: components["schemas"]["MeasureRegion"][];
+            /**
+             * Replaceunmapped
+             * @default false
+             */
+            replaceUnmapped: boolean;
         };
         /** MeasureRect */
         MeasureRect: {
@@ -1749,6 +2001,8 @@ export interface components {
         };
         /** MeasureRegion */
         MeasureRegion: {
+            /** Layout */
+            layout?: "fixed-960" | null;
             /** Measurenumber */
             measureNumber: number;
             /** Notecolumns */
@@ -1811,6 +2065,8 @@ export interface components {
             regions: components["schemas"]["MeasureRegion"][];
             /** Requestedbyid */
             requestedById: string;
+            /** Retainedmovementjobid */
+            retainedMovementJobId?: string | null;
             /** Scoreid */
             scoreId: string;
             /**
@@ -1858,6 +2114,8 @@ export interface components {
         };
         /** PenAnnotationPayload */
         PenAnnotationPayload: {
+            /** Layout */
+            layout?: "fixed-960" | null;
             /** Points */
             points: components["schemas"]["AnnotationPoint"][];
         };
@@ -1910,6 +2168,8 @@ export interface components {
              * @enum {string}
              */
             anchorType: "page" | "measure";
+            /** Layout */
+            layout?: "fixed-960" | null;
             /** Text */
             text: string;
             /** X */
@@ -1923,6 +2183,18 @@ export interface components {
             anchors?: components["schemas"]["LogAnchor"][];
             /** Content */
             content: string;
+        };
+        /** PracticeLogDelete */
+        PracticeLogDelete: {
+            /** Expectedtodos */
+            expectedTodos: {
+                [key: string]: string;
+            };
+            /**
+             * Expectedupdatedat
+             * Format: date-time
+             */
+            expectedUpdatedAt: string;
         };
         /** PracticeLogOut */
         PracticeLogOut: {
@@ -1952,9 +2224,14 @@ export interface components {
         /** PracticeLogUpdate */
         PracticeLogUpdate: {
             /** Anchors */
-            anchors?: components["schemas"]["LogAnchor"][] | null;
+            anchors?: components["schemas"]["LogAnchor"][];
             /** Content */
-            content?: string | null;
+            content?: string;
+            /**
+             * Expectedupdatedat
+             * Format: date-time
+             */
+            expectedUpdatedAt?: string;
         };
         /** PracticeLoop */
         PracticeLoop: {
@@ -2042,9 +2319,9 @@ export interface components {
         /** ProjectUpdate */
         ProjectUpdate: {
             /** Description */
-            description?: string | null;
+            description?: string;
             /** Name */
-            name?: string | null;
+            name?: string;
         };
         /** ReadyMessage */
         ReadyMessage: {
@@ -2079,9 +2356,13 @@ export interface components {
              * Format: email
              */
             email: string;
+            /** Returnid */
+            returnId?: string | null;
         };
         /** RepertoireAccessOut */
         RepertoireAccessOut: {
+            /** Groupid */
+            groupId: string;
             /**
              * Role
              * @enum {string}
@@ -2135,11 +2416,11 @@ export interface components {
         /** RepertoireUpdate */
         RepertoireUpdate: {
             /** Composer */
-            composer?: string | null;
+            composer?: string;
             /** Notes */
-            notes?: string | null;
+            notes?: string;
             /** Title */
-            title?: string | null;
+            title?: string;
         };
         /** ReportRttMessage */
         ReportRttMessage: {
@@ -2157,8 +2438,17 @@ export interface components {
         };
         /** ReportRttPayload */
         ReportRttPayload: {
+            /** Bluetooth */
+            bluetooth?: boolean | null;
+            /** Locallycalibrated */
+            locallyCalibrated?: boolean | null;
             /** Rttms */
             rttMs: number;
+            /**
+             * Stoppedversion
+             * @default null
+             */
+            stoppedVersion: number | null;
         };
         /** RevisionPayload */
         RevisionPayload: {
@@ -2185,6 +2475,8 @@ export interface components {
         RoomCreate: {
             /** Repertoireid */
             repertoireId: string;
+            /** Requestid */
+            requestId?: string | null;
             /** Tempomaprevision */
             tempoMapRevision?: number | null;
         };
@@ -2195,10 +2487,18 @@ export interface components {
              * Format: date-time
              */
             expiresAt: string;
+            /** Groupname */
+            groupName?: string | null;
+            /** Leadtimems */
+            leadTimeMs: number;
             /** Leaderid */
             leaderId: string;
+            /** Projectname */
+            projectName?: string | null;
             /** Repertoireid */
             repertoireId: string;
+            /** Repertoiretitle */
+            repertoireTitle?: string | null;
             /** Roomid */
             roomId: string;
             /** Tempomaprevision */
@@ -2224,6 +2524,11 @@ export interface components {
              * @default null
              */
             rttMs: number | null;
+            /**
+             * Stoppedversion
+             * @default null
+             */
+            stoppedVersion: number | null;
             /** Userid */
             userId: string;
         };
@@ -2231,6 +2536,8 @@ export interface components {
         RosterPayload: {
             /** Members */
             members: components["schemas"]["RosterMember"][];
+            /** Version */
+            version?: number | null;
         };
         /** RosterServerMessage */
         RosterServerMessage: {
@@ -2317,6 +2624,16 @@ export interface components {
             measureMap: components["schemas"]["MeasureMapOut"];
             score: components["schemas"]["ScoreOut"];
         };
+        /** ScoreSettingsSnapshot */
+        ScoreSettingsSnapshot: {
+            measureMap: components["schemas"]["MeasureMapOut"] | null;
+            /**
+             * Omrenabled
+             * @default false
+             */
+            omrEnabled: boolean;
+            score: components["schemas"]["ScoreOut"];
+        };
         /** ScoreSettingsWrite */
         ScoreSettingsWrite: {
             /** Expectedmeasuremaprevision */
@@ -2342,9 +2659,12 @@ export interface components {
         /** ScoreUpdate */
         ScoreUpdate: {
             /** Instrument */
-            instrument?: string | null;
-            /** Kind */
-            kind?: ("full" | "part") | null;
+            instrument?: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind?: "full" | "part";
         };
         /** SeekMessage */
         SeekMessage: {
@@ -2362,6 +2682,16 @@ export interface components {
         };
         /** SeekPayload */
         SeekPayload: {
+            /**
+             * Durationms
+             * @default null
+             */
+            durationMs: number | null;
+            /**
+             * Expectedversion
+             * @default 0
+             */
+            expectedVersion: number;
             /** Measure */
             measure: number;
             /**
@@ -2409,6 +2739,8 @@ export interface components {
              * @default 100
              */
             practiceSpeedPercent: number;
+            /** Requestid */
+            requestId?: string | null;
             /** Selectedpartids */
             selectedPartIds: string[];
             /** Selectedpartnames */
@@ -2557,6 +2889,16 @@ export interface components {
              * @default true
              */
             countIn: boolean;
+            /**
+             * Durationms
+             * @default null
+             */
+            durationMs: number | null;
+            /**
+             * Expectedversion
+             * @default 0
+             */
+            expectedVersion: number;
             /** Measure */
             measure: number;
             /**
@@ -2567,7 +2909,7 @@ export interface components {
         };
         /** StopMessage */
         StopMessage: {
-            payload?: components["schemas"]["EmptyPayload"];
+            payload?: components["schemas"]["TransportCommand"];
             /**
              * Requestid
              * @default null
@@ -2578,6 +2920,27 @@ export interface components {
              * @enum {string}
              */
             type: "CMD_STOP";
+        };
+        /** StorageInventoryOut */
+        StorageInventoryOut: {
+            /** Expiredleases */
+            expiredLeases: number;
+            /** Guardedrechecks */
+            guardedRechecks: number;
+            /** Lastcompletedat */
+            lastCompletedAt: string | null;
+            /** Oldestoutstandingseconds */
+            oldestOutstandingSeconds: number | null;
+            /** Outstanding */
+            outstanding: number;
+            /** Overdue */
+            overdue: number;
+            /** Pendingoriginals */
+            pendingOriginals: number;
+            /** Pendingstaging */
+            pendingStaging: number;
+            /** Retrying */
+            retrying: number;
         };
         /** TempoMapAnacrusis */
         TempoMapAnacrusis: {
@@ -2815,8 +3178,18 @@ export interface components {
             /** Practicelogid */
             practiceLogId?: string | null;
         };
+        /** TodoDelete */
+        TodoDelete: {
+            /**
+             * Expectedupdatedat
+             * Format: date-time
+             */
+            expectedUpdatedAt: string;
+        };
         /** TodoOut */
         TodoOut: {
+            /** Assigneedisplayname */
+            assigneeDisplayName?: string | null;
             /** Assigneeid */
             assigneeId: string | null;
             /** Content */
@@ -2834,6 +3207,8 @@ export interface components {
             dueDate: string | null;
             /** Id */
             id: string;
+            /** Legacyassignee */
+            legacyAssignee?: string | null;
             /** Practicelogid */
             practiceLogId: string | null;
             /** Repertoireid */
@@ -2849,11 +3224,16 @@ export interface components {
             /** Assigneeid */
             assigneeId?: string | null;
             /** Content */
-            content?: string | null;
+            content?: string;
             /** Done */
-            done?: boolean | null;
+            done?: boolean;
             /** Duedate */
             dueDate?: string | null;
+            /**
+             * Expectedupdatedat
+             * Format: date-time
+             */
+            expectedUpdatedAt?: string;
         };
         /** TokenPairOut */
         TokenPairOut: {
@@ -2871,6 +3251,14 @@ export interface components {
             tokenType: "bearer";
             user: components["schemas"]["UserOut"];
         };
+        /** TransportCommand */
+        TransportCommand: {
+            /**
+             * Expectedversion
+             * @default 0
+             */
+            expectedVersion: number;
+        };
         /** TransportPayload */
         TransportPayload: {
             /** @default null */
@@ -2880,6 +3268,11 @@ export interface components {
              * @default true
              */
             countIn: boolean;
+            /**
+             * Expectedendns
+             * @default null
+             */
+            expectedEndNs: number | null;
             /** @default null */
             lateJoin: components["schemas"]["LateJoinMetadata"] | null;
             /** Repertoireid */
@@ -2898,6 +3291,11 @@ export interface components {
             status: "idle" | "armed" | "playing" | "stopped";
             /** Tempomaprevision */
             tempoMapRevision: number;
+            /**
+             * Version
+             * @default 0
+             */
+            version: number;
         };
         /** TransportServerMessage */
         TransportServerMessage: {
@@ -2953,6 +3351,8 @@ export interface components {
             email: string;
             /** Googleidtoken */
             googleIdToken?: string | null;
+            /** Reviewid */
+            reviewId?: string | null;
         };
         /** UserOut */
         UserOut: {
@@ -3117,6 +3517,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_email_link_api_auth_email_link_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmailLinkIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailLinkPreview"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -3860,6 +4293,70 @@ export interface operations {
             };
         };
     };
+    leave_group_api_groups__group_id__membership_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    transfer_ownership_api_groups__group_id__ownership_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupOwnershipTransfer"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_group_versions_api_groups__group_id__practice_versions_get: {
         parameters: {
             query?: {
@@ -4024,7 +4521,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["PracticeLogDelete"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             204: {
@@ -4126,6 +4627,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AuthInventoryOut"];
+                };
+            };
+        };
+    };
+    storage_inventory_api_operations_storage_inventory_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageInventoryOut"];
                 };
             };
         };
@@ -5000,7 +5521,9 @@ export interface operations {
     };
     delete_score_api_scores__score_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                pendingOnly?: boolean;
+            };
             header?: never;
             path: {
                 score_id: string;
@@ -5135,6 +5658,7 @@ export interface operations {
                 filename: string;
                 expectedApprovedJobId?: string | null;
                 expectedDraftJobId?: string | null;
+                review?: string | null;
             };
             header?: never;
             path: {
@@ -5688,6 +6212,37 @@ export interface operations {
             };
         };
     };
+    get_score_settings_api_scores__score_id__settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                score_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScoreSettingsSnapshot"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     update_score_settings_api_scores__score_id__settings_put: {
         parameters: {
             query?: never;
@@ -5763,7 +6318,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TodoDelete"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             204: {
@@ -5882,6 +6441,39 @@ export interface operations {
             };
         };
     };
+    resolve_deletion_api_users_deletion_resolution_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeletionResolutionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionResolution"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     me_api_users_me_get: {
         parameters: {
             query?: never;
@@ -5982,6 +6574,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MessageOut"];
+                };
+            };
+        };
+    };
+    review_deletion_api_users_me_deletion_review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionReview"];
                 };
             };
         };

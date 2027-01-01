@@ -25,6 +25,12 @@
 - 화면·반응형 계약: [UI_DESIGN.md](UI_DESIGN.md), [RESPONSIVE_UX.md](RESPONSIVE_UX.md)
 - 에이전트·브랜치·운영 불변 조건: [AGENTS.md](../AGENTS.md)
 
+## SwiftUI 실행 경로
+
+[Apple 앱](../apps/apple/README.md)은 `FeelMyRythmApp`에서 `Studio` 한 개를 만들고 `Workspace`가 일곱 화면을 전환한다. `Timeline.swift`는 자유 연습 주기와 곡 재생 순서를 준비한다. 곡은 앱에 포함한 순수 코어 함수를 JavaScriptCore에서 호출해 웹과 마디 순서를 맞춘다. `Playback.swift`는 두 앱이 함께 사용하는 Swift 클릭 큐와 렌더러에 예약 시각을 넘긴다. `Ensemble.swift`는 근거리 합주의 참여 승인·시계·연주 버전을 관리한다.
+
+`Library.swift`는 Application Support에 JSON과 PDF를 분리해 보관한다. `SheetRenderer.swift`가 PDFKit으로 표시와 필기 사본을 만들고, `InkInput.swift`가 UIKit 터치 한 개의 수명을 관리한다. SwiftUI 앱은 웹 번들이나 Capacitor 브리지를 로드하지 않는다.
+
 ## 1. 먼저 잡아야 할 정신 모델
 
 FeelMyRythm은 “서버가 매 박자를 전송하는 앱”이 아니다. 서버는 **동일한 템포맵 revision, 시작 마디·pass, 절대 서버 시작 시각**에만 합의한다. 각 기기는 같은 템포맵을 결정론적으로 전개하고 자기 오디오 클럭에 클릭을 예약한다.
@@ -49,7 +55,7 @@ flowchart LR
     Core["packages/core\n템포맵·시계·보정"]
     Audio["packages/audio\nWeb Audio·튜너"]
     UI["packages/ui\n토큰·공용 UI"]
-    IDB["IndexedDB v5\n로컬·사용자별 snapshot"]
+    IDB["IndexedDB v6\n로컬·사용자별 snapshot"]
   end
 
   subgraph Edge["운영 진입점"]
@@ -117,8 +123,8 @@ apps/web/index.html
 
 | 단계 | 파일·심볼 | 실제 책임 |
 | ---: | --- | --- |
-| 1 | [`index.html`](../apps/web/index.html) | Vite HTML entry. `#root`를 만들고 `/src/main.tsx` ES module을 불러온다. React route나 상태는 여기 없다. |
-| 2 | [`main.tsx`의 `bootstrap`](../apps/web/src/main.tsx) | 저장 테마 적용 → React root 생성 → 보안 대기 화면 → 안전한 PWA 전환 확인 → `App` 동적 import 순서로 실행한다. PWA 인증 cache 안전성을 증명하지 못하면 실제 앱을 mount하지 않는다. |
+| 1 | [`index.html`](../apps/web/index.html) | `#root`에서 시작 안내, 자바스크립트 미지원 안내와 다시 열기 링크를 제공하고 `/src/main.tsx`를 불러온다. 빌드 때 필수 실행 파일의 경로를 문서에 기록한다. |
+| 2 | [`main.tsx`의 `bootstrap`](../apps/web/src/main.tsx) | 저장 테마 적용 → React root 생성 → 보안 대기 화면 → 안전한 PWA 전환 확인 → `crypto.randomUUID` 지원 확인 → `App` 동적 import 순서로 실행한다. PWA 인증 cache 안전성을 증명하지 못하면 실제 앱을 mount하지 않는다. |
 | 3 | [`App.tsx`의 `createAppRouter`](../apps/web/src/App.tsx) | `AuthProvider`, toast, native deep-link lifecycle, lazy page와 전체 route를 조립하는 composition root다. DOM mount entry는 아니다. |
 | 4 | [`AppShell.tsx`의 `AppShell`](../apps/web/src/components/AppShell.tsx) | 폭 840px 이상 topbar·desktop sidebar와 839px 이하의 topbar 없는 mobile bottom navigation·더보기를 제공한다. 모바일 본문 상단 safe area, legal link, route별 focus·scroll 복원과 `<Outlet>`을 유지한다. |
 | 5 | [`pages`](../apps/web/src/pages) | route 단위 UI와 화면 state를 소유한다. 인증·로컬·원격 모드 전환도 중앙 guard가 아니라 각 화면에서 처리한다. |
@@ -138,6 +144,7 @@ sequenceDiagram
   B->>P: establishSafePwaRuntime
   alt 안전한 worker와 민감 cache 부재 확인
     P-->>B: success
+    B->>B: 필수 브라우저 기능 확인
     B->>A: dynamic import + StrictMode mount
     A->>S: RouterProvider와 provider 조립
     S->>R: Outlet에 lazy page 렌더
@@ -146,6 +153,12 @@ sequenceDiagram
     B->>B: fail-closed 재시도 화면 유지
   end
 ```
+
+저장소 정리·등록 조회·서비스 워커 등록·제어권 인수·구형 워커 종료·본문 import에는 각각 15초 제한을 적용한다. 등록 시간이 초과된 경우 그 작업의 성공을 나중에 받아도 앱을 표시하지 않는다. 여러 창의 정리가 겹치면 `delete()`가 false를 돌려줄 수 있으므로 실제 캐시 목록을 확인한다. 미지원 환경과 새로운 설치의 등록 실패에서 구형 제어권이 없는 것이 확인되면 온라인으로만 실행할 수 있다.
+
+[설정의 파일 검사](../apps/web/src/lib/offlineApp.ts)는 문서의 `fmr-offline-assets`에 기록한 빌드 파일 경로를 이 앱 범위의 Workbox precache에서 찾고, 저장된 index에도 같은 목록이 있는지 확인한다. 합계가 같아도 파일명이 다르거나 제어권이 바뀌었으면 완료로 표시하지 않는다. 이 검사는 저장된 악보·계정 또는 브라우저 재시작 후 보존 여부를 보장하지 않는다. 후속 화면의 import에 실패하면 [App.tsx](../apps/web/src/App.tsx)의 `loadPage`가 같은 주소를 다시 여는 선택지를 제공한다.
+
+중앙 로그인을 사용하는 웹의 [AuthProvider](../apps/web/src/lib/auth.tsx)는 실행 파일이 저장돼 있어도 새 문서가 열릴 때 서버에서 세션을 확인한다. [요청 경계](../apps/web/src/lib/requestTransport.ts)에서 확인한 연결 오류에만 온라인 시작 안내를 표시한다. 새로 열기와 달리 이미 인증한 창의 단순 연결 단절은 재인증을 시작하지 않는다.
 
 `AuthProvider`는 route를 보이기 전에 플랫폼 인증 저장소에서 atomic session envelope를 복구한다. Browser SSO mode에서는 같은 tab의 StrictMode/remount가 공유 single-flight와 generation assertion을 사용한다. 저장된 token으로 `/api/users/me`와 필요 시 refresh를 호출해 현재 edge subject 아래 session을 먼저 검증하고, 성공하면 새 `/api/auth/sso` exchange 없이 재사용한다. 최종 권위 401이면 stale envelope를 제거한 뒤 현재 중앙 identity를 교환하며, 부팅 뒤 일반 API refresh 401도 app을 차단한 상태에서 같은 rebootstrap으로 전환한다. network/5xx/conflict는 기존 확인 가능한 session을 버리지 않고 재시도 화면에 머문다. SSO logout은 refresh revoke와 storage cleanup을 기다리고 3초 timeout에서 abort한 뒤 중앙 logout으로 이동한다. 구형 envelope에 현재 `UserOut` 필드가 없으면 같은 `/api/users/me` 경계에서 갱신한다. Production mobile SSO에는 중앙 browser session을 native app credential로 바꾸는 bridge가 아직 없으므로 signed release를 차단하며, local-auth 개발 build의 email flow로 우회하지 않는다. 브라우저와 네이티브의 저장 방식은 [11장](#11-인증오프라인캐시-경계)에서 설명한다.
 
@@ -198,16 +211,18 @@ route의 단일 선언 위치는 [`App.tsx`](../apps/web/src/App.tsx), 실제 �
 | 앙상블 `/session/:roomId?` | [`SessionPage`](../apps/web/src/pages/SessionPage.tsx) | sidebar | 하단 기본 | 로그인·멤버십 필요 |
 | 악보 `/scores/:scoreId?` | [`ScoresPage`](../apps/web/src/pages/ScoresPage.tsx) | sidebar | 하단 기본 | 로컬 사용 가능 |
 | 레퍼토리 악보 `/repertoire/:repertoireItemId/scores/:scoreId?` | `ScoresPage` | 악보 active | 하단 기본 | 해당 레퍼토리 멤버십 |
-| 연습 `/practice/:repertoireItemId?` | [`PracticeRoute`](../apps/web/src/App.tsx) → [`PracticePage`](../apps/web/src/pages/PracticePage.tsx) | sidebar | 하단 기본 | 로컬 사용 가능. 로그인 상태에서 id 없는 `/practice`는 프로젝트 선택을 위해 `/dashboard`로 이동 |
+| 연습 `/practice/:repertoireItemId?` | [`PracticeRoute`](../apps/web/src/App.tsx) → [`PracticeHomePage`](../apps/web/src/pages/PracticeHomePage.tsx) 또는 [`PracticePage`](../apps/web/src/pages/PracticePage.tsx) | sidebar | 하단 기본 | 로그인하면 `/practice`에서 현재 조회된 곡으로 최근 일지와 목록을 구성한다. 비로그인 기본 화면과 명시적인 `/practice/local`은 기기 일지를 연다. |
 | 튜너 `/tuner` | [`TunerPage`](../apps/web/src/pages/TunerPage.tsx) | sidebar | 더보기 | 로그인 불필요, 음높이 측정에만 마이크 권한 필요 |
 | 출력 보정 `/calibration` | [`CalibrationPage`](../apps/web/src/pages/CalibrationPage.tsx) | top-level 메뉴 없음 | 더보기 | 로컬 저장 가능, 서버 동기화는 로그인 |
 | 프로젝트 `/dashboard` | [`DashboardPage`](../apps/web/src/pages/DashboardPage.tsx) | sidebar | 더보기 | 공유 workspace는 로그인 필요 |
 | 설정 `/settings` | [`SettingsPage`](../apps/web/src/pages/SettingsPage.tsx) | topbar | 더보기 | 기기 설정은 로컬, 계정 작업은 로그인 |
 | 로그인 `/login` | [`LoginPage`](../apps/web/src/pages/LoginPage.tsx) | topbar 계정 | 더보기 계정 | 공개 |
-| 개인정보 `/privacy` | [`PrivacyPage`](../apps/web/src/pages/PrivacyPage.tsx) | legal | 더보기 legal | 공개 |
-| 계정 삭제 `/delete-account` | [`AccountDeletionPage`](../apps/web/src/pages/AccountDeletionPage.tsx) | legal | 더보기 legal | 안내는 공개, 완료는 재인증 필요 |
+| 개인정보 `/privacy` | [`PrivacyPage`](../apps/web/src/pages/PrivacyPage.tsx) | legal | 더보기 legal | 앱 내부 안내. 스토어용 공개 파일은 `/feelmyrythm/legal/privacy.html` |
+| 계정 삭제 `/delete-account` | [`AccountDeletionPage`](../apps/web/src/pages/AccountDeletionPage.tsx) | 개인정보·설정 | 로컬 인증은 더보기에서도 제공 | 중앙 로그인은 운영자에게 접수·본인 확인을 요청하고, 직접 가입한 계정은 설정에서 재인증한다. 스토어용 공개 파일은 `/feelmyrythm/legal/account-deletion.html` |
 
 별도의 전역 `ProtectedRoute`는 없다. Session은 비로그인 gate를 직접 표시하고, Dashboard는 로그인/로컬 상태를 나누며, Metronome·Editor·Scores·Practice는 route와 인증 문맥에 따라 로컬 또는 원격 모드를 고른다. 기능을 추가할 때 이 페이지별 경계를 무시하고 router에서 일괄 redirect하면 비로그인 로컬 기능을 깨뜨릴 수 있다.
+
+[AppShell](../apps/web/src/components/AppShell.tsx)과 [shellViewport](../apps/web/src/lib/shellViewport.ts)는 방문 기록별 본문 위치를 복원한다. 지연된 목록은 크기 변화를 기다리고 사용자가 먼저 조작하면 복원을 멈춘다. `/settings#account`는 계정 영역으로 진입한다. [알림과 대화상자](../packages/ui/src/primitives.tsx)는 창이 열려 있는 동안 일반 알림을 보류하고 Escape가 해당 창을 닫게 한다.
 
 ### 5.2 화면에서 데이터까지 가는 공통 구조
 
@@ -235,13 +250,13 @@ flowchart LR
 | 앙상블 | `SessionPage`가 workspace, 방 REST, [`RoomClient`](../apps/web/src/lib/roomClient.ts), `useMetronome.prepareAudio/startSynchronized`와 세션 내 `ScoresPage`를 연결한다. | `JOIN_ROOM` 후 PING 표본으로 offset을 추정하고 `TRANSPORT(serverStartTimeNs, revision, anchor)`를 server→performance→audio time으로 변환한다. | `POST /api/rooms`가 revision·anchor 집합을 고정한다. [`ws.py`](../apps/server/app/ws.py)는 first-frame bearer와 membership을 검증하고 [`RoomManager`](../apps/server/app/rooms.py)가 READY/START/STOP/SEEK와 roster를 관리한다. |
 | 악보 목록·업로드 | `ScoresPage` → [`scoreApi`](../apps/web/src/lib/scoreApi.ts). PDF.js, image element, OSMD renderer를 형식별로 lazy 사용한다. | presign → 인증 header 없는 staging upload → complete 순서다. 목록·본문·MeasureMap·annotation snapshot은 user ID로 분리한다. | [`scores.py`](../apps/server/app/routers/scores.py)가 pending `Score`를 만들고 complete에서 staging을 final key로 promote한 뒤 ready와 staging deletion outbox를 commit한다. |
 | 마디 매핑·필기 | `ScoresPage`의 pointer/keyboard mapping과 annotation 도구가 정규화 page 좌표·canonical measure를 만든다. | `scoreApi.putMeasureMap`, create/update/delete annotation. metadata+MeasureMap은 하나의 settings 요청으로 보낸다. | `MeasureMap`·`Annotation`은 expected revision을 검사한다. repertoire 전체 annotation 조회는 마디 필기를 다른 파트 map에 재투영하는 데 쓰인다. |
-| MusicXML | 업로드 뒤 `ScoresPage`가 초안의 구간·jump·경고를 보여 주고 명시적 저장을 기다린다. | 로컬 경로는 [`musicxml.ts`](../apps/web/src/lib/musicxml.ts), 원격은 multipart draft API를 쓴다. | `POST /api/repertoire/{id}/musicxml/draft` → [`musicxml.py`](../apps/server/app/musicxml.py)의 defused parser·MXL container의 첫 rootfile 선택·압축 제한 → 저장 전 `TempoMapData` 검증. |
-| 연습일지·할일 | `PracticePage`가 Markdown, 마디 anchor, todo 담당자·기한을 조합한다. | [`practiceApi`](../apps/web/src/lib/practiceApi.ts)와 `ApiClient`; 비로그인은 로컬 저장, 원격은 성공 응답을 IndexedDB snapshot으로 교체한다. | [`repertoire.py`](../apps/server/app/routers/repertoire.py)의 log/todo CRUD가 anchor score 소속, assignee membership과 작성자·role 권한을 검사한다. |
+| MusicXML | `ScoresPage`에서 개인 악보는 인식된 템포맵과 경고를 기기에 함께 저장한다. 프로젝트는 초안의 구간·이동 지시·경고를 확인하고 명시적으로 저장한다. 반주에서 분석한 초안에는 검토 당시 파일명 또는 인식·교정 출처가 남는다. | 로컬 경로는 [`musicxml.ts`](../apps/web/src/lib/musicxml.ts), 원격은 multipart draft API를 쓴다. | `POST /api/repertoire/{id}/musicxml/draft` → [`musicxml.py`](../apps/server/app/musicxml.py)의 defused parser·MXL container의 첫 rootfile 선택·압축 제한 → 저장 전 `TempoMapData` 검증. |
+| 연습일지·할일 | `PracticePage`가 Markdown, 마디 anchor, todo 담당자·기한을 조합한다. | [`practiceJournal`](../apps/web/src/lib/practiceJournal.ts)이 기기 일지를 읽고 쓴다. 팀 일지는 `ApiClient` 성공 응답으로 계정별 사본을 갱신한다. [`CopyPersonalNote`](../apps/web/src/components/CopyPersonalNote.tsx)는 대상과 계정·권한을 확인해 선택한 원문과 마디만 전송한다. | [`repertoire.py`](../apps/server/app/routers/repertoire.py)의 log/todo CRUD가 anchor score 소속, assignee membership과 작성자·role 권한을 검사한다. |
 | 튜너 | `TunerPage`가 [`TunerEngine`](../packages/audio/src/tuner.ts)의 start/stop·reading 구독을 관리한다. | `getUserMedia` → AudioWorklet(48kHz 초과 입력은 필터 후 축소) → YIN → 중앙값 → 실제 음·목표 편차. A4 프리셋을 저장하고 페이지를 열 때 목표음은 자동으로 시작한다. 기준음 재생은 별도 Web Audio 출력 세션을 소유하고 마이크 트랙·분석을 잠시 멈춘다. | 서버 API가 없는 local-only 기능이다. |
-| 출력 보정 | `CalibrationPage`가 출력 장치·Bluetooth 상태를 읽고 9개 click/tap 표본을 모은다. | 첫 표본 제외 median offset → [`localDb`](../apps/web/src/lib/localDb.ts)에 기기별 저장 → 로그인 시 API upsert. | `/api/calibrations` → [`calibrations.py`](../apps/server/app/routers/calibrations.py) → `DeviceCalibration`. Session JOIN에 calibration ID·Bluetooth 상태를 포함한다. |
-| 프로젝트 | `DashboardPage` → [`loadWorkspace`](../apps/web/src/lib/workspace.ts). root groups만 권위 요청이고 하위 members/projects/repertoire는 최대 6개 병렬 `allSettled`로 부분 성공을 보존한다. | `ApiClient`로 group/project/repertoire/member CRUD. 불완전한 branch의 관리 조작은 잠그고 retry한다. | [`groups.py`](../apps/server/app/routers/groups.py), `repertoire.py`와 [`access.py`](../apps/server/app/access.py)가 owner/leader/member 계층을 검사한다. |
-| 설정·계정 | `SettingsPage`가 theme, count-in, volume, visual offset, storage estimate와 삭제 modal을 소유한다. | [`theme.ts`](../apps/web/src/lib/theme.ts), `localDb.storageEstimate`, `AuthProvider.logout/deleteAccount`, memory-only deletion challenge. | `/api/users/me`, `/api/users/me/delete-challenge`, `DELETE /api/users/me` → [`auth.py`](../apps/server/app/routers/auth.py). 계정 tombstone과 storage deletion outbox를 같은 transaction에 기록한다. |
-| 로그인·가입 | `LoginPage` → [`AuthProvider`](../apps/web/src/lib/auth.tsx) → `ApiClient`. fragment credential은 layout effect에서 URL에서 즉시 제거하고 component memory에서만 사용한다. | 가입 1단계에는 password가 없고, 메일 link에서 최초 password를 정한다. login/refresh/logout session envelope는 플랫폼 저장소가 담당한다. | [`auth.py`](../apps/server/app/routers/auth.py) → [`security.py`](../apps/server/app/security.py) → `User`·`RefreshSession`; 자세한 상태 전이는 다음 장에 있다. |
+| 출력 보정 | [CalibrationPage](../apps/web/src/pages/CalibrationPage.tsx)는 저장한 선택을 측정 대상에 반영하고 장치 변경 시 해제한다. 오디오와 입력 시계에 동일한 대기 시간을 더해 9회 탭을 판정한다. | 첫 표본을 제외한 중앙값과 측정 당시의 기준 지연을 [`localDb`](../apps/web/src/lib/localDb.ts)에 계정·설치·출력 이름별로 저장한다. 로그인하면 보정값을 서버에도 전송한다. | `/api/calibrations` → [`calibrations.py`](../apps/server/app/routers/calibrations.py) → `DeviceCalibration`. Session JOIN에 calibration ID·Bluetooth 상태를 포함한다. |
+| 프로젝트 | `DashboardPage` → [`loadWorkspace`](../apps/web/src/lib/workspace.ts). 하위 요청은 동시에 최대 6개, 시작 후 각각 12초로 제한하고 먼저 완료한 그룹부터 표시한다. | `ApiClient`로 group/project/repertoire/member CRUD. 불완전한 branch의 관리 조작은 잠그고 retry한다. | [`groups.py`](../apps/server/app/routers/groups.py), `repertoire.py`와 [`access.py`](../apps/server/app/access.py)가 owner/leader/member 계층을 검사한다. |
+| 설정·계정 | `SettingsPage`는 계정이 바뀌면 입력과 확인창을 새로 만든다. [`settingsRecovery.ts`](../apps/web/src/lib/settingsRecovery.ts)는 중앙 로그인 재확인 동안에만 편집 중인 기기 기본값을 메모리에 두고 같은 계정과 방문 항목에 복원한다. | [`theme.ts`](../apps/web/src/lib/theme.ts), `localDb.storageEstimate`, `AuthProvider.logout/deleteAccount`, memory-only deletion challenge. | `/api/users/me`, `/api/users/me/delete-challenge`, `DELETE /api/users/me` → [`auth.py`](../apps/server/app/routers/auth.py). 계정 tombstone과 storage deletion outbox를 같은 transaction에 기록한다. |
+| 로그인·가입 | `LoginPage` → [`AuthProvider`](../apps/web/src/lib/auth.tsx) → `ApiClient`. fragment credential은 layout effect에서 URL에서 즉시 제거하고 component memory에서만 사용한다. | 가입 1단계에는 password가 없고, 메일 link에서 최초 password를 정한다. `/auth/register`가 미인증 사용자의 링크를 다시 발급하는 경우에만 표시 이름을 수정한다. 가입·재설정 화면에서 이동하면 이전 요청의 응답이 새 세션이나 화면을 바꾸지 못하도록 해당 화면의 `AbortController`로 완료 처리를 중단한다. login/refresh/logout session envelope는 플랫폼 저장소가 담당한다. | [`auth.py`](../apps/server/app/routers/auth.py) → [`security.py`](../apps/server/app/security.py) → `User`·`RefreshSession`; 자세한 상태 전이는 다음 장에 있다. |
 
 Editor는 원격 access role을 먼저 읽고 member의 기존 맵을 읽기 전용으로 연다. 최신 맵 404와 빈 revision 목록을 함께 확인한 경우에만 owner/leader에게 revision 0의 첫 초안을 제공한다. 로컬 편집은 로그인 중에도 같은 IndexedDB 대상에 저장하며 JSON 가져오기로 대상 ID·repertoire·revision을 바꾸지 않는다. `메트로놈에서 열기`는 원격 repertoire 또는 정확한 로컬 `tempoMap` ID를 전달한다. 명시한 로컬 맵이 없거나 유효하지 않으면 다른 맵으로 대체하지 않는다.
 
@@ -309,7 +324,7 @@ sequenceDiagram
 | 5 | [dependencies.py](../apps/server/app/dependencies.py#L27) · [security.py](../apps/server/app/security.py#L146) | 요청에 사용할 DB 세션과 인증된 사용자 준비 | `DbSession`, `CurrentUser`, `authenticate_access_token` |
 | 6 | [schemas.py](../apps/server/app/schemas.py#L158) · [serializers.py](../apps/server/app/serializers.py#L52) | 요청 검증과 응답 모양 정의 | `GroupCreate`, `GroupOut`, `group_out` |
 | 7 | [db.py](../apps/server/app/db.py#L14) · [models.py](../apps/server/app/models.py#L85) | DB 연결·세션과 테이블 매핑 | `Database`, `Group`, `GroupMember` |
-| 8 | [apps/web/src/lib/useAsync.ts](../apps/web/src/lib/useAsync.ts#L10) · [workspace.ts](../apps/web/src/lib/workspace.ts#L81) | 생성 후 목록 재조회와 화면용 데이터 조합 | `reload`, `loadWorkspace` |
+| 8 | [apps/web/src/lib/useWorkspace.ts](../apps/web/src/lib/useWorkspace.ts#L10) · [workspace.ts](../apps/web/src/lib/workspace.ts) | 생성 후 목록 재조회와 화면용 데이터 조합 | `reload`, `loadWorkspace` |
 
 `apps/web`은 React 프론트엔드, `apps/server`는 FastAPI 백엔드다. `packages/ui`는 공용 화면 부품, `packages/protocol`은 서버 응답 등의 타입을 공유하는 곳이다. 이 흐름의 공유 그룹은 서버 DB에 저장된다. 같은 화면의 `localMaps`와 IndexedDB는 로컬 템포맵을 다루는 별도 경로다.
 
@@ -677,103 +692,23 @@ class GroupOut(ApiModel):
 
 **D · 생성 결과를 처리하고 목록을 다시 읽어 화면을 그린다**
 
-#### 12 · await가 끝나면 알림을 띄우고 모달을 닫는다
+#### 12 · 생성 결과를 확인하고 목록을 새로 읽는다
 
-**읽을 코드:** [DashboardPage.tsx · 70–84행](../apps/web/src/pages/DashboardPage.tsx#L70)
-
-```tsx
-  await client.post<GroupSummary>('/groups', { name: groupName });
-  notify({ title: '그룹을 만들었습니다.', tone: 'success' });
-  setCreateOpen(false);
-  setGroupName('');
-  groups.reload();
-} catch (error) {
-  notify({
-    title: '그룹을 만들지 못했습니다.',
-    description: error instanceof Error ? error.message : String(error),
-    tone: 'danger',
-  });
-} finally {
-  createGroupInFlight.current = false;
-  setCreatingGroup(false);
-}
-```
-
-성공 응답을 JSON으로 읽으면 `client.post`의 비동기 처리 결과인 Promise가 완료되어 `await` 다음 줄로 진행한다. 성공 알림을 띄우고, 모달을 닫고, 입력값을 비운 다음 `groups.reload()`를 호출한다.
-
-`post`가 오류를 던지면 `catch`에서 실패 알림을 띄운다. 이 경로에서는 성공 시의 모달 닫기와 입력 초기화를 실행하지 않는다. 정상 응답 여부와 관계없이 `finally`가 제출 잠금과 버튼의 진행 상태를 해제한다.
+[DashboardPage.tsx](../apps/web/src/pages/DashboardPage.tsx)의 `createGroup`은 생성 요청이 성공하면 알림을 보내고 창을 닫은 뒤 입력값을 비우고 `groups.reload()`를 호출한다. 실패하면 `setCreateError`로 오류를 폼에 남기고 입력과 연결한다. 새 이름을 입력하거나 재시도·닫기 전까지 이유를 확인할 수 있다. `finally`에서 제출 잠금과 진행 상태를 해제한다.
 
 **`groups.reload()`는 목록 조회 완료를 기다리는 함수가 아니다.** 재조회를 시작하게 하는 상태 변경이므로, 성공 알림과 제출 잠금 해제 뒤에도 목록은 로딩 중일 수 있다.
 
-#### 13 · reload가 useAsync의 조회 함수를 다시 실행하게 한다
+#### 13 · reload가 그룹 목록을 다시 불러온다
 
-**읽을 코드:** [DashboardPage.tsx · 58–61행](../apps/web/src/pages/DashboardPage.tsx#L58) · [useAsync.ts · 19–52행](../apps/web/src/lib/useAsync.ts#L19)
+**읽을 코드** [DashboardPage.tsx](../apps/web/src/pages/DashboardPage.tsx) · [useWorkspace.ts](../apps/web/src/lib/useWorkspace.ts) · [workspace.ts](../apps/web/src/lib/workspace.ts)
 
-```tsx
-const groups = useAsync(async () => {
-  if (!user) return { groups: [], failures: [] };
-  return loadWorkspace(client);
-}, [client, user?.id]);
-```
+대시보드의 `useWorkspace(client, user?.id)`는 `data`, `error`, `loading`, `reload`를 반환한다. 계정·클라이언트 또는 재조회 번호가 바뀌면 이전 결과를 화면에서 제외하고 `AbortController`로 진행 중인 요청을 취소한다. 로그인하지 않은 경우에는 서버 그룹을 조회하지 않는다.
 
-대시보드의 `groups`는 배열 자체가 아니라 `data`, `error`, `loading`, `reload`를 가진 조회 상태 객체다. 이 객체를 만드는 `useAsync`에는 “로그인했으면 `loadWorkspace(client)`를 실행하라”는 함수가 전달되어 있다.
-
-<details>
-<summary>useAsync 펼쳐 보기 · reload에서 화면 상태까지</summary>
-
-```ts
-const [revision, setRevision] = useState(0);
-const reload = useCallback(() => setRevision((current) => current + 1), []);
-// The caller owns dependency stability, mirroring useEffect's contract.
-// eslint-disable-next-line react-hooks/use-memo, react-hooks/exhaustive-deps
-const requestKey = useMemo(() => ({}), [...dependencies, revision]);
-
-useEffect(() => {
-  const controller = new AbortController();
-  void loader()
-    .then((value) => {
-      if (!controller.signal.aborted) {
-        setState({ data: value, error: null, requestKey });
-      }
-    })
-    .catch((reason: unknown) => {
-      if (!controller.signal.aborted) {
-        setState({
-          data: null,
-          error: reason instanceof Error ? reason : new Error(String(reason)),
-          requestKey,
-        });
-      }
-    });
-  return () => controller.abort();
-  // The caller owns dependency stability.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-}, [requestKey]);
-
-return {
-  data: state.requestKey === requestKey ? state.data : null,
-  error: state.requestKey === requestKey ? state.error : null,
-  loading: state.requestKey !== requestKey,
-  reload,
-};
-```
-
-</details>
-
-`reload`는 내부 `revision`을 1 올린다. 그러면 `requestKey`가 바뀌고, 그 키를 의존성으로 둔 `useEffect`가 `loader()`를 다시 실행한다. 이때 호출되는 함수가 바로 `loadWorkspace`다.
-
-조회가 끝나면 `setState`에 새 데이터와 현재 요청 키를 함께 저장한다. 현재 키와 일치하지 않는 이전 데이터는 반환하지 않으므로, 새 조회 중에는 `loading=true`, `data=null`로 처리한다. 정리 함수의 `abort()`는 늦게 끝난 이전 요청이 화면 상태를 덮어쓰는 것을 막는다. 이 훅이 `loader`에 AbortSignal을 넘기는 구조는 아니므로, 이를 모든 HTTP 요청의 전송 취소로 해석하면 안 된다.
+`loadWorkspace`는 완료한 그룹이 있을 때마다 `onProgress`로 중간 목록을 전달한다. 이때 `loading`이 참이어도 일부 그룹을 확인할 수 있다. 모든 그룹의 조회가 끝나면 마지막 결과와 함께 로딩 표시를 내린다.
 
 #### 14 · GET /groups가 내 멤버십과 연결된 그룹을 DB에서 읽는다
 
-**읽을 코드:** [workspace.ts · 81–84행](../apps/web/src/lib/workspace.ts#L81) · [groups.py · 39–47행](../apps/server/app/routers/groups.py#L39)
-
-```ts
-export async function loadWorkspace(client: ApiClient): Promise<WorkspaceLoadResult> {
-  // The root request remains authoritative: without it there is no safe workspace shape to show.
-  const groups = await client.get<GroupResponse[]>('/groups');
-  const limit = createRequestLimiter(WORKSPACE_REQUEST_CONCURRENCY);
-```
+**읽을 코드** [workspace.ts](../apps/web/src/lib/workspace.ts) · [groups.py](../apps/server/app/routers/groups.py)
 
 `loadWorkspace`의 첫 네트워크 요청은 `GET /groups`다. 공용 클라이언트와 프록시를 통과하면 서버의 `GET /api/groups`로 들어간다. 서버는 다음 쿼리를 실행한다.
 
@@ -795,18 +730,9 @@ def list_groups(db: DbSession, user: CurrentUser) -> list[GroupOut]:
 
 #### 15 · 멤버·프로젝트를 읽어 화면용 GroupSummary를 완성한다
 
-**읽을 코드:** [workspace.ts · 86–91행](../apps/web/src/lib/workspace.ts#L86) · [workspace.ts · 165–172행](../apps/web/src/lib/workspace.ts#L165)
+**읽을 코드** [workspace.ts](../apps/web/src/lib/workspace.ts) · [groups.py](../apps/server/app/routers/groups.py) · [serializers.py](../apps/server/app/serializers.py)
 
-```ts
-const groupLeafResults = await Promise.allSettled(
-  groups.flatMap((group) => [
-    limit(() => client.get<GroupMemberSummary[]>(`/groups/${group.id}/members`)),
-    limit(() => client.get<ProjectResponse[]>(`/groups/${group.id}/projects`)),
-  ]),
-);
-```
-
-그룹 목록을 받은 뒤에는 각 그룹의 멤버와 프로젝트를 추가 조회한다. `Promise.allSettled`는 일부 요청이 실패해도 다른 요청들의 결과를 모을 수 있게 한다. [요청 제한기](../apps/web/src/lib/workspace.ts#L46)는 하위 조회를 **동시에 최대 6개**까지 실행한다.
+그룹마다 멤버 조회와 프로젝트 조회를 시작한다. 한 그룹의 프로젝트 목록이 도착하면 그 프로젝트들의 곡을 바로 요청한다. 하위 요청 수는 한 번에 여섯 개까지이며, 대기열에서 나와 요청을 시작한 뒤 12초가 지나면 해당 요청을 취소한다. 멤버와 프로젝트·곡 조회를 그룹별로 합쳐 성공한 항목과 실패 위치를 함께 보관한다.
 
 | 추가 요청 | 서버에서 읽는 것 | 이 단계의 접근 확인 |
 | --- | --- | --- |
@@ -814,52 +740,13 @@ const groupLeafResults = await Promise.allSettled(
 | `GET /groups/{groupId}/projects` | 해당 `group_id`의 `projects` | `CurrentUser` + `require_group` |
 | `GET /projects/{projectId}/repertoire` | 프로젝트가 있을 때 그 프로젝트의 레퍼토리 | [repertoire.py](../apps/server/app/routers/repertoire.py#L75)의 프로젝트 접근 확인 |
 
-<details>
-<summary>멤버·프로젝트 조회 코드 펼쳐 보기</summary>
+프로젝트의 곡마다 표시하는 악보 수, 템포맵 존재 여부, 미완료 할 일 수는 각각 곡별로 집계한 뒤 한 쿼리로 연결한다. [서버 회귀 시험](../apps/server/tests/test_workspace_groups.py)에서 곡이 1개일 때와 50개일 때의 전체 조회 수가 같고 목록 집계는 한 번씩 수행된다. 업로드 대기 중인 악보, 삭제한 악보와 완료한 과제는 집계에서 제외한다.
 
-[groups.py · 102–111행](../apps/server/app/routers/groups.py#L102)
+`DashboardPage`는 저장 대상의 API 경로로 중복 요청을 막고, 요청을 시작한 편집 창이 유지된 경우에만 해당 창에 응답을 반영한다. 이름이 같은 프로젝트의 표시 순번은 그룹별로 계산하며 수정·삭제 요청에는 해당 프로젝트 ID를 쓴다. 멤버 추가 오류의 계정 미등록·미인증·중복 여부는 서버의 상태 코드와 기존 사유에 따라 안내하고, 주소나 서버가 반환한 임의 문구를 알림에 옮기지 않는다.
 
-```python
-@router.get("/groups/{group_id}/members", response_model=list[GroupMemberOut])
-def list_members(group_id: str, db: DbSession, user: CurrentUser) -> list[GroupMemberOut]:
-    require_group(db, user, group_id)
-    rows = db.scalars(
-        select(GroupMember)
-        .options(selectinload(GroupMember.user))
-        .where(GroupMember.group_id == group_id)
-        .order_by(GroupMember.joined_at)
-    ).all()
-    return [member_out(row) for row in rows]
-```
+멤버를 추가할 때에는 활성 상태와 이메일 인증을 확인한다. 상대가 따로 수락하는 단계는 없다. 소유자가 `POST /groups/{groupId}/ownership`에 기존 멤버의 `newOwnerId`를 보내면 서버가 권한을 다시 검증하고 한 트랜잭션에서 두 멤버의 역할과 소유자를 바꾼다. 이전 소유자는 리더가 된다. 리더·멤버는 `DELETE /groups/{groupId}/membership`으로 나갈 수 있다. 나가거나 제외되면 같은 그룹의 미완료 할 일 배정만 해제한다.
 
-[groups.py · 185–189행](../apps/server/app/routers/groups.py#L185)
-
-```python
-@router.get("/groups/{group_id}/projects", response_model=list[ProjectOut])
-def list_projects(group_id: str, db: DbSession, user: CurrentUser) -> list[ProjectOut]:
-    require_group(db, user, group_id)
-    rows = db.scalars(select(Project).where(Project.group_id == group_id).order_by(Project.name)).all()
-    return [project_out(row) for row in rows]
-```
-
-[require_group](../apps/server/app/access.py#L31)은 그룹 존재 여부와 현재 사용자의 멤버십·역할을 확인한다. 멤버 조회의 `selectinload(GroupMember.user)`는 연결된 사용자 정보도 함께 사용할 수 있도록 추가 조회한다.
-
-</details>
-
-기존 프로젝트가 있다면 [126–133행](../apps/web/src/lib/workspace.ts#L126)에서 레퍼토리 조회까지 이어간다. 새로 만든 그룹에는 이 생성 코드가 프로젝트를 추가하지 않으므로, 다른 변경이 없는 예시에서는 프로젝트 목록이 비어 있다.
-
-마지막에는 그룹 기본 정보에 조회 결과를 붙여 화면용 데이터를 만든다.
-
-```ts
-return {
-  ...group,
-  memberCount: members.length,
-  members,
-  ...(membersFailure ? { membersLoadError: membersFailure.message } : {}),
-  projects: hydratedProjectsByGroup.get(group.id) ?? [],
-  ...(projectsFailure ? { projectsLoadError: projectsFailure.message } : {}),
-};
-```
+[할 일 편집](../apps/server/app/routers/repertoire.py)에서 담당자를 확인하는 PostgreSQL 요청은 먼저 편집 가능 여부를 확인한 뒤 담당자 계정과 멤버십을 잠근다. 할 일을 잠근 후 권한과 수정 시각을 다시 읽는다. [PostgreSQL 회귀 시험](../apps/server/tests/test_postgres_migration.py)은 담당자 변경과 멤버 제외가 겹치도록 실행한다. 완료한 과제를 다시 여는 동안 편집자의 권한이 사라지면 403, 담당자가 바뀌면 409로 중단하는지도 확인한다.
 
 이 시점의 `GroupSummary`에는 `memberCount`, `members`, `projects`가 들어간다. 하위 조회가 실패한 경우에는 빈 배열과 함께 해당 영역의 오류 필드와 `failures`를 남긴다. 따라서 빈 배열만 보고 “원래 데이터가 없다”고 판단하지 않고 오류 표시도 함께 확인해야 한다.
 
@@ -882,7 +769,7 @@ return {
           </span>
 ```
 
-`loadWorkspace`의 결과를 `useAsync`가 상태에 저장하면 React가 대시보드를 다시 그린다. `groups.data.groups`의 각 항목이 그룹 영역이 되고, 이름은 `group.name`, 역할 배지는 `group.myRole`, 인원은 `group.memberCount`로 표시된다.
+`loadWorkspace`의 결과를 `useWorkspace`가 상태에 저장하면 React가 대시보드를 다시 그린다. `groups.data.groups`의 각 항목이 그룹 영역이 되고, 이름은 `group.name`, 역할 배지는 `group.myRole`, 인원은 `group.memberCount`로 표시된다.
 
 다른 사용자의 추가나 하위 조회 실패가 없는 예시에서는 **주말 앙상블 / owner / 1명**이 나타난다. 1명은 서버가 그룹 응답에 넣어 준 숫자가 아니라, 프론트가 조회한 멤버 배열의 길이로 계산한 값이다.
 
@@ -900,7 +787,7 @@ return {
 | 공백만 있는 이름 등으로 서버가 검증 오류 반환 | `GroupCreate` 검증에 실패해 생성 본문에 도달하지 않음 | `schemas.py` → `ApiClient.request` → `createGroup.catch` |
 | 인증 실패 | 토큰·사용자·SSO 일치 확인을 통과하지 못함. 클라이언트의 401 재시도 조건도 확인 필요 | `dependencies.py`, `security.py`, `api.ts` |
 | 생성 실패 알림은 있는데 DB 저장 여부가 애매함 | 커밋 전에 실패했을 수도 있고, 커밋 후 응답 전달이 실패했을 수도 있음 | `create_group`의 `commit` 이후 경계 |
-| 생성 성공 알림 뒤 목록 조회 오류 | 생성 요청은 성공했고, 이후 별도의 GET 흐름이 실패한 상태 | `useAsync`, `loadWorkspace`, 화면의 재조회 버튼 |
+| 생성 성공 알림 뒤 목록 조회 오류 | 생성 요청은 성공했고, 이후 별도의 GET 흐름이 실패한 상태 | `useWorkspace`, `loadWorkspace`, 화면의 재조회 버튼 |
 | 그룹은 보이는데 멤버·프로젝트 정보 일부가 없음 | 하위 조회의 부분 실패를 표시 중일 수 있음 | `failures`, `membersLoadError`, `projectsLoadError` |
 
 응답을 못 받았다는 사실만으로 저장 실패를 단정해서는 안 된다. 현재 생성 경로에는 같은 요청을 다시 보내도 한 번만 생성되도록 하는 별도 키나 그룹 이름의 고유 제약이 없다. `group_members`의 `(group_id, user_id)` 고유 제약은 **한 그룹 안의 중복 가입**을 막을 뿐, 같은 이름의 새 그룹 생성을 막지는 않는다. 결과가 불명확한 경우 목록을 먼저 확인해야 하는 이유다.
@@ -911,7 +798,7 @@ return {
 2. 생성자를 `owner`로 결정하는 권한은 어디에 있는가? — 인증된 `user`를 받아 멤버십을 만드는 서버의 `create_group`.
 3. 두 DB 행이 함께 저장되는 지점은 어디인가? — 두 객체를 등록한 뒤 실행하는 한 번의 `db.commit()`.
 4. 생성 응답과 화면 데이터의 모양이 같은가? — 응답은 `GroupOut`, 멤버 수·프로젝트까지 조합한 화면 데이터는 `GroupSummary`. 현재 POST의 타입 인자와 실제 응답 범위도 여기서 대조한다.
-5. “생성 실패”와 “생성 후 재조회 실패”를 화면에서 구분하는가? — 생성 알림은 `createGroup`, 조회 오류는 `useAsync`와 대시보드의 별도 오류 영역이 담당한다.
+5. “생성 실패”와 “생성 후 재조회 실패”를 화면에서 구분하는가? — 생성 알림은 `createGroup`, 조회 오류는 `useWorkspace`와 대시보드의 별도 오류 영역이 담당한다.
 
 **관련 테스트를 읽을 순서**
 
@@ -921,9 +808,9 @@ return {
 | [workspace.test.ts · 정상 조회](../apps/web/src/lib/workspace.test.ts#L55) | 그룹·멤버·프로젝트·레퍼토리를 화면용 구조로 조합하는지 |
 | [workspace.test.ts · 부분 실패](../apps/web/src/lib/workspace.test.ts#L137) | 일부 레퍼토리 조회 실패 시 성공한 데이터와 오류 정보를 함께 유지하는지 |
 | [workspace.test.ts · 그룹 목록 실패](../apps/web/src/lib/workspace.test.ts#L176) | 첫 `/groups` 요청 실패 시 전체 조회가 실패하는지 |
-| [useAsync.test.tsx](../apps/web/src/lib/useAsync.test.tsx#L16) | 새 의존성의 조회 중이거나 실패했을 때 이전 데이터가 노출되지 않는지 |
+| [DashboardPage.test.tsx](../apps/web/src/pages/DashboardPage.test.tsx) | 그룹 추가·멤버 관리·소유권 이전·나가기의 확인과 결과를 화면에 표시하는지 |
 
-이번 문서 작업에서는 테스트 **코드를 읽었으며 실행하지 않았다.** 위 테스트가 `createGroup`의 모든 제출 경쟁 상황이나 커밋 전후 실패를 검증한다고 확대해서 해석하지 않는다. 실제 API 호출·그룹 생성·DB 변경 없이 소스 경로, 코드 발췌와 문서 링크를 대조했다.
+위 서버 시험은 로컬의 격리된 SQLite에서, 웹 시험은 컴포넌트와 요청 모형으로 실행했다. 운영 데이터와 외부 로그인 서비스는 사용하지 않았다.
 
 [↑ 이 흐름의 처음으로](#create-group-walkthrough) · [↑ 파일별 역할로](#create-group-files)
 
@@ -997,7 +884,7 @@ Celery, RQ, APScheduler, Kubernetes CronJob이나 OS cron은 없다. API process
 | [`StorageLifecycleWorker`](../apps/server/app/storage_lifecycle.py) | 주기 worker + 제한 batch | 기본 30초마다 stale pending reap, local temp cleanup, due deletion 최대 100개 claim | `StorageDeletionJob`, `FOR UPDATE SKIP LOCKED`, lease 300초, 5초→최대 3600초 backoff로 내구·다중 worker 안전 |
 | [`RoomManager`](../apps/server/app/rooms.py) cleanup | 주기 in-process housekeeping | 기본 30초마다 빈 방·TTL 기본 1800초 확인 | room registry는 process memory다. 현재 realtime 방 상태는 단일 server process 전제이며 storage outbox처럼 replica 간 공유되지 않는다. |
 
-클라이언트의 audio lookahead Worker는 기본 25ms tick·120ms 선예약을 수행하지만 server batch가 아니다. `requestAnimationFrame`은 시각화 loop이고, WS `while True`는 연결별 receive loop다. GitHub Actions도 push/PR/manual/Validate 완료 event 기반이며 cron schedule은 없다.
+브라우저의 [WorkerSchedulerTimer](../packages/audio/src/scheduler.ts)는 25ms 간격으로 예약을 갱신한다. 단독 120ms, 웹 합주 2초까지 예약하며 첫 tick 전에 Blob을 해제하지 않는다. 시작 시 로딩 실패에 한해 같은 코드를 data URL로 한 번 다시 시도한다. 20ms를 넘겨 놓친 가청 클릭은 [useMetronome](../apps/web/src/lib/useMetronome.ts)이 `fmr:missed-click`으로 알린다. [브라우저 클릭 측정](../scripts/audio_quality/README.md)에서 프레임 지연·예약 누락·출력 측정을 구분한다. `requestAnimationFrame`은 시각화 loop이고, WS `while True`는 연결별 receive loop다. GitHub Actions도 push/PR/manual/Validate 완료 event 기반이며 cron schedule은 없다.
 
 ### 6.5 설정 원본과 환경변수
 
@@ -1005,8 +892,8 @@ Celery, RQ, APScheduler, Kubernetes CronJob이나 OS cron은 없다. API process
 
 | 설정군 | 주요 변수 | 기본·검증 의미 |
 | --- | --- | --- |
-| 환경·DB | `FMR_ENVIRONMENT`, `FMR_DATABASE_URL`, `FMR_AUTO_CREATE_SCHEMA` | 개발 기본 SQLite/auto-create. 운영은 PostgreSQL과 `false`를 강제하고 Alembic만 사용 |
-| Portfolio auth | `PORTFOLIO_BRANCH`, `PORTFOLIO_AUTH_MODE`, `FMR_DEPLOYMENT_PROFILE`, legacy `FMR_SSO_ENABLED`, `FMR_SSO_EDGE_SECRET_FILE` (`FMR_SSO_EDGE_SECRET` fallback) | 공통 resolver는 `main/dev → sso`, 나머지 branch → `local`을 강제한다. local checkout은 Git branch를 감지하고 CI/build/container는 branch와 mode를 명시한다. legacy SSO flag가 있으면 canonical mode와 정확히 일치해야 한다. SSO는 32–4096 printable byte 앱 전용 edge secret을 강제하고 app SMTP/public email workflow를 닫는다. `managed_local_sso`는 절대 local upload path를 추가하며 rootless host는 `cks:cks` mode-0640 secret file을 read-only bind하고 Compose는 UID 10001/GID 0을 사용한다. 서버는 container `root:root` mode 0640과 effective GID 0을 검증한다. |
+| 환경·DB | `FMR_ENVIRONMENT`, `FMR_DATABASE_URL`, `FMR_AUTO_CREATE_SCHEMA` | 로컬 초기 설정은 SQLite와 Alembic을 사용한다. 명시적인 자동 생성은 일회성 시험에서 쓴다. 운영은 PostgreSQL과 `false`를 강제하고 Alembic만 사용 |
+| Portfolio auth | `PORTFOLIO_BRANCH`, `PORTFOLIO_AUTH_MODE`, `FMR_DEPLOYMENT_PROFILE`, legacy `FMR_SSO_ENABLED`, `FMR_SSO_EDGE_SECRET_FILE` (`FMR_SSO_EDGE_SECRET` fallback) | 공통 resolver는 `dev → local`, `main → sso`를 강제하고 다른 브랜치는 거부한다. local checkout은 Git branch를 감지하고 CI/build/container는 branch와 mode를 명시한다. legacy SSO flag가 있으면 canonical mode와 정확히 일치해야 한다. SSO는 32–4096 printable byte 앱 전용 edge secret을 강제하고 app SMTP/public email workflow를 닫는다. `managed_local_sso`는 절대 local upload path를 추가하며 rootless host는 `cks:cks` mode-0640 secret file을 read-only bind하고 Compose는 UID 10001/GID 0을 사용한다. 서버는 container `root:root` mode 0640과 effective GID 0을 검증한다. |
 | JWT | `FMR_JWT_SECRET`, `FMR_JWT_ISSUER`, `FMR_ACCESS_TOKEN_MINUTES`, `FMR_REFRESH_TOKEN_DAYS` | 운영 secret 32자 이상·알려진 placeholder 거부. 개발에서 생략하면 process-random이라 재시작 시 기존 token 만료 |
 | Google | `FMR_GOOGLE_CLIENT_ID` | server ID-token audience. web build의 `VITE_GOOGLE_CLIENT_ID`와 같은 OAuth web client ID 사용 |
 | link | `FMR_WEB_APP_BASE_URL`, verification/reset/delete 만료·재요청 초 | 운영 HTTPS·query/fragment 없음. 기본 link 만료 verification/reset 30분, delete 15분 |
@@ -1093,7 +980,8 @@ flowchart LR
 - `vite build --mode mobile`은 상대 경로 `./`를 사용해 [`apps/mobile/web`](../apps/mobile)로 출력한다.
 - 네이티브 번들은 로컬 HTML을 열지만 REST/WS는 `https://bonifacio.work/feelmyrythm/api|ws`로 보낸다. [`paths.ts`](../apps/web/src/lib/paths.ts)의 `sessionInviteUrl`도 native에서는 `__FMR_MOBILE_SERVER_ORIGIN__`, browser에서는 현재 origin을 사용하고 공개 `APP_BASE`와 인코딩한 room ID를 결합한다.
 - [`nativeAudio.ts`](../apps/mobile/src/nativeAudio.ts)가 Web Audio와 네이티브 오디오 clock 사이의 batch scheduling 경계를 제공하고, [`nativeBridge.ts`](../apps/mobile/src/nativeBridge.ts)가 keep-awake, haptics, system bar와 딥링크를 추상화한다.
-- Keychain/Keystore는 발급된 app session의 저장 경계일 뿐 중앙 identity proof를 생성하지 않는다. `main`/`dev` mobile release에는 system-browser login, 일회용 credential exchange와 native callback bridge가 추가로 필요하다.
+- 설치 앱의 중앙 로그인은 시스템 브라우저에서 시작합니다. 앱은 한 번만 사용할 수 있는 확인 코드를 받으면 중앙 서비스와 교환하고, 보호된 계정 조회에서 같은 계정으로 확인된 뒤에만 로그인 정보를 기기에 저장합니다. 중앙 서비스의 기기 세션 발급과 서명된 iOS·iPadOS·Android 앱의 계정 전환, 초대, 로그아웃, 실시간 연결 검증을 마칠 때까지 출시는 보류합니다. 발급 전의 코드와 검증값은 메모리에서만 처리한다. 앱의 로그인 정보는 iOS Keychain 또는 Android Keystore에 보관한다.
+- [기기 로그인](../apps/web/src/lib/mobileSso.ts)은 교환 코드가 돌아온 다음에만 응답 제한을 시작한다. 저장한 세션도 서버의 사용자 ID와 중앙 로그인 전용 상태를 대조한다. [앱 링크](../apps/mobile/src/deepLink.ts)는 첫 주소 확인과 실시간 수신을 분리하고, 이미 열린 방에 같은 초대가 들어와도 방문 기록을 추가하지 않는다.
 - [`secureStorage.ts`](../apps/mobile/src/secureStorage.ts)는 브라우저 localStorage와 iOS Keychain/Android Keystore 경계를 분리한다.
 - 웹 번들 변경 뒤에는 `corepack pnpm --filter @feelmyrythm/mobile sync`로 세 복사본과 동적 chunk까지 검증한다.
 
@@ -1101,6 +989,10 @@ flowchart LR
 
 ### 템포맵
 
+
+[validation.ts](../packages/core/src/validation.ts)의 저장 검증은 구간 BPM 20~400과 박자표 분자 최대 32, 도돌이표 총 연주 1~8회를 검사한다. [timeline.ts](../packages/core/src/timeline.ts)와 [tempo_limits.py](../apps/server/app/tempo_limits.py)는 반복·이동·분할·예비박까지 반영해 실제 전개 결과가 100,000마디와 250,000개 클릭 위치를 넘지 않는지 검사한다. 코어의 [전개 한도](../packages/core/src/timeline-limits.ts)는 앱에서 높일 수 없다. `assertPlayableTempoMap`과 `expandTimeline`은 같은 경로 검사에서 클릭 수를 확인한다. 전자는 이 단계에서 끝나고, 후자는 검사를 통과한 경우에만 마디별 박을 만든다. [연습 구간 안내](../apps/web/src/components/ScorePracticeLoop.tsx)는 `TimelineExpansionError.code`의 `range-order`(시작·끝 순서), `visit-limit`(마디 방문 한도), `click-limit`(클릭 한도)을 사용한다. 화면 문구가 번역되더라도 각 경우에 맞는 해결 방법을 유지한다.
+
+[EditorPage](../apps/web/src/pages/EditorPage.tsx)는 승인된 원격 사본과 현재 탭의 임시 초안을 분리한다. 계정·곡·편집 권한을 확인한 뒤 임시 초안의 기준 버전과 최신본을 비교한다. 기기 원본을 메트로놈에서 바꾼 값은 [tempoRehearsal](../apps/web/src/lib/tempoRehearsal.ts)에서 연습 사본으로 저장한다. 원본 복귀는 `rehearsalMaps()`로 저장 대기열이 끝나면 기기 맵 목록을 다시 읽고, 재생할 수 있는 최신 원본만 선택한다. 화면을 나간 뒤 끝난 조회는 최근 사용 기록을 바꾸지 않는다. [outputCalibration](../apps/web/src/lib/outputCalibration.ts)은 계정·설치·출력 경로에 맞는 보정만 선택한다. 시각화 오프셋과 출력 보정은 따로 적용한다.
 [`types.ts`](../packages/core/src/types.ts)의 `TempoMap`이 중심 타입이다.
 
 ```text
@@ -1172,7 +1064,7 @@ sequenceDiagram
   M->>A: server→performance→audio 시간 변환 후 로컬 예약
 ```
 
-새 소켓이 열리면 이전 시계 추정과 방 상태를 비우고 입장 응답 뒤 80ms 간격으로 유효한 시계 표본 10개를 모은다. 서버 처리 시간을 뺀 왕복 시간이 가장 짧은 표본으로 시작하고 이후 10초에 한 번씩 갱신한다. 옵션 없는 연결의 PONG은 수신 시각만 담으며, 새 클라이언트도 이 형식을 읽는다. 수동 보정이 없는 웹 기기에서는 최근 출력 프레임과 단조 시계가 가리킨 같은 순간을 이용해 클릭 시각을 예약한다. 첫 프레임이 늦으면 보이는 탭에서만 시작 전 예약 여유 안에서 잠깐 재확인한다. 수동 보정값이 있거나 기한 안에 출력 프레임 쌍을 얻지 못하면 엔진의 출력 지연을 사용한다. 취소된 요청은 대기에서 돌아와도 재생을 예약하지 않는다. [시계 측정식](./DESIGN.md#62-시계-동기-ntp-유사-ws-위에서)
+새 소켓이 열리면 이전 시계 추정과 방 상태를 비우고 입장 응답 뒤 80ms 간격으로 유효한 시계 표본 10개를 모은다. 서버 처리 시간을 뺀 왕복 시간이 가장 짧은 표본으로 시작하고 이후 10초마다 측정한다. 최신 표본을 지연으로 보류하면 300ms 뒤 같은 회차에서 한 번만 다시 측정한다. 다음 회차 이후의 재측정 응답은 무시한다. 옵션 없는 연결의 PONG은 수신 시각만 담으며, 새 클라이언트도 이 형식을 읽는다. 유효한 PONG은 시계 보정 채택 여부와 관계없이 32초 응답 기한을 갱신한다. `RoomSnapshot.rttMs`와 `clockUpdatedAtMs`는 시계 갱신에 사용한 표본과 갱신 시각이다. 이상치로 보류한 최신 왕복 시간은 `deferredRttMs`로 전달하며, 참가자 보고에는 이 최신 측정값을 사용한다. 수동 보정이 없는 웹 기기에서는 최근 출력 프레임과 단조 시계가 가리킨 같은 순간을 이용해 클릭 시각을 예약한다. 첫 프레임이 늦으면 보이는 탭에서만 시작 전 예약 여유 안에서 잠깐 재확인한다. 수동 보정값이 있거나 기한 안에 출력 프레임 쌍을 얻지 못하면 엔진의 출력 지연을 사용한다. 취소된 요청은 대기에서 돌아와도 재생을 예약하지 않는다. [시계 측정식](./DESIGN.md#62-시계-동기-ntp-유사-ws-위에서)
 
 `prepareAudio(): Promise<void>`는 사용자 제스처에서 엔진 생성·시작을 공유하고 클릭 예약·rAF·Keep Awake·playing 상태를 시작하지 않는다. 중복 준비는 같은 startup을 기다리며 stop·unmount로 취소된 준비는 `AbortError`로 끝나고 새 재생 수명을 건드리지 않는다. 진행 중인 방의 미준비 참가자는 `소리 켜고 합류` 클릭 뒤 다음 마디 경계에 합류한다. `악보 보기`는 세션 route와 오디오 수명을 유지하며 방의 고정 revision을 소비하고, 편집본은 새 방에 적용한다.
 
@@ -1184,7 +1076,7 @@ sequenceDiagram
 
 - 순수 시계 추정: [`clock-sync.ts`](../packages/core/src/clock-sync.ts)
 - server/performance/audio 매핑: [`clockMapping.ts`](../packages/audio/src/clockMapping.ts)
-- WS 클라이언트와 재연결 정책: [`roomClient.ts`](../apps/web/src/lib/roomClient.ts)
+- WS 클라이언트와 재연결 정책은 [`roomClient.ts`](../apps/web/src/lib/roomClient.ts)에 있다. `SessionPage`는 방 정보와 템포맵 응답 및 본문에 있는 곡 ID·버전을 대조한 뒤 연결한다. 입장에 사용한 토큰이 거부되면 API 클라이언트가 현재 토큰을 확인한다. 네트워크가 돌아와도 갱신이 끝나기 전에 중복 입장하지 않으며 연결을 닫으면 그 갱신 결과를 무시한다.
 - 서버 방·revision·anchor 고정: [`rooms.py`](../apps/server/app/rooms.py)
 - WS envelope 처리: [`ws.py`](../apps/server/app/ws.py)
 
@@ -1230,14 +1122,33 @@ b881b6589baa  initial schema
     → b44b9e7c2d10  secure auth completion/reset/delete attempts
       → c7f2a9d4e6b1  staging upload + durable storage deletion outbox
         → e3a1f6c9b2d4  persistent OMR draft jobs
-          → f4c8d1a2b3e5  immutable portfolio SSO subject (head)
+          → f4c8d1a2b3e5  immutable portfolio SSO subject
+            → aa4c932fd127  accompaniment
+            → b718c2d90ea4  saved practice versions
+            → b86328a0c9d4  speed
+            → c1389aec54d7  loop
+            → e0a6b3df4281  file accompaniment without OMR
+            → f159bd680cad  selected part names and beat clicks
+            → bc48e5c7a1d2  version tags
+            → d7c2e91a8b54  movement files
+            → e63a7fb2d941  pinned score metadata
+            → fa51c619d826  concert pitch
+            → b18298af35e7  room transport version
+            → ac7227211d38  account deletion review
+            → c3704caf8df1  unresolved assignee and legacy metadata lengths (head)
 ```
 
 [`alembic/env.py`](../apps/server/alembic/env.py)는 `Settings.database_url`로 Alembic URL을 덮어쓴다. 운영은 `AUTO_CREATE_SCHEMA=false`와 Alembic을 강제하고, 개발의 `create_all`은 fresh SQLite 편의를 위한 별도 경로다.
 
 초기 운영판이 `Base.metadata.create_all()`로 만든 PostgreSQL DB에는 `alembic_version`이 없다. root revision은 이 상태에서 정확한 legacy table·column signature를 먼저 검사하고, 일치할 때만 기존 table을 `fmr_legacy` schema로 옮긴 뒤 새 revision schema를 만들고 사용자·그룹·곡·템포맵·악보 metadata·measure map·주석·연습 기록·할 일·calibration row를 같은 migration transaction에서 복사한다. 기존 `stored_name`은 backend-neutral object key로 유지하므로 local volume을 계속 쓰거나 선택적으로 S3에 같은 key로 이관할 수 있다. 변환이 끝나면 임시 schema를 제거하며, signature가 다르면 임의 stamp나 부분 변환 없이 실패한다. 실제 PostgreSQL 회귀 테스트는 별도 임시 DB에서 이 upgrade와 row 보존을 검증한다.
 
+기존 PostgreSQL 구조의 전체 열·자료형·필수 여부·키는 [legacy_import.py](../apps/server/app/legacy_import.py)에서 대조한다. 중복 파일은 [운영 절차](OPERATIONS.md)에 따라 복구 사본에서 먼저 분리한다. PostgreSQL 이행은 현재 데이터베이스의 트랜잭션 잠금으로 직렬화한다. f159bd680cad의 반주 파트 이름은 구조 변경을 확정한 뒤 [migration_backfill.py](../apps/server/app/migration_backfill.py)에서 128행씩 처리한다. 중단된 위치와 해당 묶음의 변경을 같은 트랜잭션에 확정한다.
+
 ## 11. 인증·오프라인·캐시 경계
+
+악보 변경이 403으로 거절되면 `ScoresPage`의 `recheckDeniedWrite`가 접근 정보를 다시 불러온다. 곡 접근 요청 자체가 403·404일 때 기존 무효화 경로를 사용한다. `EditorPage`는 원격 JSON 읽기와 교체 확인 후 `fetchProjectAccess`를 호출하고 `sourceGeneration`으로 이전 곡이나 계정의 응답을 버린다.
+
+원격 마디 위치 저장 시각은 맵 행의 `mapSavedAt`에 넣는다. 정상적으로 맵이 없던 경우에는 같은 트랜잭션의 악보 행에 `emptyMapSavedAt`을 남긴다. 두 필드는 선택 사항이며 일반 악보·맵 객체로 내보내지 않는다. 필기 색인은 같은 세대의 저장을 마친 뒤에만 `ready`와 `savedAt`을 함께 공개한다.
 
 ### 인증
 
@@ -1248,7 +1159,7 @@ b881b6589baa  initial schema
 - 네이티브 refresh token은 Keychain/Keystore에 두며 브라우저 저장소와 섞지 않는다.
 - 이메일 링크의 계정 삭제 증명은 URL fragment를 즉시 제거한 뒤 런타임 메모리에만 둔다: [`accountDeletionChallenge.ts`](../apps/web/src/lib/accountDeletionChallenge.ts).
 
-### IndexedDB v5
+### IndexedDB v6
 
 [`localDb.ts`](../apps/web/src/lib/localDb.ts)는 두 데이터 계층을 분리한다.
 
@@ -1261,6 +1172,8 @@ b881b6589baa  initial schema
 
 원격 fallback은 `TypeError` 계열 실제 network failure에서만 허용한다. 401/403/404/409/422/5xx를 캐시로 숨기지 않는다. v1/v2의 소유자 없는 원격 row는 안전하게 귀속할 수 없으므로 v3 migration에서 폐기한다.
 
+프로젝트 필기 사본은 [scoreAnnotationCache.ts](../apps/web/src/lib/scoreAnnotationCache.ts)에서 계정과 곡별로 관리한다. 쓰기를 시작하면 목록을 잠그고, IndexedDB의 `remoteAnnotations` 교체 트랜잭션에서 기존 키를 읽은 직후 해당 요청이 여전히 최신인지 확인한다. 새 사본의 각 필기에 넣는 `cacheGeneration`은 목록의 `generation`과 일치해야 한다. 기존 사본은 다음 동기화부터 이 검사를 적용한다. 이 식별자는 서버의 필기 버전이나 내보낼 필기 본문에 포함하지 않는다.
+
 ### PWA
 
 - 인증 API 응답은 Workbox Cache Storage에 저장하지 않는다: [`vite.config.ts`](../apps/web/vite.config.ts).
@@ -1271,7 +1184,7 @@ b881b6589baa  initial schema
 
 | 라이브러리 | 실제 사용 경로와 판단 | 적용한 개선 |
 |---|---|---|
-| PDF.js 6.2.108 | PDF 해석·폰트·worker는 유지한다. 페이지마다 Blob 전체 읽기와 문서 생성을 반복하던 비용이 문제였다. | [`PdfPage`](../apps/web/src/components/PdfPage.tsx)가 문서 로드와 페이지 렌더를 분리한다. 폭/DPR/페이지 변경은 문서를 재사용하고 이전 RenderTask를 취소한다. 보기 모드는 현재 페이지 완료 후 최대 400만 픽셀의 임시 canvas 한 장을 준비한다. 자동 추적 중에는 오디오 타임라인의 다음 방문 마디를 해당 파트의 마디 맵으로 찾아 쪽이 바뀔 때 이를 우선한다. 그 밖에는 인접 쪽을 준비한다. 예상 쪽만 바뀌면 본문은 다시 그리지 않는다. 같은 문서·폭·DPR에서 해당 페이지로 이동하면 브라우저가 다음 화면을 그리기 전에 복사한다. 완료 페이지 graphics는 cleanup, 교체·이탈은 문서 task를 destroy한다. 고해상도 canvas 변환은 PDF.js의 `transform` 인수로 전달한다. |
+| PDF.js 6.2.108 | PDF 해석·폰트·worker는 유지한다. 페이지마다 Blob 전체 읽기와 문서 생성을 반복하던 비용이 문제였다. | [`PdfPage`](../apps/web/src/components/PdfPage.tsx)가 문서 로드와 페이지 렌더를 분리한다. 폭/DPR/페이지 변경은 문서를 재사용하고 이전 RenderTask를 취소한다. 보기 모드는 현재 페이지 완료 후 최대 400만 픽셀의 임시 canvas 한 장을 준비한다. 자동 추적 중에는 오디오 타임라인의 다음 방문 마디를 해당 파트의 마디 맵으로 찾아 쪽이 바뀔 때 이를 우선한다. 합주 대기 중에는 다음 매핑 쪽을 우선한다. 예상한 쪽이 400만 픽셀을 넘으면 제한 안에서 축소해 준비한다. 쪽을 넘긴 뒤 더 높은 해상도로 그린 화면이 완성될 때까지 축소본을 유지하고 교체 직후 임시 비트맵을 해제한다. 그 밖에는 인접 쪽을 준비한다. 예상 쪽만 바뀌면 본문은 다시 그리지 않는다. 같은 문서·폭·DPR에서 해당 페이지로 이동하면 브라우저가 다음 화면을 그리기 전에 복사한다. 완료 페이지 graphics는 cleanup, 교체·이탈은 문서 task를 destroy한다. 고해상도 canvas 변환은 PDF.js의 `transform` 인수로 전달한다. |
 | OSMD 2.1.2 | 최신 온라인 문서의 dispose는 이 설치 버전에 없다. 내장 autoResize는 제거할 수 없는 window listener를 붙인다. | [`renderMusicXml`](../apps/web/src/lib/musicxml.ts)는 autoResize를 끄고 폭 변경만 관찰한다. AbortSignal로 observer·예약 frame·sheet를 정리하고 인스턴스마다 별도 surface를 사용해 늦은 load가 새 악보를 덮지 않게 한다. |
 | fflate 0.8.3 | 압축 알고리즘은 유지한다. 모든 항목을 동기 해제하던 호출을 바꾼다. | unzipSync의 filter=false로 목록만 조사한 뒤 container와 선택 XML만 unzip의 비동기 경로로 해제한다. 입력/선택 XML 50 MiB, container 64 KiB, 항목 2048개 제한과 중복 이름 검증을 적용한다. META-INF XML을 악보로 선택하지 않는다. |
 | 브라우저 Blob URL | 렌더 중 URL을 생성하면 StrictMode에서 버려진 렌더의 URL이 남을 수 있다. | [`ScoreImage`](../apps/web/src/components/ScoreImage.tsx)의 effect가 이미지 src와 URL 수명을 함께 소유한다. 교체·이탈 시 revoke하며 별도 상태 갱신 없이 표시한다. |
@@ -1285,21 +1198,37 @@ b881b6589baa  initial schema
 
 ### 악보 반주와 연습 사본
 
+[scoreAccompaniment.ts](../apps/web/src/lib/scoreAccompaniment.ts)의 `partEntries`는 파일의 마디 순서에서 처음 소리 나는 음과 같은 시점의 화음을 찾는다. `buildAccompanimentTones`와 붙임줄의 식별 기준을 공유하고 `expandTimeline`과 같은 마디별·구간 끝 쉼 규칙을 적용한다. `OmrMeasureReview`와 `ScoreAccompanimentControls`는 같은 결과를 사용한다. 붙임줄 중간의 마디에서 시작할 때만 들리는 파트는 시작 가능한 마디를 안내하며, 실제 선택 구간의 소리는 `playbackIssue`에서 다시 검사한다.
+
+악보 진입 시 `GET /api/scores/{id}/settings`는 악보와 마디 맵을 한 쿼리로 읽고 `omrEnabled`를 반환한다. `measureMap: null`은 아직 매핑하지 않은 악보다. 번호만 저장된 구형 맵은 `unmappedNumbers`로 알리고 실제 좌표를 넣어 `replaceUnmapped`를 요청해야 교체한다. 조회 오류는 빈 맵의 근거로 삼지 않는다. 저장 중 충돌 시 맵 버전과 사용자의 입력을 함께 보관한다.
+
+[scoreAnnotations.ts](../apps/web/src/lib/scoreAnnotations.ts)는 마디 필기를 쪽별로 투영한다. [legacyScorePen.ts](../apps/web/src/lib/legacyScorePen.ts)는 구형 `strokes`의 점 목록과 원문을 분리해 보관한다. 쪽이나 정규화된 위치를 알 수 없는 획은 건너뛰고 복원 여부를 안내한다. [annotatedPdf.ts](../apps/web/src/lib/annotatedPdf.ts)는 페이지의 보이는 영역과 회전을 반영해 그리며 필기 ID 기준 반영 수와 실제 배치 수를 구분한다.
+
+개인 버전은 [PracticeLibrary](../apps/web/src/components/PracticeLibrary.tsx)와 [localDb](../apps/web/src/lib/localDb.ts)를 함께 읽는다. 생성·삭제 시 `practiceVersionSummaries`와 `practiceVersions`를 함께 처리한다. 이름·그룹·태그를 정리할 때는 요약만 갱신한다. [practiceLabels](../apps/web/src/lib/practiceLabels.ts)가 편집 시작값과 최신값을 비교해 겹치지 않는 변경을 합친다. 두 악보 보관함은 `practiceCopyLabels`로 검색·페이지 이동·활성 행 재배치 전에 동명 버전의 표시 번호를 계산한다. 삭제할 때는 확인창에 그 번호와 태그를 다시 보여 주고 선택한 ID만 삭제한다. 상세를 열 때 두 store를 같은 transaction으로 읽고 최신 요약의 분류를 적용하므로 이전 WebKit의 바이트·Blob 첨부를 다시 기록하지 않는다.
+
 `musicxml-accompaniment.ts`는 음높이·시작·길이를 읽는다. `scoreAccompaniment.ts`가 공통 코어의 마디 시계를 이용해 반복과 표현을 반영하고 오디오 스케줄러가 클릭과 같은 시계에 합성음을 예약한다. `musicxml-layout.ts`의 화면 좌표는 저장된 수동 매핑이 없는 마디를 보완한다. PDF 인식 작업은 `omr_geometry.py`에서 이미지 폭·높이와 마디 경계, 음표 열을 읽는다. 작업 파일의 경로는 공유용 XML에서 제거한다.
 
 `ScoreAccompaniment`는 악보당 검토본과 승인본 각 한 건을 압축해 보관한다. 상태 조회에서는 음표 본문을 읽지 않는다. `GET /api/scores/{id}/accompaniment`는 승인본을, 리더의 `draftJobId` 조회는 그 검토본을 반환한다. 승인·해제 PUT은 이전 승인 ID를 검증한다. 리더가 확인한 PDF·이미지용 파일은 `PUT /api/scores/{id}/accompaniment/file`에서 압축을 푼 MusicXML 본문과 원래 파일 이름을 받는다. 이 경로는 OMR 설정과 독립적으로 승인본을 만든다. 지연된 인식 작업은 초안만 갱신한다. 브라우저 IndexedDB v4에 추가한 `practiceVersionSummaries`와 `practiceVersions`는 로컬 악보 전용이다. 목록을 열면 요약 정보를 읽고 해당 버전을 선택할 때 전체 사본을 복원한다.
 
-리더 이상의 `GET /scores/{id}/omr-drafts/latest`는 생성 시각과 ID 역순으로 최근 인식 작업을 반환한다. 이력이 없으면 본문은 `null`이다. 생성 요청은 마디 맵의 쓰기와 같은 악보 잠금 안에서 revision을 검사하고 대기·실행 중인 작업을 재사용한다. SQLite는 갱신 시각을 보존하는 쓰기로 직렬화하고 PostgreSQL은 부모 행 잠금을 사용한다. 동기 HTTP 처리 스레드는 커밋한 작업 ID를 작업자 이벤트 루프에서 큐에 넣는다. 종료 도중 남은 대기 행은 다음 기동 때 다시 읽는다. 클라이언트는 현재 사용자와 악보에 해당하는 작업만 폴링한다.
+`RecognizedAccompaniment`는 승인 상태와 본문의 ID를 대조한다. 불일치 시 상태를 한 번 더 읽고 그래도 다르면 사용자가 상태와 본문을 함께 조회하도록 한다. 새 후보를 확인하다 연결에 실패한 경우에만 같은 사용자·악보에서 이미 선택한 승인본을 계속 쓴다. 접근 거부·서버 오류는 이전 응답으로 가리지 않는다. 공유 해제 성공은 상태 재조회 전에 선택을 지운다.
+
+리더 이상의 `GET /scores/{id}/omr-drafts/latest`는 생성 시각과 ID 역순으로 최근 인식 작업을 반환한다. 이력이 없으면 본문은 `null`이다. 생성 요청은 마디 맵의 쓰기와 같은 악보 잠금 안에서 revision을 검사하고 대기·실행 중인 작업을 재사용한다. SQLite는 갱신 시각을 보존하는 쓰기로 직렬화하고 PostgreSQL은 부모 행 잠금을 사용한다. 동기 HTTP 처리 스레드는 커밋한 작업 ID를 작업자 이벤트 루프에서 큐에 넣는다. 종료 도중 남은 대기 행은 다음 기동 때 다시 읽는다. 클라이언트는 현재 사용자와 악보에 해당하는 작업만 폴링한다. 저장된 작업은 10초 간격으로 한 번에 64건까지 다시 확인하고 성공과 실패 모두 선점 당시 시각을 대조해 확정한다. 최근 작업이 실패해도 이전 후보의 추가 악장을 받을 수 있다면 `retainedMovementJobId`를 사용한다.
 
 Audiveris의 큰 JPEG 입력은 `app/omr_image.py`에서 파일 시그니처로 확인한다. 2천만 픽셀까지는 원본을 그대로 전달한다. 더 큰 순차 JPEG는 압축 단계에서 먼저 축소하고 EXIF 표시 방향을 적용해 색과 비율을 보존한 임시 PNG로 인식한다. 이 파일은 작업이 끝날 때 폐기하고 PDF·이미지 다운로드 키는 원본을 가리킨다.
 
-브라우저의 MusicXML 파서와 서버의 동반 파일 검증은 동일한 기본 General MIDI 드럼 키를 지원한다. 0부터 세는 키는 35–38, 40–53, 55–57, 59이다. `note/instrument@id`를 같은 `score-part`의 `score-instrument@id`와 `midi-instrument@id`에 연결하고 `midi-unpitched` 값에서 1을 뺀다. 음표의 참조가 생략된 경우 선언된 악기가 하나일 때만 연결한다. 채널·뱅크·프로그램이 명시되면 각각 10·1·1이어야 한다. 중복 선언이나 잘못된 참조가 있는 타격은 생략하고, 마디 중간의 MIDI 매핑 변경은 그 마디부터 해당 악기의 타격을 생략한다. 보표의 `display-step`·`display-octave`는 렌더링에만 쓰인다. 재생 타격은 `percussion: true`와 MIDI 키를 전달하며 음높이 조옮김을 적용하지 않는다. 동반 파일을 보관할 때는 일부 타격을 생략해도 원본 XML을 유지한다. [MusicXML 타악기 표기](https://www.w3.org/2021/06/musicxml40/tutorial/percussion/) · [MIDI 키 번호 규칙](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/midi-unpitched/)
+브라우저의 MusicXML 파서와 서버의 동반 파일 검증은 동일한 기본 General MIDI 드럼 키를 지원한다. 0부터 세는 키는 35–38, 40–53, 55–57, 59이다. `note/instrument@id`를 같은 `score-part`의 `score-instrument@id`와 `midi-instrument@id`에 연결하고 `midi-unpitched` 값에서 1을 뺀다. 음표의 참조가 생략된 경우 선언된 악기가 하나일 때만 연결한다. 채널·뱅크·프로그램이 명시되면 각각 10·1·1이어야 한다. 중복 선언이나 잘못된 참조가 있는 타격은 생략한다. 마디 중간에 매핑이 바뀌면 그 박 위치부터 새 키를 적용한다. 지원하는 설정으로 돌아오면 이후 타격을 다시 연주한다. 보표의 `display-step`·`display-octave`는 렌더링에만 쓰인다. 재생 타격은 `percussion: true`와 MIDI 키를 전달하며 음높이 조옮김을 적용하지 않는다. 동반 파일을 보관할 때는 일부 타격을 생략해도 원본 XML을 유지한다. [MusicXML 타악기 표기](https://www.w3.org/2021/06/musicxml40/tutorial/percussion/) · [MIDI 키 번호 규칙](https://www.w3.org/2021/06/musicxml40/musicxml-reference/elements/midi-unpitched/)
 
-리더가 후보 원본을 조회하면 `reviewMessages`에 파트·마디·성부·보표·음높이와 4분음표 단위의 시작·원래 길이·재생 길이가 들어간다. GET의 `draftJobId`와 `trimMeasureOverruns=true`는 교정한 비공개 미리듣기를 만든다. 같은 선택을 PUT으로 승인해야 멤버와 공유 버전의 응답도 `trimMeasureOverruns: true`와 같은 XML·교정 목록을 받는다. 마디 시작 위치나 종료 시간을 확정할 수 없으면 교정 요청은 422다. 동일 작업에 다른 방식을 덮는 승인은 409다. 명시적 공유 해제는 이전 버전의 반주 접근도 함께 해제한다. 원본은 이전 형식의 gzip XML을 유지한다. 교정 공개본은 기존 칼럼에 버전 표시, MusicXML, 교정 목록을 함께 압축해 고정한다. [서버 검토 및 저장 형식](../apps/server/app/omr_review.py)
+리더가 후보 원본을 조회하면 `reviewMessages`에 파트·마디·성부·보표·음높이와 4분음표 단위의 시작·원래 길이·재생 길이가 들어간다. GET의 `draftJobId`와 `trimMeasureOverruns=true`는 교정한 비공개 미리듣기를 만든다. 같은 선택을 PUT으로 승인해야 멤버와 공유 버전의 응답도 `trimMeasureOverruns: true`와 같은 XML·교정 목록을 받는다. 마디 시작 위치나 종료 시간을 확정할 수 없으면 교정 요청은 422다. 같은 작업의 길이 처리를 바꿀 때는 `preserveVersions=true`로 새 승인본을 요청한다. 저장된 버전이 사용하는 원본을 덮는 요청은 409다. 검토 정보 `review`에는 `tempoMapRevision`, `measureMapRevision`과 XML 순서 기준의 `checkedParts`를 보낸다. 다른 사용자가 먼저 맵을 바꾸면 승인 전에 다시 확인한다. 명시적 공유 해제는 이전 버전의 반주 접근도 함께 해제한다. 원본은 이전 형식의 gzip XML을 유지한다. 교정 공개본은 기존 칼럼에 버전 표시, MusicXML, 교정 목록을 함께 압축해 고정한다. [서버 검토 및 저장 형식](../apps/server/app/omr_review.py)
 
 ## 12. 악보 객체의 생명주기
 
-악보 metadata와 객체 저장소는 한 트랜잭션으로 묶을 수 없기 때문에 staging과 durable outbox를 사용한다.
+브라우저는 업로드 주소 요청과 원본 전송에 같은 취소 신호를 보낸다. 주소 응답 전 중단돼 식별자를 모르는 요청은 만료 정리기가 처리한다. 식별자가 있으면 확정 전까지 미완료 상태만 삭제하며 완료 요청과 결과 복구에는 취소 신호를 넘기지 않는다. 원본 전송의 413도 API 오류로 유지해 크기 안내를 통일한다.
+
+외부 임시 객체는 `_process_claim`에서 삭제 시작 시각을 잡아 `_finalize_success`에 전달한다. 보호 기한 전에 시작한 삭제는 응답이 기한을 지나 도착해도 다시 예약한다. 작업 소유권 확인과 실패 시 재시도는 그대로 적용한다.
+
+악보 metadata와 객체 저장소는 한 트랜잭션으로 묶을 수 없기 때문에 staging과 durable outbox를 사용한다. 악보 표시 이름은 최대 255자로 보존하고 임시·최종 객체에는 짧은 이름과 식별자를 사용한다. 네트워크가 끊겨 완료 응답을 받지 못한 경우에는 같은 식별자로 등록 결과를 확인한다. 취소는 `pendingOnly=true`로 대기 중인 악보에 한정한다.
+
+로컬 요청은 본문을 비동기로 받아 제한된 작업자에게 디스크 쓰기와 잠금 대기를 맡긴다. 전송 전 조회 트랜잭션을 종료하고 업로드가 끝나면 다시 행을 잠가 만료·상태·바이트 수를 확인한 뒤에만 임시 파일을 교체한다. MusicXML은 권한 검사가 끝나면 DB 연결을 돌려주고 전용 작업자에서 읽고 분석한다.
 
 ```mermaid
 stateDiagram-v2
@@ -1399,7 +1328,7 @@ python3 --version
 uv --version
 ```
 
-먼저 [`AGENTS.md`](../AGENTS.md)의 브랜치·운영 DB 경계를 읽는다. `.env`, 실제 DB/S3/SMTP credential, mobile signing 자산은 커밋하지 않는다. 개발 편의를 위해 공용 `cksDB`를 로컬 stack에서 만들거나 지우지 않는다. `scripts/portfolio-auth-mode.sh print`로 현재 mode를 확인한다. `main`과 `dev`는 SSO/edge secret이 필수이고, 독립적인 local 가입·로그인·직접 접근은 그 밖의 tool/feature branch에서만 열린다. 명시적 `PORTFOLIO_AUTH_MODE`로 이 매핑을 뒤집을 수 없다.
+먼저 [`AGENTS.md`](../AGENTS.md)의 브랜치·운영 DB 경계를 읽는다. `.env`, 실제 DB/S3/SMTP credential, mobile signing 자산은 커밋하지 않는다. 개발 편의를 위해 공용 `cksDB`를 로컬 stack에서 만들거나 지우지 않는다. `scripts/portfolio-auth-mode.sh print`로 현재 mode를 확인한다. 개발과 독립적인 가입·로그인·직접 접근은 `dev/local`에서만 가능하다. `main/sso`는 중앙 로그인과 edge secret이 필요한 출시 기준이다. 명시적 `PORTFOLIO_AUTH_MODE`로 이 매핑을 뒤집을 수 없다.
 
 ### 15.2 의존성 설치
 
@@ -1412,22 +1341,20 @@ uv sync --project apps/server --frozen --all-groups
 
 ### 15.3 최소 개발용 `.env`
 
-루트 [`.env.example`](../.env.example)은 **운영 배포 템플릿**이다. 빈 `FMR_SMTP_FROM_EMAIL=` 같은 typed placeholder를 포함하므로 그대로 복사한 뒤 일부 값만 개발용으로 바꾸는 절차는 권장하지 않는다. root에 새 `.env`를 만들고 최소한 다음처럼 작성한다.
-
-아래 로컬 checkout 명령은 resolver가 현재 Git branch를 자식 process에 주입한다. detached checkout, CI, Docker build와 배포 host에는 `PORTFOLIO_BRANCH`와 resolved `PORTFOLIO_AUTH_MODE`를 둘 다 명시한다.
+`dev`에서 `corepack pnpm dev:db init`을 실행한다. 이 명령은 루트 `.env`가 없을 때 다음 개발 설정을 쓴다. 기존 파일이 있으면 그대로 두므로 아래 값과 비교하고 셸에서 지정한 환경변수도 확인한다. [`.env.example`](../.env.example)은 운영용이라 개발용 계정 링크와 악보 전송에 사용할 수 없다.
 
 ```dotenv
 FMR_ENVIRONMENT=development
-FMR_DATABASE_URL=sqlite:///./dev.db
-FMR_AUTO_CREATE_SCHEMA=true
+FMR_DATABASE_URL=sqlite:///./apps/server/.data/local/dev.db
+FMR_AUTO_CREATE_SCHEMA=false
 FMR_STORAGE_BACKEND=local
-FMR_LOCAL_UPLOADS_DIR=./apps/server/uploads
+FMR_LOCAL_UPLOADS_DIR=./apps/server/.data/local/uploads
 FMR_WEB_APP_BASE_URL=http://localhost:5173/feelmyrythm
 FMR_PUBLIC_API_BASE_URL=http://localhost:8000
-FMR_CORS_ORIGINS=["http://localhost:5173","http://127.0.0.1:5173"]
+FMR_OMR_ENABLED=false
 ```
 
-- 이 권장 Uvicorn 명령은 저장소 root가 process CWD이므로 `./dev.db`는 root의 `dev.db`, local upload는 `apps/server/uploads`다. 실행 CWD를 바꾸면 상대 경로 위치도 바뀐다.
+- 웹과 공개 API 주소는 인증 링크와 원본 파일 전송에 각각 쓰인다. 로컬에서는 서버와 이행 명령 모두 루트의 같은 상대 경로를 사용한다. 악보 인식은 로컬 Audiveris를 설치하고 실행 경로를 확인한 뒤 켠다.
 - 개발에서 `FMR_JWT_SECRET`을 생략하면 process마다 임시 secret이 만들어져 server 재시작 시 기존 token이 모두 무효화된다. session 지속이 필요하면 저장소 밖의 충분히 긴 개발 secret을 `.env`에 둔다.
 - SMTP를 설정하지 않으면 [`DevelopmentMailSender`](../apps/server/app/mailer.py)가 가입·reset·탈퇴 link를 server log에 출력한다. 실제 메일 발송이 아니다.
 - 운영용 S3, SMTP, PostgreSQL 설정을 로컬 기능 확인을 위해 억지로 채우지 않는다.
@@ -1439,45 +1366,40 @@ Google 로그인을 로컬에서 시험하려면 두 process에 같은 OAuth web
 
 Vite의 project root는 `apps/web`이므로 root `.env`의 `VITE_*`가 자동 주입된다고 가정하지 않는다.
 
-### 15.4 DB 준비 방식 선택
+### 15.4 개발 SQLite 초기화와 이전
 
-빠른 fresh SQLite 개발은 위 설정의 `FMR_AUTO_CREATE_SCHEMA=true`로 server lifespan의 `Base.metadata.create_all()`을 사용할 수 있다. 다만 이는 Alembic version history를 만들지 않는다.
-
-schema·migration을 개발한다면 다음 순서를 사용한다.
-
-1. `FMR_AUTO_CREATE_SCHEMA=false`로 바꾼다.
-2. server와 같은 `FMR_DATABASE_URL`을 사용한다.
-3. Alembic upgrade를 적용한다.
+최초 설치와 이후 버전 갱신 시 서버를 먼저 종료한다. 이미 사용 중인 자료가 있다면 데이터베이스와 같은 시점의 업로드 폴더를 백업한다. 저장소 루트에서 다음 두 명령으로 대상 SQLite 파일과 Alembic 버전을 대조한다.
 
 ```bash
-cd apps/server
-uv run alembic upgrade head
-uv run alembic current
-cd ../..
+corepack pnpm dev:db migrate
+corepack pnpm dev:db check
 ```
+
+`migrate`는 새 파일과 Alembic 이력이 있는 SQLite 파일에만 적용한다. `check`는 빈 파일을 만들지 않으며 서버 시작 전에도 자동 실행된다. `FMR_AUTO_CREATE_SCHEMA=true`는 일회성 시험에서만 사용한다. 기존 테이블에는 새 열이 추가되지 않으므로 구형 자동 생성 DB의 자료를 계속 사용할 때는 다음 절차를 따른다.
+
+1. 서버와 DB를 연 프로그램을 모두 닫는다. 이전 DB와 업로드 폴더를 함께 보관하고, 저널이 남아 있다면 SQLite에서 정상 종료를 확인한다. 저널 파일을 임의로 지우지 않는다.
+2. 아래 두 인자를 실제 이전 **개발용** 파일과 폴더로 바꿔 실행한다. 이 예의 옛 경로는 저장소 루트 기준이다.
+
+   ```bash
+   corepack pnpm dev:db copy ./dev.db ./apps/server/uploads
+   ```
+
+3. 명령은 이전 SQLite를 읽기 전용으로 열고 매번 새로운 `apps/server/.data/copy-…/` 폴더에 최신 이력을 갖춘 DB와 업로드 사본을 만든다. 과거 기준음 열이 없는 버전은 당시 기준인 440Hz로 복원한다. 지원하는 테이블·열, 행 수, 참조 관계, 준비된 원본 파일 유무와 기록된 크기를 확인한다. 알 수 없는 구조, 기존 이행 이력, 기호 링크 또는 파일 누락이 있으면 변환을 중단한다. [허용하는 이전 열](../apps/server/scripts/dev_database.py)을 확인하고 차이가 있으면 원본을 유지한 채 별도 변환을 준비한다.
+4. 성공하면 출력된 `FMR_DATABASE_URL`과 `FMR_LOCAL_UPLOADS_DIR`을 함께 루트 `.env`에 반영하고 `FMR_AUTO_CREATE_SCHEMA=false`로 지정한다. `corepack pnpm dev:db check`를 실행한 뒤 서버에서 기존 연습 버전과 원본 악보를 다시 연다. 검증할 때까지 이전 파일은 모두 보관한다.
 
 새 모델 필드를 추가할 때는 `models.py` 수정과 새 Alembic revision을 함께 만든다. SQLite 통과만으로 PostgreSQL row lock·`SKIP LOCKED`·경합 동작을 증명하지 말고 [`test_postgres_migration.py`](../apps/server/tests/test_postgres_migration.py)를 실제 PostgreSQL URL로 실행한다.
 
-### 15.5 server와 web 실행
+### 15.5 서버와 웹 실행
 
-터미널 1:
-
-```bash
-PORTFOLIO_AUTH_MODE=local scripts/portfolio-auth-mode.sh exec -- \
-  uv run --project apps/server uvicorn app.main:app --app-dir apps/server --reload
-```
-
-터미널 2:
+루트의 두 터미널에서 각각 한 줄씩 실행한다. 두 명령은 실제 체크아웃이 `dev`인지 확인하고 `local` 인증으로 시작한다.
 
 ```bash
+corepack pnpm dev:server
 corepack pnpm dev
 ```
 
-두 명령은 모두 local mode를 명시적으로 요청한다. 따라서 독립 가입·로그인은 tool/feature branch에서만 열리며, `main`/`dev`에서는 resolver가 실행을 즉시 거부한다.
-
-- 웹: `http://localhost:5173/feelmyrythm/`
-- API health: `http://localhost:8000/api/health`
-- Vite가 `/feelmyrythm/api`와 `/feelmyrythm/ws`를 로컬 FastAPI로 proxy한다.
+- 브라우저는 `http://localhost:5173/feelmyrythm/`, 서버 상태는 `http://localhost:8000/api/health`에서 확인한다. Vite가 `/feelmyrythm/api`와 `/feelmyrythm/ws`를 로컬 서버로 전달한다. 5173번을 다른 프로그램이 쓰고 있으면 해당 포트를 비운 뒤 다시 시작한다.
+- 웹 시작 직전 `build:workspace-libs`가 코어와 오디오를 순서대로 빌드한다. 개발 중 두 패키지의 원본이 바뀌면 Vite가 화면 전체를 새로 읽어 새 오디오 엔진과 상태를 함께 사용한다. 저장하지 않은 입력과 재생은 중단될 수 있다.
 
 첫 회원가입을 시험할 때는 server log의 development verification URL을 복사해 같은 브라우저에서 연다. API schema는 `http://localhost:8000/docs`, raw OpenAPI는 `http://localhost:8000/openapi.json`에서 확인할 수 있다.
 
@@ -1503,7 +1425,7 @@ corepack pnpm protocol:check
 
 ### 15.7 Docker 개발 환경의 성격
 
-[`docker-compose.yml`](../docker-compose.yml)은 server development target을 8000, nginx web bundle을 5175에 띄우는 smoke에 가깝다. DB service는 없고 SQLite 기본값을 사용한다.
+[`docker-compose.yml`](../docker-compose.yml)은 `dev/local`에서 컨테이너 경계를 확인하기 위한 별도 개발 환경이다. 먼저 8000번 서버를 정지한 뒤 아래 명령을 실행한다. 웹과 개발 인증 링크는 `http://localhost:5175/feelmyrythm/`을 사용한다. 악보 원본은 `http://localhost:8000`에서 전송하며 이 서버는 5175번 로컬 웹의 직접 요청을 허용한다. 컨테이너 내부의 시험용 SQLite와 업로드는 컨테이너를 재생성하면 사라질 수 있다.
 
 ```bash
 PORTFOLIO_AUTH_MODE=local scripts/portfolio-auth-mode.sh exec -- docker compose up --build
@@ -1590,17 +1512,21 @@ flowchart LR
 
 `MetronomePage.tsx`의 `isMobileMetronomeViewport()`는 폭 599px 이하 또는 600–839px·높이 599px 이하를 폰 표시로 선택한다. 나머지는 `.metronome-page--workspace`이며 `index.css`에서 1000px부터 설정을 옆 열로 배치한다. 기존 오디오 hook과 canvas를 공유하고 resize로 재생 엔진을 다시 만들지 않는다. `practice-page`, `settings-page`는 1000px부터 두 열을 쓴다. AppShell의 내비게이션 기준은 840px로 유지하며 좁은 rail의 법적 안내는 이름과 tooltip을 가진 아이콘으로 표시한다. 웹 `ROUTER_BASENAME`은 `/feelmyrythm/`의 마지막 slash를 보존해 홈 이동 후 새로고침도 Vite의 정상 기본 경로를 연다.
 
-프로젝트 화면의 그룹별 버전 검색은 `GET /groups/{group_id}/practice-versions`를 사용한다. 멤버십을 확인한 뒤 ready 악보에 연결된 버전의 이름·프로젝트·곡·악보·저장 당시 악기·선택 파트 ID와 표시 이름을 한 번에 조회한다. 생성 시 잠근 Score의 kind와 instrument를 버전에 함께 저장한다. 그룹 목록은 기존 행의 NULL만 현재 원본 분류로 보완하고 hasSavedScoreMetadata=false를 반환한다. 버전 자체의 목록과 상세는 과거에 미기록된 kind·instrument를 null로 유지한다. 생성 시 원본 MusicXML은 리더의 선택 목록에서 `selectedPartNames`(ID → 표시 이름)를 받고, PDF·이미지는 고정한 승인 소스의 `part-list`에서 선택 ID에 대응하는 이름만 저장한다. 그룹 목록은 악보 파일이나 압축 XML을 읽지 않는다. 명시적 공유 해제로 보관 소스가 사라진 버전에는 반주 이름을 반환하지 않으며 이 이름으로 검색할 수도 없다. 검색어 `q`는 부분 일치이며 `%`와 `_`도 글자 그대로 찾는다. `kind=full|part`로 악보 구분을 좁힌다. 최근 저장 시각과 버전 ID 순서로 25개씩 반환한다. 다음 목록은 응답의 `nextCursor`를 `cursor`로 넘긴다. 결과에서 버전을 열 때 해당 악보의 개별 버전과 고정된 템포 revision을 읽는다.
+프로젝트 화면의 그룹별 버전 검색은 `GET /groups/{group_id}/practice-versions`를 사용한다. 검색 화면의 동명 번호는 해당 응답 페이지의 항목을 기준으로 표시한다. 악보 안에서 매기는 번호는 해당 악보의 버전 목록을 기준으로 한다. 멤버십을 확인한 뒤 ready 악보에 연결된 버전의 이름·프로젝트·곡·악보·저장 당시 악기·선택 파트 ID와 표시 이름 및 `startMeasure`·`practiceLoop`·`practiceSpeedPercent`·`createdAt`을 한 번에 조회한다. 생성 시 잠근 Score의 kind와 instrument를 버전에 함께 저장한다. 그룹 목록은 기존 행의 NULL만 현재 원본 분류로 보완하고 hasSavedScoreMetadata=false를 반환한다. 버전 자체의 목록과 상세는 과거에 미기록된 kind·instrument를 null로 유지한다. 생성 시 원본 MusicXML은 리더의 선택 목록에서 `selectedPartNames`(ID → 표시 이름)를 받고, PDF·이미지는 고정한 승인 소스의 `part-list`에서 선택 ID에 대응하는 이름만 저장한다. 그룹 목록은 악보 파일이나 압축 XML을 읽지 않는다. 명시적 공유 해제로 보관 소스가 사라진 버전에는 반주 이름을 반환하지 않으며 이 이름으로 검색할 수도 없다. 검색어 `q`는 부분 일치이며 `%`와 `_`도 글자 그대로 찾는다. `#`으로 시작한 검색어는 태그에서만 첫 `#`을 뺀 경우도 찾는다. `kind=full|part`로 악보 구분을 좁힌다. 최근 저장 시각과 버전 ID 순서로 25개씩 반환한다. 다음 목록은 응답의 `nextCursor`를 `cursor`로 넘긴다. 결과에서 버전을 열 때 해당 악보의 개별 버전과 고정된 템포 revision을 읽는다. 악보별 `GET /scores/{score_id}/practice-versions`는 파트 ID·이름과 마디 영역을 제외한 요약을 한 번에 받는다. 화면에서는 10개씩 더 표시하며 해당 악보의 전체 요약을 검색한다. 버전 생성·태그 수정·삭제는 PostgreSQL에서 대상 사용자 행에 공유 잠금을 잡은 뒤 멤버십의 현재 역할을 직접 읽는다. SQLite는 먼저 악보 쓰기 잠금을 잡는다. 원본 파일 확인 도중 강등된 사용자의 요청은 403으로 종료한다.
 
 그룹 구성원은 선택 파트와 같은 검색창에서 태그도 부분 검색한다. `tag` 매개변수는 대소문자를 구분한 전체 태그를 비교하며, `q`·`kind`·커서와 함께 적용한 뒤 페이지를 자른다. `availableTags`는 현재 필터·페이지와 관계없이 해당 그룹의 ready 악보 버전 수를 기준으로 많이 쓰인 순서로 최대 24개를 돌려준다. 같은 빈도는 태그 문자열의 UTF-8 순서로 정렬한다. 그룹 권한 확인 후 결과와 태그를 같은 SQL 문에서 조회하므로 검색 결과가 비어도 태그를 선택할 수 있다. 각 버전의 `tags`에는 전체 태그가 들어간다.
 
-리더와 소유자는 버전 생성 시 `tags`를 보내거나, 저장된 버전의 `PUT /scores/{score_id}/practice-versions/{version_id}/tags`에 `{tags, expectedTagRevision}`을 보낸다. 앞뒤 공백·빈 항목·완전 중복을 정리한 뒤 최대 8개·각 32자를 허용하고 순서를 유지한다. 수정에 성공하면 태그 revision이 하나 증가한 요약을 반환한다. 오래된 revision은 409이며 버전명·생성 시각·템포·마디·반주 소스는 그대로 유지한다.
+리더와 소유자는 버전 생성 시 `tags`를 보내거나, 저장된 버전의 `PUT /scores/{score_id}/practice-versions/{version_id}/tags`에 `{tags, expectedTagRevision}`을 보낸다. 앞뒤 공백·빈 항목·완전 중복을 정리한 뒤 최대 8개·각 32자를 허용하고 순서를 유지한다. 현재 revision에서 정리한 태그 값이 같으면 revision을 유지한다. 실제 변경 시에만 하나 늘린다. 오래된 revision은 409이며 버전명·생성 시각·템포·마디·반주 소스는 그대로 유지한다.
 
 그룹 PDF·사진의 동반 파일 공유는 리더 이상의 `PUT /scores/{id}/accompaniment/file`이다. `filename`에는 원래 이름을 URL 인코딩하고 현재 승인본이 있으면 `expectedApprovedJobId`를 보낸다. 본문은 브라우저가 압축을 푼 UTF-8 MusicXML이며 미디어 타입은 `application/vnd.recordare.musicxml+xml`이다. 서버는 전송량 8 MiB, 문서 구조와 유음 음표를 검증한다. 수신·검증 뒤 멤버십을 다시 확인하고 승인 ID가 일치할 때만 악보별로 교체한다. 앱 안에서 현재 인식 원본의 음높이를 교정한 복사본은 선택적 쿼리 `expectedDraftJobId`도 전송한다. 서버는 OMR 완료 처리와 같은 악보 행을 잠근 뒤 후보 ID를 비교하며, 후보나 승인본이 교체되면 409를 반환하고 이전 승인을 보존한다. 일반 파일 선택에는 후보 ID가 필요 없다. 성공 응답은 `{draftJobId, approvedJobId}`이며 새 파일에는 고유한 승인 ID를 부여한다. 구성원의 승인본 조회와 보관 버전 조회에는 `sourceKind: "file"`, `fileName`, 원문 `musicXml`이 함께 온다. 기존 인식 결과에서 `sourceKind` 생략은 OMR을 뜻한다. 인식 결과의 보정은 파일에 적용하지 않는다. 인식으로 얻은 추가 악장은 현재 후보의 `GET /scores/{id}/omr-drafts/{jobId}/movement-files`에서 owner/leader에게만 `application/zip`으로 반환한다. 악보·현재 후보가 일치하고 `hasAdditionalMovementFiles`가 참일 때 버튼을 보인다. 추가 파일은 최대 7개이고 입력 파일·해제한 XML·다시 직렬화한 XML은 각각 전체 8 MiB까지다. 검토 후보가 바뀌면 이전 다운로드 경로도 닫힌다.
 
 프로젝트 악보의 공유 연습 버전은 `/scores/{id}/practice-versions`의 목록·생성과 개별 조회·삭제를 사용한다. 목록은 이름·시작 마디·연습 속도·템포 버전 등 요약만 전송한다. 생성 요청의 선택 필드 `practiceSpeedPercent`는 생략하면 100이고 25~100 범위 정수만 허용한다. 개별 조회와 목록은 저장된 값을 반환한다. 같은 요청의 `concertAHz`는 415·430·440·442·443 중 하나이며 이전 클라이언트가 생략하면 440을 기록한다. 개인 버전 저장소도 이 필드를 보존한다. 유음정 음표를 Web Audio로 예약할 때만 실음 MIDI를 이 기준의 주파수로 바꾼다. 개별 조회에 저장한 마디 맵과 현재 공개 가능한 당시의 반주를 포함한다. 웹은 기록된 번호로 서버의 불변 템포 버전을 조회한 후 재생을 연다. 악보가 삭제되면 버전과 승인 음표 사본을 함께 삭제한다. [서버 구현](../apps/server/app/routers/practice_versions.py) · [공유 버전 UI](../apps/web/src/components/SharedPracticeLibrary.tsx)
 
+생성 시 선택한 반주 파트 ID는 악보 본문과 대조한다. 원본 MusicXML은 쓰기 잠금 전 임시 디렉터리에서 확인하고 PDF·이미지의 반주는 잠근 승인 소스로 검사한다. 악보마다 `POST`의 `requestId`(UUIDv4)와 사용자 ID를 함께 써서 같은 저장 시도의 버전 ID를 결정한다. 목록 조회나 과거 버전 이름 이행에는 원본 다운로드가 없다. `practice_mapping_changed`, `practice_tempo_changed`, `practice_audio_changed` 응답은 각각 원본 설정, 템포맵, 승인 반주를 다시 확인하게 한다. 승인 반주 원본을 추가할 때의 충돌은 `practice_source_changed`로 알려 반주를 다시 확인하고, 버전 행 자체의 충돌은 `practice_version_conflict`로 알려 버전 목록을 갱신한다. `practice_request_changed`는 같은 ID의 저장 내용이 다르다는 뜻이다. 입력은 유지하며 사용자가 별도 저장을 선택한 경우에만 새 ID를 발급한다. 저장한 버전에서 원본으로 돌아갈 때는 현재 URL을 교체하고 역할과 설정을 갱신한다.
+
 [PDF 내보내기](../apps/web/src/lib/annotatedPdf.ts)는 필요할 때만 `pdf-lib`를 로드해 원본 페이지에 벡터 펜과 투명한 한글·기호 이미지를 추가한다. 화면에서는 확대 시에도 PDF의 CSS 크기를 정규화 필기 표면과 일치시키고 비트맵 해상도만 제한한다. 표시한 CropBox와 회전에 맞춰 좌표를 PDF 공간으로 변환하고, 마디 앵커는 악보 화면과 공통 함수를 사용한다. 프로젝트의 읽기 범위는 다운로드 버튼을 누를 때 기존 REST 악보·곡 주석 API에서 다시 확인한다.
+
+`useMetronome.getRoomAudioEngine`은 브라우저의 합주 준비와 직접 시작에 같은 선택 기준을 쓴다. 유효한 수동 보정이 없는 경우에만 `createPlatformAudioEngine`을 통해 `WebAudioEngineOptions.latencyHint`에 `playback`을 전달한다. 나머지 웹 경로의 기본값은 `interactive`다. 준비와 실제 시작 사이에 설정이 달라지면 기존 엔진을 해제한다. 외부 컨텍스트·생성 함수를 주입한 경우에는 소유자의 설정을 유지한다.
 
 Web Audio의 `WorkerSchedulerTimer`는 Blob 워커에 25ms 주기의 재예약 신호를 맡긴다. 오프라인에서 시작한 워커가 첫 신호 전에 비동기 오류를 보내면 같은 고정 코드를 data URL 워커로 한 번 재시도한다. 메시지에는 박·악보·계정 데이터가 들어가지 않으며 음을 예약하는 기준은 계속 오디오 시계다.
 
@@ -1610,4 +1536,69 @@ OSMD가 여러 원본 마디를 쉼표 하나로 그리면 첫 마디만 그래�
 
 `expandTimeline(map, { practiceLoop })`가 구간의 유한 연주 순서와 회차를 생성한다. 선택 반주는 그 결과의 각 마디를 같은 시간 단위로 읽고 속도 비율을 마지막에 적용한다. 서버는 공유 버전의 nullable `practiceLoop`를 해당 템포맵 revision과 함께 검증하고 개인 버전은 IndexedDB에 같은 값을 저장한다. 일반 정지와 자연 종료 모두 해당 재생 요청의 오디오 엔진을 정지한다.
 
+[ScorePracticeLoop.tsx](../apps/web/src/components/ScorePracticeLoop.tsx)는 `practiceIteration === 1`인 마디 순서를 요약한다. 예상 시간은 전개된 전체 시간과 [연습 속도 비율](../apps/web/src/lib/scorePracticeSpeed.ts)을 사용한다. 두 경계를 순서대로 방문하지 못한 경우에만 전곡 순서에서 도달 가능한 조합을 찾는다. 반복 후 마디 수와 클릭 수의 상한은 코어의 검증 결과를 각각 표시한다.
+
 `parseMusicXmlAccompaniment`에서 읽은 선택적 MIDI `velocity`는 `TimelineTone`과 스케줄러를 거쳐 합성음의 진폭에 적용된다. 음표의 시작 시각과 음높이는 이 값의 영향을 받지 않는다.
+
+## 응답 유실 복구 경로
+
+`roomClient.ts`와 `SessionPage.tsx`가 방·템포맵 버전·재생 버전·요청 번호를 대조한다. 서버의 `rooms.py`, `redis_rooms.py`와 `ws.py`가 새 명령과 참가 상태를 중재한다. 시작 명령의 `durationMs`에는 예비박을 포함한다.
+
+방 등록은 템포맵과 마디 전개 한도를 확인한 뒤 같은 생성 요청이 경합하지 않도록 DB 행을 확보하고 Redis에 방을 등록한 다음 커밋한다. 연주를 변경할 때는 예상 버전과 실제 버전이 같은지 확인한다. DB에 저장한 뒤 Redis 갱신만 실패하면 다음 시계 요청이 DB의 시작 시각·위치·예비박·예정 종료 시각을 같은 버전으로 다시 읽는다. 반복 전개 결과는 각 런타임에 보관하므로 시계 요청마다 Redis로 전송하지 않는다.
+
+명단 버전은 Redis가 참가자 정보를 읽는 시점에 함께 발급한다. 새 서버가 구형 서버의 번호 없는 명단 알림을 받으면 Redis에서 새 명단을 읽는다. 브라우저는 연결마다 첫 번호 있는 명단을 받은 뒤에는 번호가 없거나 이전 번호인 명단으로 돌아가지 않는다. 같은 요청 번호의 늦은 준비 응답은 처리한다. 현재 연결 식별자는 방 수명 동안 보관하고, 45초간 신호가 없는 참석 정보는 별도로 만료한다. 자동 복귀는 그 사이 다른 기기가 직접 참여했는지 확인한다.
+
+재생 상태와 명단 알림은 연결별로 최대 32건씩 순서대로 전송한다. 대기열이 가득 차거나 한 번의 전송에 750ms를 넘기면 그 연결만 재접속 대상으로 돌린다. 이전 연결의 정리 작업은 같은 사용자의 새 연결을 제거할 수 없다. 저장 뒤 알림 발행 오류와 구독 측 개별 DB 조회 오류는 다음 알림 수신을 막지 않으며 다음 시계 요청으로 권위 상태를 복원한다.
+
+방 생성과 개별 조회 시 멤버십을 확인한 후 그 곡의 그룹·프로젝트·곡 이름을 한 번에 읽는다. 초대로 입장하는 클라이언트는 그룹 전체를 불러오지 않는다. `JOINED.outputReports`가 있는 서버는 기존 연결의 `REPORT_RTT`에 선택 사항인 `locallyCalibrated`, `bluetooth`를 받아 명단에 반영한다. 필드가 없을 때는 이전 상태를 유지한다. 보정·무선 표시는 해당 기기가 직접 보고하며 무선 장치가 목록에 있다는 이유만으로 사용 중으로 추정하지 않는다.
+
+로컬 계정의 `POST /api/users/me/deletion-review`가 그룹과 검토 번호를 반환한다. `DELETE /api/users/me`에 해당 `reviewId`를 보내고, 범위가 달라진 409 응답은 다시 검토한다. `POST /api/users/deletion-resolution`은 세션이 만료된 경우에도 번호로 완료, 취소, 확인 불가를 구분한다. 저장소 정리 재시도는 `sessionCleanup.ts`에 있다. IndexedDB v6의 `legacyRecovery`는 이전 개인 자료의 수동 복구용이며 사용자별 원격 캐시와 공유하지 않는다.
+
+## 연습 기록과 저장 공간 처리
+
+- 웹 `practiceJournal.ts`는 구형 `fmr.practice.<곡 ID>` 사본을 검증한다. `localDb.ts`가 IndexedDB v6의 `practiceLogs`에서 `personalJournal`을 원자적으로 갱신한다. 확정 뒤 구형 저장소로 복사하고 BroadcastChannel과 storage 이벤트로 갱신한다. 공유 일지용 `remotePracticeLogs`는 사용자별로 격리한다.
+- `JournalItemEditor.tsx`는 일지와 할 일 편집을 맡는다. 서버 `routers/repertoire.py`는 권한·변경 전 시각을 검사한다. `serializers.py`는 시간대가 없는 DB 값도 UTC로 내보낸다.
+- `TodoOut.assigneeDisplayName`은 선택 필드다. 곡의 그룹에서 활성 단원인 담당자만 표시하며 목록은 한 번의 외부 조인으로 읽는다. 탈퇴한 단원의 완료 이력에 ID가 남아 있어도 현재 이름은 보내지 않는다. `PracticePage`는 담당자 이름과 두 종류의 할 일을 같은 사본에 저장한다. 일지·할 일·접근 권한 조회 중 서버가 멤버십 상실이나 대상 삭제를 확인하면 네트워크 오류보다 이를 우선한다. `localDb`는 계정·곡과 이전 갱신 시각을 한 트랜잭션에서 대조해 다른 탭의 새 사본을 보호한다.
+- 기기 할당량 오류는 `StoragePressureNotice.tsx`를 통해 `/settings#offline`으로 연결한다. 서버는 `app/storage_capacity.py`에서 로컬 임시 파일과 확정 작업 여유 공간을 계산한다. `scripts.production_preflight`와 상태 확인, 전송 경로에서 같은 예산을 사용한다. `scripts.verify_release`는 배포 버전과 웹 진입 파일을 대조한다.
+
+## 초안과 계정의 수명
+
+`practiceJournal.ts`가 미제출 팀 일지를 탭 메모리에 보관한다. `auth.tsx`는 자동 만료와 명시적 종료를 구분해 복구 범위를 정한다. `browserSession.test.tsx`와 `auth.test.tsx`에서 다른 탭의 종료, 재로그인, 갱신 저장 재시도와 사용자 전환 순서를 바꿔 검사한다. 일지 삭제·할 일 제출과 설정 이동은 `PracticePage`, `SettingsPage`의 화면 시험 및 `e2e/journal-recovery.spec.ts`로 확인한다.
+
+## 삭제 검토 수량과 저장 경계의 통합 검사
+
+`DeletionGroup`의 `privateAnnotations`, `sharedAnnotations`, `practiceLogs`, `detachedTodos`는 소유권이 없는 참여 그룹의 계정 삭제 영향 수량이다. 미지원 응답에 대해서는 그룹 이름만 표시한다. 서버의 삭제 검토와 확인에서 같은 집계를 사용한다. 하나의 일지에 할 일이 여럿 연결되어 있어도 일지는 한 번만 센다.
+
+`e2e/score-commit.mjs`가 로컬 테스트 서버를 시작하고 서명된 전송 주소와 세션은 프로세스 내에서만 사용한다. `e2e/retained-work.mjs`는 해당 서버의 합성 사용자와 확정한 악보만 사용한다. 브라우저의 파일 업로드, 서버 처리와 결과 수신을 분리해 전송 실패·중복 완료·응답 유실 시 실제 DB 및 파일 결과를 확인한다.
+
+### 개인 사본과 그룹 반주의 재열기 검사
+
+[e2e/music-library.mjs](../e2e/music-library.mjs)는 `tests.browser_audio score`로 임시 SQLite 서버를 열고 개인, 리더, 단원용 브라우저 저장소를 각각 분리한다. 첫 마디 길이가 잘못된 파트를 둘째 마디부터 선택해 보면서 구간 적용, 재생, 저장의 판정이 일치하는지 확인한다. 개인 버전의 본문과 검색 요약은 IndexedDB에서 읽고, 그룹 버전은 서버의 저장 결과를 조회한다.
+
+공유를 해제한 뒤 단원이 같은 탭에서 다시 열 때, 새로고침할 때, 다른 버전을 거쳐 돌아올 때를 검사한다. 웹 오디오의 음과 클릭 예약 수·간격, 합성 반주의 주파수, 출력 신호, 마지막 회차와 자연 정지를 확인한다. 물리적인 스피커 도달 시각은 측정하지 않는다.
+
+### 로그인 화면 취소와 세션 기록
+
+LoginPage는 방문 기록 키가 바뀌거나 화면이 해제될 때 AbortController로 인증 요청을 취소한다. AuthProvider의 finishLogin은 저장 대기열 안에서 이전 값과 시도 세대를 확인한다. 저장 중 취소된 경우 자신이 쓴 값만 되돌리며, 새 세션은 검사를 통과한 뒤에만 메모리에 반영한다.
+
+### 계정 재확인과 메일 복구
+
+`ApiClient.onConnectionFailure`는 인증 세대가 같은 요청의 전송 실패만 확인한다. 로컬 `AuthProvider`는 연결 복귀 이벤트가 없어도 실패 후 계정 확인만 다시 수행하고, 숨겨진 화면에서 대기 중이던 확인은 복귀 후 진행한다. `accountDeletionChallenge`는 서버에서 발급한 링크의 구조와 사용자 전환에 필요한 필드만 읽는다. 잘린 확인 정보는 보관하지 않는다. 실제 유효성은 삭제 요청 시 서버가 확인한다.
+
+### 예약한 박을 화면과 정지에 반영하는 경로
+
+`packages/audio/src/ensembleClock.ts`의 `followEnsembleOutput`은 다음 예약에 쓸 추정 보정값과 실제 예약한 클릭별 보정값을 구분한다. 지난 마지막 클릭과 앞으로 예약된 클릭만 남겨 두고, 두 시각 사이를 보간해 화면에 사용할 악보 시각을 구한다. 취소 경계는 반대 방향으로 변환한다. `scripts/audio_quality/browser_pair.py`에서 예약 간격과 출력 추정 시차를 각각 집계한다.
+
+### 대화상자 초점 처리
+
+`Modal`은 대화상자 내용이 연결될 때 호출 요소를 기록한다. `DashboardPage`에서는 입력의 React `autoFocus`를 먼저 실행하면 이미 초점이 입력칸에 있어 호출 버튼을 기억하지 못한다. 첫 입력 초점은 대화상자에 맡긴다. `watchDialogTrigger`는 WebKit에서 버튼을 눌러도 초점이 움직이지 않는 경우를 위해 실제 포인터로 누른 요소를 다음 프레임까지만 보존한다. 스크립트 클릭은 제외한다.
+
+### 악보 화면과 대화상자의 수명
+
+`ScoresPage.trackMarkAspect`는 표시층의 부모 크기만 관찰하고 요소가 제거되면 관찰을 끝낸다. `markStyle`은 원점에서 세로 좌표를 보정해 글자 기준점의 이동을 상쇄한다. `packages/ui/src/primitives.tsx`는 닫기 시점에 아직 열린 대화상자를 확인해 다른 창으로 넘어간 초점을 보존한다.
+
+## 계정 삭제 결과의 동시 확인
+
+`routers/auth.py`의 검토 번호 생성, 결과 확인, 실제 삭제는 하나의 계정 상태에 연결된다. PostgreSQL은 `FOR UPDATE`를 사용한다. SQLite에서는 `_reserve_deletion_write`가 수정 시각을 유지하는 갱신으로 쓰기 순서를 확보한 뒤 계정을 다시 읽는다. 삭제는 본인 확인 후 인증 세대·이메일·인증 수단과 확인 번호가 유지됐는지 확인한 뒤에만 하위 자료를 처리한다. 결과 조회는 번호가 그 사이 교체된 경우 `unknown`을 반환하고 새 번호의 요청을 취소하지 않는다.
+
+`tests/test_account_deletion.py`는 비밀번호 검증이 끝난 시점에 응답을 보류하고 다른 요청으로 취소·교체·인증 세대 변경을 각각 발생시킨다. 남은 계정과 그룹·악보, 파일 삭제 대기열로 결과를 확인한다.

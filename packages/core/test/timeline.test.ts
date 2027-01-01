@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   TimelineExpansionError,
+  assertPlayableTempoMap,
+  validateEditableTempoMap,
   buildCountIn,
   expandTimeline,
   locate,
@@ -182,7 +184,7 @@ describe('expandTimeline', () => {
     );
 
     expect(timeline.entries[0]?.beats).toEqual([
-      expect.objectContaining({ timeSec: 0, beatIndex: 3, accent: 0 }),
+      expect.objectContaining({ timeSec: 0, beatIndex: 3, accent: 1 }),
     ]);
     expect(timeline.entries[1]?.startTimeSec).toBeCloseTo(1, 12);
     expect(timeline.totalDurationSec).toBeCloseTo(5, 12);
@@ -362,7 +364,7 @@ describe('timeline navigation helpers', () => {
     expect(countIn).toHaveLength(8);
     expect(countIn[0]?.timeSec).toBeCloseTo(0, 12);
     expect(countIn[7]?.timeSec).toBeCloseTo(3.5, 12);
-    expect(countIn.map((beat) => beat.accent)).toEqual([2, 0, 0, 0, 2, 0, 0, 0]);
+    expect(countIn.map((beat) => beat.accent)).toEqual([2, 1, 1, 1, 2, 1, 1, 1]);
     expect(() => buildCountIn(map, 1)).toThrow(RangeError);
   });
 
@@ -382,6 +384,113 @@ describe('timeline navigation helpers', () => {
 
     const countIn = buildCountIn(map, 0);
     expect(countIn).toHaveLength(4);
+    expect(countIn.map(({ accent }) => accent)).toEqual([2, 1, 2, 1]);
     expect(countIn.map((beat) => beat.timeSec)).toEqual([-2, -1.5, -1, -0.5]);
+  });
+});
+
+describe('playability before storage', () => {
+  it('counts subdivision clicks even without a practice loop', () => {
+    const map = tempoMap({
+      totalMeasures: 20000,
+      sections: [section(1, 20000, { subdivision: 4 })],
+    });
+    expect(() => assertPlayableTempoMap(map)).toThrow('클릭이 250,000회를 넘습니다.');
+    expect(() => expandTimeline(map)).toThrow('클릭이 250,000회를 넘습니다.');
+  });
+  it('accepts exactly 250,000 clicks including a pickup and rejects even one extra cue', () => {
+    // 15,625 bars × 16 pulses − 4 skipped pickup pulses + 4 entry cues.
+    const map = tempoMap({
+      totalMeasures: 15_625,
+      sections: [section(1, 15_625, { subdivision: 4 })],
+      anacrusis: { beats: 3 },
+    });
+    expect(() => assertPlayableTempoMap(map)).not.toThrow();
+    const withReentry = {
+      ...map,
+      measureExpressions: [{ measure: 1, breath: { durationSec: 1, countIn: true } }],
+    };
+    expect(() => assertPlayableTempoMap(withReentry)).toThrow('클릭이 250,000회를 넘습니다.');
+    // A held beat removes three subdivisions. The four new reentry cues
+    // leave exactly one pulse over the limit.
+    const oneOver = {
+      ...withReentry,
+      measureExpressions: [
+        ...withReentry.measureExpressions,
+        { measure: 2, fermata: { extraBeats: 1 } },
+      ],
+    };
+    expect(() => assertPlayableTempoMap(oneOver)).toThrow('클릭이 250,000회를 넘습니다.');
+  });
+
+  it('accepts a repeat reaching exactly 100,000 visits and blocks one more visit', () => {
+    const map = tempoMap({
+      totalMeasures: 50_000,
+      sections: [section(1, 50_000, { timeSignature: { num: 1, denom: 4 } })],
+      jumps: [{ type: 'repeat', startMeasure: 1, endMeasure: 50_000, times: 2 }],
+    });
+    expect(() => assertPlayableTempoMap(map)).not.toThrow();
+    expect(() =>
+      assertPlayableTempoMap({
+        ...map,
+        totalMeasures: 50_001,
+        sections: [{ ...map.sections[0]!, endMeasure: 50_001 }],
+      }),
+    ).toThrow('연주할 마디가 100,000개를 넘습니다.');
+  });
+
+  it('bounds traversals that emit almost no measures because of endings', () => {
+    const map = tempoMap({
+      totalMeasures: 4,
+      jumps: [1, 2, 3, 4].map((endMeasure) => ({
+        type: 'repeat' as const,
+        startMeasure: 1,
+        endMeasure,
+        times: 100,
+        endings: [{ measures: [1, endMeasure] as [number, number], forPass: [100] }],
+      })),
+    });
+    expect(() => assertPlayableTempoMap(map)).toThrow(/100만/);
+  });
+  it('refuses an unreachable Fine and To Coda after the return to Segno', () => {
+    const ds = { type: 'ds' as const, atMeasure: 4, segnoMeasure: 3 };
+    expect(() => expandTimeline(tempoMap({ jumps: [{ ...ds, alFine: 2 }] }))).toThrow(
+      /2마디의 Fine/,
+    );
+    expect(() =>
+      expandTimeline(
+        tempoMap({
+          jumps: [
+            { ...ds, alCoda: true },
+            { type: 'coda', toCodaMeasure: 2, codaMeasure: 4 },
+          ],
+        }),
+      ),
+    ).toThrow(/2마디의 To Coda/);
+    expect(() => expandTimeline(tempoMap({ jumps: [ds, { type: 'dc', atMeasure: 4 }] }))).toThrow(
+      /같은 마디/,
+    );
+    expect(() =>
+      expandTimeline(
+        tempoMap({
+          jumps: [
+            { ...ds, alFine: 3, alCoda: true },
+            { type: 'coda', toCodaMeasure: 3, codaMeasure: 4 },
+          ],
+        }),
+      ),
+    ).toThrow(/하나만/);
+  });
+  it('retains playback of wider historical values but verifies the editing limits', () => {
+    const map = tempoMap({
+      sections: [section(1, 4, { bpm: 401, timeSignature: { num: 33, denom: 4 } })],
+      jumps: [{ type: 'repeat', startMeasure: 1, endMeasure: 2, times: 9 }],
+    });
+    expect(() => assertPlayableTempoMap(map)).not.toThrow();
+    expect(validateEditableTempoMap(map).issues.map((item) => item.path)).toEqual([
+      'sections[0].bpm',
+      'sections[0].timeSignature.num',
+      'jumps[0].times',
+    ]);
   });
 });

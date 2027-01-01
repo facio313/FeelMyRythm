@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseMusicXmlAccompaniment } from './musicxml-accompaniment';
-import { loadOmrPitchEditor } from './omr-pitch-edit';
+import { loadOmrPitchEditor, pitchIssue } from './omr-pitch-edit';
 
 const divisions = '<attributes><divisions>2</divisions></attributes>';
 function note(step: string, extra = '', chord = '', alter = '') {
@@ -101,6 +101,44 @@ describe('single-note pitch correction in an OMR preview', () => {
     expect(root.querySelector('part[id="P"] accidental')).toBeNull();
     expect(e.notes('R', 3)[0]?.step).toBe('G');
   });
+
+  it.each([
+    {
+      transpose: '<chromatic>0</chromatic><octave-change>-1</octave-change>',
+      octave: 0,
+      invalid: -1,
+      expected: [0],
+    },
+    { transpose: '<chromatic>0</chromatic><double/>', octave: 0, invalid: -1, expected: [12, 0] },
+    {
+      transpose: '<chromatic>7</chromatic><double above="yes"/>',
+      octave: 8,
+      invalid: 1,
+      expected: [115, 127],
+    },
+  ])(
+    'checks the sounding range after transposition and doubling for $transpose',
+    async ({ transpose, octave, invalid, expected }) => {
+      const xml =
+        '<score-partwise><part id="P"><measure number="1">' +
+        divisions +
+        '<attributes><transpose>' +
+        transpose +
+        '</transpose></attributes>' +
+        note('F') +
+        '</measure></part></score-partwise>';
+      const editor = await loadOmrPitchEditor(new Blob([xml]));
+      const target = editor.notes('P', 1)[0]!;
+      const changed = { step: 'C', octave, alter: 0 };
+      expect(pitchIssue({ ...changed, alter: invalid }, target)).toContain('실음');
+      expect(() => editor.correct('P', 1, 0, { ...changed, alter: invalid })).toThrow();
+      expect(pitchIssue(changed, target)).toBeUndefined();
+      const corrected = await editor.correct('P', 1, 0, changed).text();
+      expect(
+        parseMusicXmlAccompaniment(corrected).parts[0]?.measures[0]?.notes.map((n) => n.midi),
+      ).toEqual(expected);
+    },
+  );
 
   it('omits rests and unpitched events without shifting indices and protects notated ties, sound ties, and grace notes', async () => {
     const xml =

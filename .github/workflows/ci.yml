@@ -2,6 +2,15 @@ name: Validate
 
 on:
   workflow_dispatch:
+    inputs:
+      ios_simulator:
+        description: Choose the iOS simulator family for the installed app check
+        required: true
+        type: choice
+        default: iPhone
+        options:
+          - iPhone
+          - iPad
   pull_request:
   push:
     branches:
@@ -42,7 +51,9 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
-      - run: pnpm --filter @feelmyrythm/mobile sync
+      - run: pnpm --filter @feelmyrythm/mobile run sync
+        env:
+          FMR_MOBILE_DEV_ORIGIN: ${{ (github.head_ref || github.ref_name) == 'dev' && 'https://localhost:5173' || '' }}
       - run: pnpm test:e2e
       - run: pnpm test:e2e:pwa
 
@@ -77,7 +88,12 @@ jobs:
       - name: Build workspace libraries required by the mobile web bundle
         run: pnpm build:workspace-libs
       - name: Sync Android project from a clean checkout
-        run: pnpm --filter @feelmyrythm/mobile sync:android
+        env:
+          FMR_MOBILE_DEV_ORIGIN: ${{ (github.head_ref || github.ref_name) == 'dev' && 'https://localhost:5173' || '' }}
+        run: pnpm --filter @feelmyrythm/mobile run sync:android
+      - run: pnpm --filter @feelmyrythm/mobile run verify:central-auth && pnpm --filter @feelmyrythm/mobile run verify:playback
+      - name: Check release signing with disposable Android credentials
+        run: pnpm --filter @feelmyrythm/mobile run test:android-signing
       - name: Install pinned Android native toolchain
         run: |
           set -Eeuo pipefail
@@ -88,6 +104,13 @@ jobs:
       - name: Compile Android native debug shell
         working-directory: apps/mobile/android
         run: ./gradlew assembleDebug --stacktrace
+      - name: Test Android playback state and compile instrumentation
+        working-directory: apps/mobile/android
+        run: ./gradlew testDebugUnitTest assembleDebugAndroidTest --stacktrace
+      - name: Check installed Android app playback on an emulator with KVM
+        env:
+          FMR_RUNNER: ${{ runner.environment }}
+        run: bash apps/mobile/scripts/checks/ci-android-smoke.sh
 
   ios-native:
     runs-on: macos-15
@@ -114,7 +137,12 @@ jobs:
       - name: Build workspace libraries required by the mobile web bundle
         run: pnpm build:workspace-libs
       - name: Sync iOS project from a clean checkout
-        run: pnpm --filter @feelmyrythm/mobile sync:ios
+        env:
+          FMR_MOBILE_DEV_ORIGIN: ${{ (github.head_ref || github.ref_name) == 'dev' && 'https://localhost:5173' || '' }}
+        run: pnpm --filter @feelmyrythm/mobile run sync:ios
+      - run: pnpm --filter @feelmyrythm/mobile run verify:central-auth && pnpm --filter @feelmyrythm/mobile run verify:playback
+      - name: Include the test script only in this iOS simulator build
+        run: cp apps/mobile/scripts/smoke/playback.mjs apps/mobile/ios/App/App/public/
       - name: Compile iOS simulator shell without signing
         run: >-
           xcodebuild
@@ -123,8 +151,15 @@ jobs:
           -configuration Debug
           -sdk iphonesimulator
           -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath "$RUNNER_TEMP/fmr-ios"
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG FMR_NATIVE_SMOKE"
           CODE_SIGNING_ALLOWED=NO
           build
+      - name: Check installed iOS app playback on a fresh simulator
+        env:
+          FMR_RUNNER: ${{ runner.environment }}
+          FMR_IOS_SIMULATOR: ${{ github.event_name == 'workflow_dispatch' && inputs.ios_simulator || 'iPhone' }}
+        run: bash apps/mobile/scripts/checks/ci-ios-smoke.sh
 
   server:
     runs-on: ubuntu-24.04

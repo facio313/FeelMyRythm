@@ -46,9 +46,9 @@ beforeEach(() => {
   disconnect.mockClear();
   width = 800;
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width);
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
-    {} as CanvasRenderingContext2D,
-  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    drawImage: vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
   vi.stubGlobal('devicePixelRatio', 2);
   vi.stubGlobal(
     'ResizeObserver',
@@ -114,6 +114,32 @@ describe('PDF document lifetime', () => {
     expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
+  it.each([800, 9000])(
+    'caps visible pixels and dimensions while keeping the CSS aspect (%i)',
+    async (height) => {
+      width = 3000;
+      vi.stubGlobal('devicePixelRatio', 4);
+      const page = makePage();
+      page.getViewport.mockImplementation(({ scale }) => ({
+        width: 600 * scale,
+        height: height * scale,
+      }));
+      getDocument.mockReturnValue({
+        promise: Promise.resolve({ numPages: 1, getPage: async () => page }),
+        destroy: vi.fn(async () => undefined),
+      });
+      const { container } = render(
+        <PdfPage blob={makeBlob().blob} pageNumber={1} onPageCount={vi.fn()} />,
+      );
+      await waitFor(() => expect(page.render).toHaveBeenCalledOnce());
+      const canvas = container.querySelector('canvas')!;
+      expect(canvas.width * canvas.height).toBeLessThanOrEqual(8_000_000);
+      expect(Math.max(canvas.width, canvas.height)).toBeLessThanOrEqual(4096);
+      expect(canvas.style.width).toBe('3000px');
+      expect(canvas.style.height).toBe(String(5 * height) + 'px');
+    },
+  );
+
   it('paints a prepared adjacent page before the next frame and releases its bitmap', async () => {
     const first = makePage();
     const second = makePage();
@@ -138,6 +164,104 @@ describe('PDF document lifetime', () => {
     expect(view.container.querySelector('canvas')?.width).toBe(1600);
     expect(second.render).toHaveBeenCalledTimes(1);
     expect(getDocument).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the last complete sheet and hides incoming marks when a turn was not prefetched', async () => {
+    const first = makePage(),
+      next = makePage(),
+      pending = deferred<void>();
+    next.render.mockReturnValueOnce({ promise: pending.promise, cancel: vi.fn() });
+    getDocument.mockReturnValue({
+      promise: Promise.resolve({
+        numPages: 3,
+        getPage: async (n: number) => (n === 1 ? first : next),
+      }),
+      destroy: vi.fn(async () => undefined),
+    });
+    const props = { blob: makeBlob().blob, onPageCount: vi.fn() };
+    const view = render(<PdfPage {...props} pageNumber={1} />);
+    const visible = view.container.querySelector('canvas')!;
+    await waitFor(() => expect(visible).not.toHaveAttribute('data-render-pending'));
+    view.rerender(<PdfPage {...props} pageNumber={3} />);
+    await waitFor(() => expect(next.render).toHaveBeenCalledOnce());
+    expect(visible).toHaveAttribute('aria-label', 'PDF 1페이지');
+    expect(visible).toHaveAttribute('data-retaining-page', 'true');
+    expect(next.render.mock.calls[0]![0].canvas).not.toBe(visible);
+    await act(async () => pending.resolve());
+    expect(visible).toHaveAttribute('aria-label', 'PDF 3페이지');
+    expect(visible).not.toHaveAttribute('data-retaining-page');
+  });
+
+  it('retains the visible sheet through rotation and releases the cancelled resize buffer', async () => {
+    const page = makePage();
+    getDocument.mockReturnValue({
+      promise: Promise.resolve({ numPages: 1, getPage: async () => page }),
+      destroy: vi.fn(async () => undefined),
+    });
+    const view = render(<PdfPage blob={makeBlob().blob} pageNumber={1} onPageCount={vi.fn()} />);
+    const visible = view.container.querySelector('canvas')!;
+    await waitFor(() => expect(visible).not.toHaveAttribute('data-render-pending'));
+    const originalWidth = visible.width;
+    const pending = deferred<void>();
+    const cancel = vi.fn(() => pending.reject(new Error('cancelled')));
+    page.render.mockReturnValueOnce({ promise: pending.promise, cancel });
+    act(() => {
+      width = 365;
+      resize();
+    });
+    await waitFor(() => expect(page.render).toHaveBeenCalledTimes(2));
+    const rotating = page.render.mock.calls[1]![0].canvas;
+    expect(rotating).not.toBe(visible);
+    expect(rotating.width).toBe(730);
+    expect(visible.width).toBe(originalWidth);
+    act(() => {
+      width = 706;
+      resize();
+    });
+    await waitFor(() => expect(visible.width).toBe(1412));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(rotating.width).toBe(0);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps an explicitly predicted large turn readable until a full raster replaces its bounded preview', async () => {
+    const first = makePage(),
+      second = makePage();
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    getDocument.mockReturnValue({
+      promise: Promise.resolve({
+        numPages: 2,
+        getPage: async (n: number) => (n === 1 ? first : second),
+      }),
+      destroy: vi.fn(async () => undefined),
+    });
+    width = 1500;
+    const props = { blob: makeBlob().blob, onPageCount: vi.fn(), prepareAdjacent: true };
+    const view = render(<PdfPage {...props} pageNumber={1} preparePage={2} />);
+    await waitFor(() => expect(second.cleanup).toHaveBeenCalledOnce());
+    const preview = second.render.mock.calls[0]![0].canvas;
+    const pixels = preview.width * preview.height;
+    expect(pixels).toBeGreaterThan(3500000);
+    expect(pixels).toBeLessThanOrEqual(4000000);
+    const finishing = deferred<void>();
+    second.render.mockReturnValueOnce({ promise: finishing.promise, cancel: vi.fn() });
+    view.rerender(<PdfPage {...props} pageNumber={2} />);
+    const visible = view.container.querySelector('canvas')!;
+    expect(drawImage).toHaveBeenCalledWith(preview, 0, 0);
+    expect(visible.width * visible.height).toBe(pixels);
+    expect(preview.width).toBe(0);
+    await waitFor(() => expect(second.render).toHaveBeenCalledTimes(2));
+    const full = second.render.mock.calls[1]![0].canvas;
+    expect(full).not.toBe(visible);
+    expect(full.width * full.height).toBeGreaterThan(4000000);
+    expect(visible.width * visible.height).toBe(pixels);
+    await act(async () => finishing.resolve());
+    expect(drawImage).toHaveBeenCalledWith(full, 0, 0);
+    expect(visible.width * visible.height).toBeGreaterThan(4000000);
+    expect(full.width).toBe(0);
   });
 
   it('keeps oversized and failed speculative pages available through normal navigation', async () => {

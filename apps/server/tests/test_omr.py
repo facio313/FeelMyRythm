@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import os
 import subprocess
 import time
@@ -12,8 +13,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.models import OmrDraftJob, ScoreAccompaniment
 from app.omr import (
     AudiverisProcessor,
+    OmrDraftManager,
     OmrDraftResult,
     OmrProcessingError,
     _measure_layouts,
@@ -221,6 +224,78 @@ def test_leaders_resume_one_active_job_and_can_retry_after_a_timeout(
     finished = _wait_for_job(client, retry["id"], ensemble["owner"]["accessToken"])
     assert finished["status"] == "succeeded"
     assert client.get(f"{path}/latest", headers=leader).json() == finished
+
+
+def test_periodic_scan_recovers_a_committed_job_even_if_the_submitter_never_enqueued_it(
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert client.portal is not None
+    score = _upload_pdf(client, ensemble)
+    owner = ensemble["owner"]["accessToken"]
+    manager = client.app.state.omr_drafts
+    manager.processor = FakeOmrProcessor()
+    monkeypatch.setattr(manager, "submit", lambda _job_id: None)
+    response = client.post(
+        f"/api/scores/{score['id']}/omr-drafts",
+        headers=auth(owner),
+        json={"expectedMeasureMapRevision": 0},
+    )
+    assert response.status_code == 202 and response.json()["status"] == "pending"
+    client.portal.call(manager._scan_jobs)
+    assert _wait_for_job(client, response.json()["id"], owner)["status"] == "succeeded"
+    assert response.json()["id"] not in manager._discover_jobs()
+
+
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_late_worker_cannot_overwrite_the_successor_attempt_or_its_archive(
+    client: TestClient, ensemble: dict[str, Any], late_failure: bool
+) -> None:
+    assert client.portal is not None
+    score = _upload_pdf(client, ensemble)
+    owner = ensemble["owner"]["accessToken"]
+    release, started = Event(), Event()
+    manager = client.app.state.omr_drafts
+
+    class DelayedProcessor:
+        def process(self, source: Path, output_dir: Path) -> OmrDraftResult:
+            started.set()
+            assert release.wait(10)
+            if late_failure:
+                raise OmrProcessingError("late failure")
+            return OmrDraftResult([], ["old"], b"old", b"old archive")
+
+    class SuccessorProcessor:
+        def process(self, source: Path, output_dir: Path) -> OmrDraftResult:
+            return OmrDraftResult([], ["new"], b"new", b"new archive")
+
+    manager.processor = DelayedProcessor()
+    successor = OmrDraftManager(manager.database, manager.storage, manager.settings, SuccessorProcessor())
+    try:
+        response = client.post(
+            f"/api/scores/{score['id']}/omr-drafts",
+            headers=auth(owner),
+            json={"expectedMeasureMapRevision": 0},
+        )
+        assert response.status_code == 202 and started.wait(2)
+        job_id = response.json()["id"]
+        assert job_id not in successor._discover_jobs()
+        with manager.database.session_factory() as db:
+            job = db.get(OmrDraftJob, job_id)
+            assert job and job.status == "running"
+            job.updated_at -= manager._claim_duration()
+            db.commit()
+        assert job_id in successor._discover_jobs()
+        successor._process_job(job_id)
+        assert _wait_for_job(client, job_id, owner)["warnings"] == ["new"]
+    finally:
+        release.set()
+    client.portal.call(manager.queue.join)
+    with manager.database.session_factory() as db:
+        candidate = db.get(ScoreAccompaniment, score["id"])
+        job = db.get(OmrDraftJob, job_id)
+        assert job and job.status == "succeeded" and job.warnings == ["new"] and job.error is None
+        assert candidate and candidate.draft_xml and gzip.decompress(candidate.draft_xml) == b"new"
+        assert job.additional_movement_files == b"new archive"
 
 
 def test_recognized_notes_remain_private_until_approved_and_survive_another_draft(

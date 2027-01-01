@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
+
+from app import annotation_sync
 
 from .conftest import auth
 
@@ -214,7 +218,118 @@ def test_annotation_socket_rejects_invalid_first_frame_and_nonmember(
         )
         error = outsider.receive_json()
         assert error["type"] == "ERROR"
-        assert error["payload"]["code"] == "UNAUTHORIZED"
+        assert error["payload"]["code"] == "FORBIDDEN"
+        assert outsider.receive()["code"] == 4403
+
+    with client.websocket_connect(path) as invalid_token:
+        invalid_token.send_json(
+            {
+                "type": "JOIN_ANNOTATIONS",
+                "payload": {"repertoireId": repertoire_id, "accessToken": "invalid-token"},
+            }
+        )
+        assert invalid_token.receive_json()["payload"]["code"] == "UNAUTHORIZED"
+        assert invalid_token.receive()["code"] == 4401
+
+
+def test_failed_annotation_delivery_closes_peer_and_recovers_on_rejoin(
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repertoire_id = ensemble["repertoire"]["id"]
+    path = f"/ws/repertoires/{repertoire_id}/annotations"
+    score_id = _uploaded_score(client, ensemble)["id"]
+    hub = client.app.state.annotation_sync
+    send = hub.send
+
+    async def disconnect_event(ws, message, payload, request_id=None):
+        if message == "ANNOTATION_EVENT":
+            raise TimeoutError("lost event")
+        await send(ws, message, payload, request_id)
+
+    monkeypatch.setattr(hub, "send", disconnect_event)
+    with client.websocket_connect(path) as peer:
+        _join_annotations(peer, repertoire_id, ensemble["member"]["accessToken"])
+        response = client.post(
+            f"/api/scores/{score_id}/annotations",
+            headers=auth(ensemble["leader"]["accessToken"]),
+            json={"scope": "project", "data": _text_annotation("retry")},
+        )
+        assert response.status_code == 201
+        assert peer.receive()["code"] == 1011
+    with client.websocket_connect(path) as rejoined:
+        recovered = _join_annotations(rejoined, repertoire_id, ensemble["member"]["accessToken"])
+        assert [row["id"] for row in recovered] == [response.json()["id"]]
+
+
+def test_timed_out_event_recovers_modifications_and_withdrawals_on_the_next_snapshot(
+    client: TestClient, ensemble: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = ensemble["repertoire"]["id"]
+    score = _uploaded_score(client, ensemble)["id"]
+    author = auth(ensemble["leader"]["accessToken"])
+    member = ensemble["member"]["accessToken"]
+    path = f"/ws/repertoires/{rid}/annotations"
+
+    def add(label: str) -> dict[str, Any]:
+        result = client.post(
+            f"/api/scores/{score}/annotations",
+            headers=author,
+            json={"scope": "project", "data": _text_annotation(label)},
+        )
+        assert result.status_code == 201
+        row: dict[str, Any] = result.json()
+        return row
+
+    def replace(row: dict[str, Any], label: str, scope: str = "project") -> None:
+        result = client.put(
+            f"/api/annotations/{row['id']}",
+            headers=author,
+            json={"expectedRevision": row["revision"], "data": _text_annotation(label), "scope": scope},
+        )
+        assert result.status_code == 200
+
+    changed = add("before")
+    hidden = add("withdraw")
+    deleted = add("remove")
+    original = WebSocket.send_json
+    timed_out = False
+
+    async def delay_once(socket: WebSocket, data: Any, mode: str = "text") -> None:
+        nonlocal timed_out
+        if not timed_out and data["type"] == "ANNOTATION_EVENT":
+            # Keep the transport open. The hub's own deadline must cancel this send and close it.
+            timed_out = True
+            await asyncio.Event().wait()
+        await original(socket, data, mode)
+
+    monkeypatch.setattr(annotation_sync, "SEND_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(WebSocket, "send_json", delay_once)
+    with client.websocket_connect(path) as first:
+        assert len(_join_annotations(first, rid, member)) == 3
+        added = add("missed")
+        assert first.receive()["code"] == 1011
+    assert timed_out
+    replace(changed, "current")
+    replace(hidden, "private text", "private")
+    assert (
+        client.delete(
+            f"/api/annotations/{deleted['id']}",
+            headers=author,
+            params={"expectedRevision": deleted["revision"]},
+        ).status_code
+        == 204
+    )
+    with client.websocket_connect(path) as second:
+        rows = _join_annotations(second, rid, member)
+        assert {row["id"]: (row["revision"], row["data"]["payload"]["text"]) for row in rows} == {
+            added["id"]: (1, "missed"),
+            changed["id"]: (2, "current"),
+        }
+        replace(added, "live again")
+        event = second.receive_json()
+        assert event["type"] == "ANNOTATION_EVENT"
+        assert event["payload"]["annotationId"] == added["id"]
+        assert event["payload"]["annotation"]["data"]["payload"]["text"] == "live again"
 
 
 def _drain_events(ws: WebSocketTestSession) -> list[dict[str, Any]]:

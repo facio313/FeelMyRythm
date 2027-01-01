@@ -1,16 +1,122 @@
 import {
   createScoreMeasureClock,
+  expandTimeline,
+  seekPoint,
+  type PracticeLoop,
   type PerformanceTimeline,
   type TempoMap,
 } from '@feelmyrythm/core';
 import type { TimelineTone } from '@feelmyrythm/audio';
-import type { MusicXmlAccompaniment } from './musicxml-accompaniment';
+import type { MusicXmlAccompaniment, MusicXmlNote, MusicXmlPart } from './musicxml-accompaniment';
 
 export interface ScoreAccompaniment {
   parts: MusicXmlAccompaniment['parts'];
   measureNumberOffset: number;
   withBeatClicks?: boolean;
   concertAHz?: number;
+}
+
+/** Use the same score range and seek point as the audio transport. */
+export function playbackIssue(
+  map: TempoMap | undefined,
+  parts: ScoreAccompaniment['parts'],
+  offset: number,
+  startMeasure = 1,
+  loop?: PracticeLoop,
+  withBeatClicks = true,
+): string | undefined {
+  if (!map || !parts.length) return;
+  try {
+    const timeline = loop ? expandTimeline(map, { practiceLoop: loop }) : expandTimeline(map);
+    const from = loop ? 0 : seekPoint(timeline, startMeasure, 1);
+    const tones = buildAccompanimentTones(
+      map,
+      timeline,
+      { parts, measureNumberOffset: offset },
+      from,
+    );
+    if (!withBeatClicks && !tones.length)
+      return '이 구간에서는 선택한 반주가 들리지 않습니다. 다른 마디나 파트를 고르거나 메트로놈 클릭을 켜세요.';
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function tieKey(note: MusicXmlNote) {
+  return JSON.stringify([
+    note.voice,
+    note.staff,
+    note.midi,
+    Boolean(note.percussion),
+    Boolean(note.octaveDouble),
+  ]);
+}
+
+export interface PartEntry {
+  first?: { measure: number; notes: MusicXmlNote[] };
+  silentTie?: true;
+  restartMeasure?: number;
+}
+
+// Review follows the written score, independently of any selected loop. A tie starting
+// at zero velocity stays silent, but seeking to a later bar can rearticulate its end.
+export function partEntries(parts: MusicXmlPart[], map?: TempoMap, offset = 0) {
+  let clock: ReturnType<typeof createScoreMeasureClock> | undefined;
+  // As in expandTimeline, a written expression supersedes any section-end policy.
+  const pauses = new Set(map?.sections.filter((s) => s.breath).map((s) => s.endMeasure));
+  for (const expression of map?.measureExpressions ?? []) {
+    if (expression.breath) pauses.add(expression.measure);
+    else pauses.delete(expression.measure);
+  }
+  function entry(part: MusicXmlPart): PartEntry {
+    const result: PartEntry = {};
+    const held = new Map<string, { measure: number; end: number }>();
+    for (const [index, bar] of part.measures.entries()) {
+      const measure = index + 1;
+      for (const note of bar.notes) {
+        if (result.first && note.onsetQuarters - result.first.notes[0]!.onsetQuarters >= 1e-7)
+          return result;
+        const key = note.tieStart || held.size ? tieKey(note) : undefined;
+        const previous = key && note.tieStop ? held.get(key) : undefined;
+        let continuation = false;
+        if (
+          previous &&
+          (previous.measure === measure ||
+            (previous.measure === measure - 1 && !pauses.has(previous.measure + offset)))
+        ) {
+          let position = note.onsetQuarters;
+          if (previous.measure < measure) {
+            const number = previous.measure + offset;
+            const prior = part.measures[index - 1]!;
+            if (map && number > 0 && number <= map.totalMeasures) {
+              clock ??= createScoreMeasureClock(map);
+              position += clock(number).lengthQuarters;
+            } else {
+              position += prior.notation?.meterQuarters ?? prior.durationQuarters;
+            }
+          }
+          continuation = Math.abs(previous.end - position) < 1e-7;
+        }
+        if (note.velocity !== 0) {
+          if (continuation) {
+            result.silentTie = true;
+            if (previous?.measure !== measure) result.restartMeasure ??= measure;
+          } else {
+            result.first ??= { measure, notes: [] };
+            result.first.notes.push(note);
+          }
+        }
+        if (key) {
+          if (note.tieStart)
+            held.set(key, { measure, end: note.onsetQuarters + note.durationQuarters });
+          else held.delete(key);
+        }
+      }
+      if (result.first) return result;
+    }
+    return result;
+  }
+  return new Map(parts.map((part) => [part.id, entry(part)]));
 }
 
 interface SoundingNote {
@@ -64,13 +170,7 @@ export function buildAccompanimentTones(
           entry.startTimeSec + clock.secondsAt(Math.min(clock.lengthQuarters, note.onsetQuarters));
         const end =
           entry.startTimeSec + clock.secondsAt(Math.min(clock.lengthQuarters, endQuarter));
-        const key = JSON.stringify([
-          note.voice,
-          note.staff,
-          note.midi,
-          Boolean(note.percussion),
-          Boolean(note.octaveDouble),
-        ]);
+        const key = tieKey(note);
         const tied = note.tieStop ? ties.get(key) : undefined;
         let tone: SoundingNote;
         if (tied && Math.abs(tied.timeSec + tied.durationSec - start) < 1e-7) {

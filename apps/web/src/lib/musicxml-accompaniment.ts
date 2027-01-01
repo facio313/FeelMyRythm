@@ -1,11 +1,12 @@
 import {
   alignPartwiseMeasures,
+  reportTimewiseGaps,
   maxMusicXmlParts,
   maxMusicXmlMeasureSlots,
 } from './musicxml-measure-alignment';
 import { children, childText, firstChild, parseScoreDocument } from './musicxml-elements';
 import { readReviewMeter, type MeasureNotation } from './omr-notation';
-import { drumKey, omitChangingDrums, readDrumKit, type DrumKit } from './musicxml-percussion';
+import { applyDrumChange, drumKey, readDrumKit, type DrumKit } from './musicxml-percussion';
 
 export interface MusicXmlNote {
   /** Sounding MIDI pitch after transposition, or a zero-based GM drum key. */
@@ -51,6 +52,7 @@ interface PartState {
   divisions: number | undefined;
   transpositions: Map<string, { offset: number; doubling: number }>;
   kit: DrumKit;
+  measureIndex: number;
   reviewMeter?: number | undefined;
   multiRestRemaining?: number;
   hasUnmappedPercussion?: true;
@@ -61,14 +63,18 @@ function numeric(text: string | undefined): number {
   return text && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN;
 }
 
-interface TransposeChange {
+export interface TransposeChange {
   onset: number;
   staff: string;
   offset: number;
   doubling: number;
 }
 
-function collectTranspositions(attributes: Element, onset: number, changes: TransposeChange[]) {
+export function collectTranspositions(
+  attributes: Element,
+  onset: number,
+  changes: TransposeChange[],
+) {
   for (const transpose of children(attributes, 'transpose')) {
     const offset =
       numeric(childText(transpose, 'chromatic')) +
@@ -84,6 +90,7 @@ function writtenSoundOf(
   note: Element,
   state: PartState,
   warnings: Set<string>,
+  hitKeys: Map<Element, number | undefined>,
 ): Pick<MusicXmlNote, 'midi' | 'percussion'> | undefined {
   if (firstChild(note, 'rest')) return undefined;
   if (firstChild(note, 'cue')) {
@@ -91,7 +98,7 @@ function writtenSoundOf(
     return undefined;
   }
   if (firstChild(note, 'unpitched')) {
-    const key = drumKey(note, state.kit);
+    const key = hitKeys.has(note) ? hitKeys.get(note) : drumKey(note, state.kit);
     if (key !== undefined) return { midi: key, percussion: true };
     state.hasUnmappedPercussion = true;
     warnings.add('악기와 지원 MIDI 음색을 연결할 수 없는 타악기 타격은 생략합니다.');
@@ -219,6 +226,22 @@ interface ParseBudget {
   noteCount: number;
 }
 
+export function readTranspositions(
+  changes: TransposeChange[],
+  current: PartState['transpositions'],
+) {
+  changes.sort((a, b) => a.onset - b.onset);
+  let next = 0;
+  return (onset: number, staff: string) => {
+    while (next < changes.length && changes[next]!.onset <= onset + epsilon) {
+      const change = changes[next++]!;
+      if (!change.staff) current.clear();
+      current.set(change.staff, change);
+    }
+    return current.get(staff) ?? current.get('');
+  };
+}
+
 function soundingNotes(
   written: MusicXmlNote[],
   changes: TransposeChange[],
@@ -226,25 +249,14 @@ function soundingNotes(
   budget: ParseBudget,
   warnings: Set<string>,
 ): MusicXmlNote[] {
-  changes.sort((a, b) => a.onset - b.onset);
-  let next = 0;
-  function advanceTo(onset: number) {
-    while (next < changes.length && changes[next]!.onset <= onset + epsilon) {
-      const change = changes[next++]!;
-      // An unnumbered directive replaces the transposition of every staff.
-      if (!change.staff) state.transpositions.clear();
-      state.transpositions.set(change.staff, change);
-    }
-  }
-
+  const advanceTo = readTranspositions(changes, state.transpositions);
   const result: MusicXmlNote[] = [];
   for (const note of written) {
-    advanceTo(note.onsetQuarters);
+    const change = advanceTo(note.onsetQuarters, note.staff);
     if (note.percussion) {
       result.push(note);
       continue;
     }
-    const change = state.transpositions.get(note.staff) ?? state.transpositions.get('');
     const midi = note.midi + (change?.offset ?? 0);
     for (const octave of change?.doubling ? [0, change.doubling] : [0]) {
       const sounding = midi + octave;
@@ -253,7 +265,9 @@ function soundingNotes(
         continue;
       }
       if (octave && ++budget.noteCount > maxNotes)
-        throw new Error('반주로 읽을 수 있는 전체 음표 수를 초과했습니다.');
+        throw new Error(
+          '반주로 읽을 수 있는 전체 음표 수를 초과했습니다. 100,000개 이하로 파트를 나눠 주세요.',
+        );
       if (octave) result.push({ ...note, midi: sounding, octaveDouble: true });
       else {
         note.midi = sounding;
@@ -262,7 +276,7 @@ function soundingNotes(
     }
   }
   // Changes during a final rest or at the barline also apply in the next measure.
-  advanceTo(Infinity);
+  advanceTo(Infinity, '');
   return result;
 }
 
@@ -276,8 +290,11 @@ function parseMeasure(
   implicit: boolean,
   alignmentGap = false,
 ): MusicXmlMeasure {
+  state.measureIndex++;
   if (++budget.measureCount > maxMusicXmlMeasureSlots)
-    throw new Error('반주로 읽을 수 있는 전체 마디 수를 초과했습니다.');
+    throw new Error(
+      '반주로 읽을 수 있는 전체 마디 수를 초과했습니다. 파트 마디 합계가 32,000개를 넘습니다. 파트를 나눠 주세요.',
+    );
   const notes: MusicXmlNote[] = [];
   let multipleRest = (state.multiRestRemaining ?? 0) > 0;
   if (multipleRest) state.multiRestRemaining = (state.multiRestRemaining ?? 1) - 1;
@@ -291,7 +308,38 @@ function parseMeasure(
   let hasRest = false;
   let hasFullRest = false;
   let meterUncertain = implicit;
-  omitChangingDrums(measure, state.kit);
+  // Resolve changes on the shared MusicXML time axis, including voices written after a backup.
+  const hitKeys = new Map<Element, number | undefined>();
+  if (state.kit.size && measure.getElementsByTagNameNS('*', 'midi-instrument').length) {
+    const cursor = { divisions: state.divisions };
+    const events: Array<{ event: Element; at: number; uncertain: boolean }> = [];
+    scanMeasureRhythm(measure, cursor, (event, onset) => {
+      if (event.localName === 'note') {
+        if (firstChild(event, 'unpitched')) events.push({ event, at: onset, uncertain: false });
+        return;
+      }
+      if (event.localName !== 'sound' && event.localName !== 'direction') return;
+      const offset = firstChild(event, 'offset');
+      for (const sound of event.localName === 'sound' ? [event] : children(event, 'sound')) {
+        if (!firstChild(sound, 'midi-instrument')) continue;
+        const node =
+          firstChild(sound, 'offset') ??
+          (offset?.getAttribute('sound') === 'yes' ? offset : undefined);
+        const units = node ? numeric(node.textContent?.trim()) : 0;
+        const at = units === 0 ? onset : onset + units / (cursor.divisions ?? NaN);
+        const uncertain = !Number.isFinite(at) || at < 0 || at > maxMeasureQuarters;
+        events.push({ event: sound, at: uncertain ? onset : at, uncertain });
+      }
+    });
+    events.sort(
+      (a, b) =>
+        a.at - b.at || Number(a.event.localName === 'note') - Number(b.event.localName === 'note'),
+    );
+    for (const { event, at, uncertain } of events) {
+      if (event.localName === 'note') hitKeys.set(event, drumKey(event, state.kit));
+      else applyDrumChange(event, state.kit, state.measureIndex, at, warnings, uncertain);
+    }
+  }
   const changes: DynamicChange[] = [];
   const transpositions: TransposeChange[] = [];
   const furthest = scanMeasureRhythm(measure, state, (event, onset, duration) => {
@@ -317,7 +365,9 @@ function parseMeasure(
       return;
     }
     if (++budget.noteCount > maxNotes)
-      throw new Error('반주로 읽을 수 있는 전체 음표 수를 초과했습니다.');
+      throw new Error(
+        '반주로 읽을 수 있는 전체 음표 수를 초과했습니다. 100,000개 이하로 파트를 나눠 주세요.',
+      );
     if (reviewNotation) {
       const rest = firstChild(event, 'rest');
       if (!rest) hasNote = true;
@@ -330,7 +380,7 @@ function parseMeasure(
     }
     const voice = childText(event, 'voice') ?? '1';
     const staff = childText(event, 'staff') ?? '1';
-    const sound = writtenSoundOf(event, state, warnings);
+    const sound = writtenSoundOf(event, state, warnings, hitKeys);
     if (!sound) return;
     let tieStart = false;
     let tieStop = false;
@@ -411,11 +461,15 @@ function partId(element: Element): string {
 
 export function parseAccompanimentDocument(xml: string): Element {
   if (xml.length > maxXmlCharacters)
-    throw new Error('MusicXML 반주 분석 크기 제한을 초과했습니다.');
+    throw new Error(
+      `MusicXML 반주 분석 크기 제한을 초과했습니다. 현재 ${xml.length.toLocaleString()}자입니다. 8,388,608자 이하로 파트를 나눠 주세요.`,
+    );
   let tokens = 0;
   for (let at = xml.indexOf('<'); at !== -1; at = xml.indexOf('<', at + 1)) {
     if (++tokens > maxMarkupTokens)
-      throw new Error('MusicXML 반주 분석 복잡도 제한을 초과했습니다.');
+      throw new Error(
+        'MusicXML 반주 분석 복잡도 제한을 초과했습니다. 태그가 400,000개를 넘습니다. 파트를 나눠 주세요.',
+      );
   }
   return parseScoreDocument(xml);
 }
@@ -438,12 +492,15 @@ export function parseMusicXmlAccompaniment(
   function addPart(id: string, name: string, declaration?: Element) {
     if (parts.has(id)) throw new Error('MusicXML 파트 식별자가 중복되었습니다.');
     if (parts.size >= maxMusicXmlParts)
-      throw new Error('반주로 읽을 수 있는 파트 수를 초과했습니다.');
+      throw new Error(
+        '반주로 읽을 수 있는 파트 수를 초과했습니다. 64개 이하로 파트를 나눠 주세요.',
+      );
     parts.set(id, { id, name, measures: [] });
     states.set(id, {
       divisions: undefined,
       transpositions: new Map(),
       kit: readDrumKit(declaration),
+      measureIndex: 0,
     });
   }
   if (list) {
@@ -454,6 +511,7 @@ export function parseMusicXmlAccompaniment(
   }
   if (root.localName === 'score-timewise') {
     if (!parts.size) throw new Error('마디별 MusicXML에 파트 목록이 필요합니다.');
+    reportTimewiseGaps(root, (message) => warnings.add(message));
     for (const measure of children(root, 'measure')) {
       const atMeasure = new Map<string, Element>();
       for (const content of children(measure, 'part')) {
@@ -464,7 +522,6 @@ export function parseMusicXmlAccompaniment(
       }
       for (const part of parts.values()) {
         const content = atMeasure.get(part.id);
-        if (!content) warnings.add('일부 마디에 없는 파트는 해당 마디에서 쉽니다.');
         part.measures.push(
           parseMeasure(
             content,

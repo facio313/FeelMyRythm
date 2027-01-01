@@ -28,6 +28,21 @@ interface SparseObservation {
 declare global {
   interface Window {
     sparseScoreObservation: SparseObservation;
+    restClock?: BaseAudioContext;
+    restFrames: Array<{
+      ms: number;
+      elapsed: number;
+      audio: number | null;
+      measure: number;
+      beatStatus: string | null;
+      x1: number | null;
+      x2: number | null;
+      y1: number | null;
+      y2: number | null;
+      stroke: string;
+      inside: boolean;
+    }>;
+    restFrameId: number;
   }
 }
 
@@ -112,7 +127,15 @@ test('keeps a missing first-part bar silent while engraving and playing the othe
 
 test('seeks each silent bar inside a printed multiple rest and enters the following note', async ({
   page,
-}) => {
+}, testInfo) => {
+  await page.addInitScript(() => {
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Observe the same clock used by the scheduled clicks.
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...args: Parameters<typeof start>) {
+      window.restClock = this.context;
+      start.apply(this, args);
+    };
+  });
   const rest = '<note><rest measure="yes"/><duration>2</duration><voice>1</voice></note>';
   const restAttributes = attributes.replace(
     '</attributes>',
@@ -154,20 +177,106 @@ test('seeks each silent bar inside a printed multiple rest and enters the follow
   }
   await page.getByText('반주 파트 · 클릭만', { exact: true }).click();
   await page.getByRole('checkbox', { name: 'Viola', exact: true }).check();
-  await page.getByRole('button', { name: '이 마디부터 재생' }).click();
-  await expect(overlay.locator('[data-score-measure="3"].measure-region--current')).toBeVisible();
-  // A horizontal SVG line has zero height even when its stroke is painted.
-  await expect
-    .poll(() =>
-      overlay.evaluate((surface) => {
-        const line = surface.querySelector<SVGLineElement>('.score-beat-guide');
-        return Boolean(
-          line &&
-          line.x2.baseVal.value > line.x1.baseVal.value &&
-          getComputedStyle(line).stroke !== 'none',
-        );
-      }),
-    )
-    .toBe(true);
-  await expect(overlay.locator('[data-score-measure="4"].measure-region--current')).toBeVisible();
+  await overlay.evaluate((surface) => {
+    window.restFrames = [];
+    let last: number | undefined;
+    const observe = (ms: number) => {
+      const current = surface.querySelector<SVGRectElement>('.measure-region--current');
+      const box = current?.getBBox();
+      const line = surface.querySelector<SVGLineElement>('.score-beat-guide');
+      const x1 = line?.x1.baseVal.value ?? null,
+        x2 = line?.x2.baseVal.value ?? null,
+        y1 = line?.y1.baseVal.value ?? null,
+        y2 = line?.y2.baseVal.value ?? null;
+      const inside = Boolean(
+        box &&
+        x1 !== null &&
+        x2 !== null &&
+        y1 !== null &&
+        y2 !== null &&
+        x1 >= box.x - 0.0001 &&
+        x2 <= box.x + box.width + 0.0001 &&
+        y1 >= box.y - 0.0001 &&
+        y2 <= box.y + box.height + 0.0001,
+      );
+      window.restFrames.push({
+        ms,
+        elapsed: last === undefined ? 0 : ms - last,
+        audio: window.restClock?.currentTime ?? null,
+        measure: Number(current?.dataset.scoreMeasure ?? 0),
+        beatStatus:
+          document
+            .querySelector('.score-playback[data-playing] .score-playback__status')
+            ?.lastElementChild?.textContent?.trim() ?? null,
+        x1,
+        x2,
+        y1,
+        y2,
+        stroke: line ? getComputedStyle(line).stroke : 'none',
+        inside,
+      });
+      last = ms;
+      window.restFrameId = requestAnimationFrame(observe);
+    };
+    window.restFrameId = requestAnimationFrame(observe);
+  });
+  try {
+    await page.getByRole('button', { name: '이 마디부터 재생' }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.restFrames.some(
+            (frame) =>
+              frame.measure === 4 &&
+              frame.audio !== null &&
+              frame.inside &&
+              frame.stroke !== 'none',
+          ),
+        ),
+      )
+      .toBe(true);
+    const frames = await page.evaluate(() => window.restFrames);
+    const fourth = frames.findIndex(
+      (frame) =>
+        frame.measure === 4 && frame.audio !== null && frame.inside && frame.stroke !== 'none',
+    );
+    const entrance = frames[fourth]!;
+    expect(entrance.x1, 'The first sounding note must have a vertical cursor').toBe(entrance.x2);
+    expect(entrance.y2).toBeGreaterThan(entrance.y1!);
+    // Bar 3 is selected throughout the lead-in. Only a performed beat proves
+    // the sampler actually saw the rest, even if its cursor was missing.
+    const observedThird = frames
+      .slice(0, fourth)
+      .filter(
+        (frame) =>
+          frame.measure === 3 &&
+          frame.audio !== null &&
+          /^\d+\s*\/\s*\d+박/.test(frame.beatStatus ?? ''),
+      );
+    expect(
+      observedThird.length,
+      'No performed beat in bar 3 was sampled. Inspect audio and frame gaps in the attachment',
+    ).toBeGreaterThan(0);
+    const restFrames = observedThird.filter((frame) => frame.inside && frame.stroke !== 'none');
+    expect(
+      restFrames.some(
+        (frame) =>
+          frame.x1 !== null && frame.x2 !== null && frame.x2 > frame.x1 && frame.y1 === frame.y2,
+      ),
+      'The painted horizontal cursor must coincide with bar 3 before the bar 4 entrance',
+    ).toBe(true);
+  } finally {
+    if (!page.isClosed()) {
+      const trajectory = await page.evaluate(() => {
+        cancelAnimationFrame(window.restFrameId);
+        // Preserve stationary frames too. A long rAF gap and a visible bar with
+        // no painted cursor must still be distinguishable after a failure.
+        return window.restFrames;
+      });
+      await testInfo.attach('rest-cursor-and-audio', {
+        body: JSON.stringify(trajectory),
+        contentType: 'application/json',
+      });
+    }
+  }
 });

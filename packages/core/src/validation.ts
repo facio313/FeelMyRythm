@@ -135,6 +135,17 @@ function validateTempoMapStructure(input: unknown): TempoMapValidationIssue[] {
     return issues;
   }
 
+  for (const [key, limit] of [
+    ['sections', 100000],
+    ['measureExpressions', 100000],
+    ['jumps', 1024],
+  ] as const) {
+    const value = input[key];
+    if (Array.isArray(value) && value.length > limit)
+      addIssue(issues, 'range', key, '항목 수가 ' + limit + '개를 넘습니다.');
+  }
+  if (issues.length) return issues;
+
   requireString(input, 'id', 'id', issues);
   requireString(input, 'repertoireItemId', 'repertoireItemId', issues);
   requireNumber(input, 'revision', 'revision', issues);
@@ -566,11 +577,15 @@ function validateRepeat(
   if (repeat.endMeasure < repeat.startMeasure) {
     addIssue(issues, 'jump', `${path}.endMeasure`, 'must not precede startMeasure');
   }
-  if (!isPositiveInteger(repeat.times)) {
-    addIssue(issues, 'integer', `${path}.times`, 'must be a positive integer');
+  if (!isPositiveInteger(repeat.times) || repeat.times > 1000) {
+    addIssue(issues, 'integer', `${path}.times`, '반복 횟수는 1~1000 사이 정수여야 합니다.');
   }
 
   const endings = repeat.endings ?? [];
+  if (endings.length > 1000) {
+    addIssue(issues, 'range', path + '.endings', '괄호 지시를 1000개까지 지원합니다.');
+    return;
+  }
   endings.forEach((ending, endingIndex) => {
     const endingPath = `${path}.endings[${endingIndex}]`;
     const [start, end] = ending.measures;
@@ -636,6 +651,10 @@ function validateTempoMapSemantics(map: TempoMap): TempoMapValidationResult {
   if (!Number.isInteger(map.revision) || map.revision < 0) {
     addIssue(issues, 'integer', 'revision', 'must be a non-negative integer');
   }
+  if (map.totalMeasures > 100000) {
+    addIssue(issues, 'range', 'totalMeasures', '마디 수가 100000을 넘습니다.');
+    return { valid: false, issues };
+  }
   if (!isPositiveInteger(map.totalMeasures)) {
     addIssue(issues, 'integer', 'totalMeasures', 'must be a positive integer');
   }
@@ -690,12 +709,25 @@ function validateTempoMapSemantics(map: TempoMap): TempoMapValidationResult {
   const repeats: { directive: RepeatDirective; index: number }[] = [];
   let codaCount = 0;
   let requiresCoda = false;
+  const navigationMeasures = new Set<number>();
   map.jumps.forEach((jump, index) => {
     const path = `jumps[${index}]`;
     if (jump.type === 'repeat') {
       validateRepeat(jump, index, map.totalMeasures, issues);
       repeats.push({ directive: jump, index });
       return;
+    }
+    if (jump.type === 'dc' || jump.type === 'ds') {
+      if (navigationMeasures.has(jump.atMeasure))
+        addIssue(
+          issues,
+          'ambiguous',
+          path + '.atMeasure',
+          '같은 마디에 이동 지시를 두 개 이상 둘 수 없습니다.',
+        );
+      navigationMeasures.add(jump.atMeasure);
+      if (jump.alFine !== undefined && jump.alCoda)
+        addIssue(issues, 'ambiguous', path + '.alFine', 'Fine과 Coda 중 하나만 선택하세요.');
     }
     if (jump.type === 'dc') {
       if (!isMeasure(jump.atMeasure, map.totalMeasures)) {
@@ -780,4 +812,37 @@ export function validateTempoMap(input: unknown): TempoMapValidationResult {
 export function assertValidTempoMap(map: unknown): asserts map is TempoMap {
   const result = validateTempoMap(map);
   if (!result.valid) throw new TempoMapValidationError(result.issues);
+}
+
+/** Writing is stricter than playback so historical or externally supplied
+ * scores can still be inspected and repaired without silently clamping them. */
+export function validateEditableTempoMap(input: unknown): TempoMapValidationResult {
+  const result = validateTempoMap(input);
+  if (!result.valid) return result;
+  const issues: TempoMapValidationIssue[] = [];
+  const map = input as TempoMap;
+  function tempo(value: number | undefined, path: string) {
+    if (value !== undefined && (value < 20 || value > 400))
+      addIssue(issues, 'tempo', path, '편집할 속도는 20~400 BPM 사이여야 합니다.');
+  }
+  map.sections.forEach((section, index) => {
+    const path = 'sections[' + index + ']';
+    tempo(section.bpm, path + '.bpm');
+    tempo(section.tempoChange?.targetBpm, path + '.tempoChange.targetBpm');
+    if (section.timeSignature.num > 32)
+      addIssue(
+        issues,
+        'meter',
+        path + '.timeSignature.num',
+        '박자표의 분자는 1~32까지 입력하세요.',
+      );
+  });
+  map.measureExpressions?.forEach((item, index) =>
+    tempo(item.tempoChange?.targetBpm, 'measureExpressions[' + index + '].tempoChange.targetBpm'),
+  );
+  map.jumps.forEach((jump, index) => {
+    if (jump.type === 'repeat' && jump.times > 8)
+      addIssue(issues, 'range', 'jumps[' + index + '].times', '반복 횟수는 1~8까지 입력하세요.');
+  });
+  return { valid: !issues.length, issues };
 }

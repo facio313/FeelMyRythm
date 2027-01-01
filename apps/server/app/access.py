@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .models import (
@@ -73,17 +73,24 @@ def require_score(
 
 
 def require_log(
-    db: Session, user: User, log_id: str, minimum_role: str = "member"
+    db: Session, user: User, log_id: str, minimum_role: str = "member", *, lock: bool = False
 ) -> tuple[PracticeLog, GroupMember]:
-    log = db.get(PracticeLog, log_id)
+    if lock and db.get_bind().dialect.name == "sqlite":
+        # Acquire the write reservation before reading the version or its tasks.
+        db.execute(
+            update(PracticeLog).where(PracticeLog.id == log_id).values(updated_at=PracticeLog.updated_at)
+        )
+    log = db.get(PracticeLog, log_id, with_for_update=lock)
     if log is None:
         raise HTTPException(status_code=404, detail="practice log not found")
     _, membership = require_repertoire(db, user, log.repertoire_id, minimum_role)
     return log, membership
 
 
-def require_todo(db: Session, user: User, todo_id: str) -> tuple[Todo, GroupMember]:
-    todo = db.get(Todo, todo_id)
+def require_todo(db: Session, user: User, todo_id: str, *, lock: bool = False) -> tuple[Todo, GroupMember]:
+    if lock and db.get_bind().dialect.name == "sqlite":
+        db.execute(update(Todo).where(Todo.id == todo_id).values(updated_at=Todo.updated_at))
+    todo = db.get(Todo, todo_id, with_for_update=lock)
     if todo is None:
         raise HTTPException(status_code=404, detail="todo not found")
     _, membership = require_repertoire(db, user, todo.repertoire_id)

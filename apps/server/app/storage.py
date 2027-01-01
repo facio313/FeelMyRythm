@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import logging
 import mimetypes
 import shutil
 import uuid
@@ -73,9 +75,16 @@ class LocalObjectStorage:
         removed = 0
         threshold = before.timestamp()
         for candidate in self.temporary_root.iterdir():
-            if candidate.is_file() and candidate.stat().st_mtime <= threshold:
-                candidate.unlink(missing_ok=True)
-                removed += 1
+            try:
+                if candidate.is_file() and candidate.stat().st_mtime <= threshold:
+                    candidate.unlink(missing_ok=True)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logging.getLogger(__name__).warning(
+                    "Expired upload cleanup deferred (%s)", type(exc).__name__
+                )
         return removed
 
     def create_upload_target(self, storage_key: str, content_type: str, size_bytes: int) -> UploadTarget:
@@ -120,7 +129,35 @@ class LocalObjectStorage:
             temporary.unlink(missing_ok=True)
 
     def delete(self, storage_key: str) -> None:
-        self.resolve_key(storage_key).unlink(missing_ok=True)
+        try:
+            target = self.resolve_key(storage_key)
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            # Legacy keys may exceed the byte limit of a single path component.
+            # Confirm absence by listing its parent, without skipping real I/O errors.
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            key = Path(storage_key)
+            parent = self.resolve_key(str(key.parent))
+            try:
+                present = any(entry.name == key.name for entry in parent.iterdir())
+            except FileNotFoundError:
+                return
+            if present:
+                raise
+            return
+        # Only remove empty directories beneath an app-owned score namespace.
+        # Never unlink a sibling object or follow a directory symlink for cleanup.
+        for root in (self.root / "scores", self.root / "staging" / "scores"):
+            if not target.is_relative_to(root) or target != self.root / storage_key:
+                continue
+            parent = target.parent
+            while parent != root:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
 
     def download_to(self, storage_key: str, target: Path) -> None:
         source = self.resolve_key(storage_key)
@@ -204,8 +241,45 @@ def make_storage(settings: Settings) -> ObjectStorage:
 
 
 def safe_filename(filename: str) -> str:
-    name = Path(filename).name.strip().replace("\x00", "")
-    return name[:180] or "score"
+    name = Path(filename.replace("\\", "/")).name.strip().replace("\x00", "")
+    return name or "score"
+
+
+def score_object_suffix(filename: str, content_type: str) -> str:
+    """Never put an unbounded display name into a volume, URL, or OMR input path."""
+    extension = Path(filename).suffix.casefold()
+    if extension in {
+        ".xml",
+        ".musicxml",
+        ".mxl",
+        ".musicmxl",
+        ".pdf",
+        ".jpeg",
+        ".jpg",
+        ".gif",
+        ".png",
+        ".webp",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".heic",
+        ".heif",
+        ".avif",
+        ".svg",
+    }:
+        return extension
+    return {
+        "application/pdf": ".pdf",
+        "application/xml": ".xml",
+        "text/xml": ".xml",
+        "application/zip": ".mxl",
+        "application/vnd.recordare.musicxml": ".mxl",
+        "application/vnd.recordare.musicxml+xml": ".musicxml",
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }.get(content_type, ".bin")
 
 
 def content_type_for(filename: str, supplied: str) -> str:

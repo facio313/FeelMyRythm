@@ -1,3 +1,7 @@
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { useAsync } from '../lib/useAsync';
+import { DatabaseUpgradeBlocked } from '../lib/databaseUpgrade';
+import { Blob as NodeBlob } from 'node:buffer';
 import { deleteDB, openDB } from 'idb';
 import { expect, it, vi } from 'vitest';
 import { localDb, type LocalScore } from '../lib/localDb';
@@ -53,12 +57,129 @@ it.each([3, 4])(
       cacheOwnerId: 'musician-a',
       repertoireItemId: 'group-piece',
     });
+    const originals = [score.id, 'a-first'].map((scoreId, i) => ({
+      id: 'previous-' + i,
+      scoreId,
+      name: 'Old ' + i,
+      group: 'Group',
+      tags: ['1, 2악장'],
+      createdAt: '2026-10-0' + (i + 1),
+    }));
+    if (version === 4) {
+      // Seed both stores before upgrading. Older Firefox/Chromium stored Blobs, while
+      // WebKit private browsing used the ArrayBuffer-backed representation.
+      for (const [i, summary] of originals.entries()) {
+        await old.put('practiceVersionSummaries', summary);
+        await old.put('practiceVersions', {
+          ...summary,
+          tempoMap: createDefaultTempoMap(),
+          startMeasure: 2 + i,
+          practiceSpeedPercent: 65 + i,
+          selectedPartIds: ['P1'],
+          withCountIn: false,
+          accompaniment: {
+            name: 'duet.xml',
+            xml:
+              i === 0
+                ? new NodeBlob([new Uint8Array([3, 2, 1])], { type: 'application/xml' })
+                : { fileBytes, type: 'application/xml' },
+          },
+        });
+      }
+    }
     try {
       await expect(localDb.listPracticeVersions()).rejects.toThrow('다른 탭');
     } finally {
       old.close();
     }
-    await vi.waitFor(async () => expect(await localDb.listPracticeVersions()).toEqual([]));
+    // One retry immediately after the old tab closes must wait for the same migration.
+    await expect(localDb.listPracticeVersions()).resolves.toEqual(
+      version === 4 ? [...originals].reverse() : [],
+    );
+    if (version === 4) {
+      const put = Reflect.get(IDBObjectStore.prototype, 'put');
+      let full = false;
+      const guard = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+        this: IDBObjectStore,
+        value: unknown,
+        key?: IDBValidKey,
+      ) {
+        if (this.name === 'practiceVersions')
+          throw new DOMException('Error preparing Blob/File data', 'UnknownError');
+        if (full && this.name === 'practiceVersionSummaries')
+          throw new DOMException('Out of space', 'QuotaExceededError');
+        return put.call(this, value, key);
+      });
+      try {
+        for (const [i, summary] of originals.entries()) {
+          const edited = { name: 'Updated ' + i, tags: ['1, 2악장', 'solo'], group: summary.group };
+          await localDb.organizePracticeVersion(summary.id, edited, summary);
+          const restored = await localDb.getPracticeVersion(summary.id);
+          expect(restored).toMatchObject({
+            ...summary,
+            ...edited,
+            startMeasure: 2 + i,
+            practiceSpeedPercent: 65 + i,
+            selectedPartIds: ['P1'],
+            withCountIn: false,
+            concertAHz: 440,
+          });
+          expect(restored?.accompaniment?.xml.size).toBe(3);
+          expect(restored?.accompaniment?.xml.type).toBe('application/xml');
+          const bytes = new Uint8Array(await restored!.accompaniment!.xml.arrayBuffer());
+          expect([...bytes]).toEqual(i === 0 ? [3, 2, 1] : [1, 2, 3]);
+        }
+        expect(guard).toHaveBeenCalledTimes(2);
+        full = true;
+        const before = (await localDb.listPracticeVersions())[0]!;
+        await expect(
+          localDb.organizePracticeVersion(before.id, { ...before, name: 'Incomplete' }, before),
+        ).rejects.toMatchObject({ name: 'QuotaExceededError' });
+        expect((await localDb.listPracticeVersions())[0]).toEqual(before);
+        expect(await localDb.getPracticeVersion(before.id)).toMatchObject(before);
+      } finally {
+        guard.mockRestore();
+      }
+      const first = originals[0]!;
+      const second = originals[1]!;
+      const labels = { ...first, name: 'Updated 0', tags: ['1, 2악장', 'solo'] };
+      // Independent edits are merged in one transaction. Overlapping names
+      // return a choice, never a silent last writer.
+      await localDb.organizePracticeVersion(first.id, { ...labels, name: 'First writer' }, labels);
+      await localDb.organizePracticeVersion(first.id, { ...labels, tags: ['other'] }, labels);
+      const latest = { name: 'First writer', tags: ['other'], group: first.group };
+      expect(await localDb.getPracticeVersion(first.id)).toMatchObject(latest);
+      await expect(
+        localDb.organizePracticeVersion(first.id, { ...labels, name: 'Conflict' }, labels),
+      ).rejects.toMatchObject({
+        conflicts: ['name'],
+        latest: expect.objectContaining(latest),
+        merged: { ...latest, name: 'Conflict' },
+      });
+      const cancelled = new AbortController();
+      cancelled.abort();
+      await expect(
+        localDb.organizePracticeVersion(first.id, labels, latest, cancelled.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(await localDb.listPracticeVersions()).toEqual(
+        expect.arrayContaining([expect.objectContaining(latest)]),
+      );
+      await localDb.deletePracticeVersion(first.id);
+      expect(await localDb.getPracticeVersion(first.id)).toBeUndefined();
+      expect((await localDb.listPracticeVersions()).map((v) => v.id)).toEqual([second.id]);
+      const retained = await localDb.getPracticeVersion(second.id);
+      expect(retained).toMatchObject({
+        scoreId: second.scoreId,
+        name: 'Updated 1',
+        tags: ['1, 2악장', 'solo'],
+        startMeasure: 3,
+        practiceSpeedPercent: 66,
+      });
+      expect(retained?.accompaniment?.xml.size).toBe(3);
+      const bytes = new Uint8Array(await retained!.accompaniment!.xml.arrayBuffer());
+      expect([...bytes]).toEqual([1, 2, 3]);
+      await localDb.deletePracticeVersion(second.id);
+    }
     const [first, second] = await localDb.listScoreSummaries();
     expect(first).toEqual({
       id: 'a-first',
@@ -125,3 +246,28 @@ it.each([3, 4])(
     expect(await localDb.getPracticeVersion(snapshot.id)).toBeUndefined();
   },
 );
+
+it('automatically resumes only the blocked list that still owns the request', async () => {
+  let release!: () => void;
+  const resumed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loader = vi.fn<(value: string) => Promise<string>>();
+  loader
+    .mockRejectedValueOnce(new DatabaseUpgradeBlocked(resumed))
+    .mockRejectedValueOnce(new DatabaseUpgradeBlocked(resumed))
+    .mockImplementation((value) => Promise.resolve(value));
+  const mount = () =>
+    renderHook(({ id }) => useAsync(() => loader(id), [id]), { initialProps: { id: 'held' } });
+  const first = mount();
+  const second = mount();
+  await waitFor(() => expect(first.result.current.error).toBeInstanceOf(DatabaseUpgradeBlocked));
+  await waitFor(() => expect(second.result.current.error).toBeInstanceOf(DatabaseUpgradeBlocked));
+  second.rerender({ id: 'selected' });
+  await waitFor(() => expect(second.result.current.data).toBe('selected'));
+  await act(async () => release());
+  await waitFor(() => expect(first.result.current.data).toBe('held'));
+  expect(loader.mock.calls).toEqual([['held'], ['held'], ['selected'], ['held']]);
+  first.unmount();
+  second.unmount();
+});

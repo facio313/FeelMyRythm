@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "${PORTFOLIO_BRANCH:-}" != main ] || [ "${PORTFOLIO_AUTH_MODE:-}" != sso ]; then
+  echo 'Release archives require a synced main/sso mobile bundle' >&2
+  exit 2
+fi
 
 : "${FMR_IOS_DEVELOPMENT_TEAM:?Set FMR_IOS_DEVELOPMENT_TEAM to the Apple Developer Team ID}"
 case "$FMR_IOS_DEVELOPMENT_TEAM" in
@@ -14,6 +18,7 @@ if [ "${#FMR_IOS_DEVELOPMENT_TEAM}" -ne 10 ]; then
 fi
 
 mobile_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+node "$mobile_root/scripts/verify-web-assets.mjs" "$mobile_root/web" "$mobile_root/ios/App/App/public"
 archive_path=${FMR_IOS_ARCHIVE_PATH:-"$mobile_root/ios/App/output/FeelMyRythm.xcarchive"}
 
 set -- \

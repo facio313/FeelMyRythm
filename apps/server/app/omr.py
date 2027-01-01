@@ -21,7 +21,7 @@ from xml.etree.ElementTree import Element, tostring
 
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import DataError, IntegrityError
 
 from .accompaniment_file import ensure_accompaniment_row
@@ -32,7 +32,7 @@ from .musicxml import _extract_xml
 from .musicxml_alignment import written_measure_axis
 from .omr_geometry import read_book_regions
 from .omr_image import OmrImageError, omr_image_input
-from .storage import ObjectStorage
+from .storage import ObjectStorage, score_object_suffix
 
 MAX_ACCOMPANIMENT_BYTES = 8 * 1024 * 1024
 MAX_MUSICXML_BYTES = 64 * 1024 * 1024
@@ -118,15 +118,52 @@ def _movement_order(path: Path) -> tuple[str, int, str]:
     return str(path), 0, str(path)
 
 
-def _additional_movements(candidates: list[Path], warnings: list[str]) -> bytes | None:
+def _ordered_exports(output_dir: Path, books: list[Path], source: Path) -> list[Path]:
+    # Compare movement numbers across extensions. Only one export per book and number
+    # can contribute to either the review candidate or its additional-movements ZIP.
+    by_book: dict[str, dict[int, Path]] = {}
+    formats = {".mxl": 0, ".musicxml": 1, ".xml": 2}
+    for path in output_dir.rglob("*"):
+        ext = path.suffix.lower()
+        if (
+            ext not in formats
+            or path.name.casefold() == "container.xml"
+            or not path.is_file()
+            or path.is_symlink()
+        ):
+            continue
+        stem, number, _ = _movement_order(path)
+        book = stem if number else str(path.with_suffix(""))
+        exports = by_book.setdefault(book, {})
+        existing = exports.get(number)
+        if existing is None or formats[ext] < formats[existing.suffix.lower()]:
+            exports[number] = path
+    if not by_book:
+        raise OmrProcessingError("Audiveris did not export MusicXML")
+    known = [str(book.with_suffix("")) for book in books if str(book.with_suffix("")) in by_book]
+    matching = [name for name in by_book if Path(name).name == source.stem]
+    candidates = known or matching or list(by_book)
+    if len(candidates) != 1:
+        raise OmrProcessingError("여러 악보의 인식 결과가 섞여 있습니다. 악보를 한 곡씩 나눠 업로드하세요.")
+    numbered = by_book[candidates[0]]
+    keys = sorted(numbered)
+    if len(keys) > 1 and not keys[0]:
+        keys.pop(0)
+    return [numbered[number] for number in keys]
+
+
+def _additional_movements(candidates: list[Path], warnings: list[str], *, source: str = "") -> bytes | None:
     remaining_input = remaining_xml = remaining_output = MAX_ACCOMPANIMENT_BYTES
     remaining_elements = MAX_EXTRA_XML_ELEMENTS
     saved = 0
+    origin = re.sub(r"[^\w -]+", "-", source, flags=re.UNICODE).strip(" -")[:64]
+    folder = f"{origin}/" if origin else ""
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as bundle:
-        for ordinal, path in enumerate(
+        for position, path in enumerate(
             heapq.nsmallest(MAX_EXTRA_MOVEMENTS, candidates, key=_movement_order), 2
         ):
+            ordinal = _movement_order(path)[1] or position
             try:
                 size = path.stat().st_size
                 if path.is_symlink() or size > remaining_input:
@@ -170,7 +207,7 @@ def _additional_movements(candidates: list[Path], warnings: list[str]) -> bytes 
                 )
                 continue
             remaining_output -= len(data)
-            bundle.writestr(f"movement-{ordinal:02}.musicxml", data)
+            bundle.writestr(f"{folder}movement-{ordinal:02}.musicxml", data)
             saved += 1
     if len(candidates) > MAX_EXTRA_MOVEMENTS:
         warnings.append(f"추가 악장 중 처음 {MAX_EXTRA_MOVEMENTS}개 파일까지만 검토했습니다.")
@@ -184,6 +221,7 @@ def _measure_layouts(musicxml: bytes | Element, warnings: list[str] | None = Non
     if not measures:
         raise OmrProcessingError("Audiveris did not recognize any measures")
     if warnings is not None:
+        warnings.extend(axis.label_warnings)
         if axis.missing:
             parts = ", ".join(f"{part}: {count}마디" for part, count in axis.missing)
             warnings.append(
@@ -280,15 +318,9 @@ class AudiverisProcessor:
         if completed.returncode != 0:
             raise OmrProcessingError(f"Audiveris recognition failed with exit code {completed.returncode}")
 
-        candidates = sorted(output_dir.rglob("*.mxl"))
-        candidates.extend(sorted(output_dir.rglob("*.musicxml")))
-        if not candidates:
-            candidates = [
-                path for path in sorted(output_dir.rglob("*.xml")) if path.name.casefold() != "container.xml"
-            ]
-        if not candidates:
-            raise OmrProcessingError("Audiveris did not export MusicXML")
-
+        books = list(output_dir.rglob("*.omr"))
+        candidates = _ordered_exports(output_dir, books, source)
+        movement_number = _movement_order(candidates[0])[1]
         xml = _read_musicxml(candidates[0])
         root = _read_score_root(xml)
         warnings = ["OMR은 보조용 초안입니다. 저장하기 전에 음높이와 마디 위치를 확인하세요."]
@@ -296,15 +328,22 @@ class AudiverisProcessor:
             warnings.append(image_warning)
         layouts = _measure_layouts(root, warnings)
         notes = _accompaniment_xml(root) if len(xml) <= MAX_ACCOMPANIMENT_BYTES else None
-        books = list(output_dir.rglob("*.omr"))
-        regions = read_book_regions(books[0], layouts, exports=candidates) if len(books) == 1 else None
+        if movement_number > 1:
+            warnings.append(
+                f"첫 악장을 찾지 못해 인식 파일 {movement_number}번 악장을 표시합니다. 원본 쪽과 마디를 대조하세요."
+            )
+        regions = (
+            read_book_regions(books[0], layouts, exports=candidates)
+            if len(books) == 1 and movement_number <= 1
+            else None
+        )
         if regions is None:
             warnings.append("단·페이지 구분은 Audiveris 결과이며 마디 사각형 좌표는 정규화된 추정값입니다.")
         additional_files = None
         if len(candidates) > 1:
-            warnings.append("여러 악장이 인식되어 첫 악장만 표시합니다. 추가 악장은 원본과 대조해 주세요.")
+            warnings.append("여러 악장이 인식되어 한 악장만 표시합니다. 추가 악장은 원본과 대조해 주세요.")
             if notes is not None:
-                additional_files = _additional_movements(candidates[1:], warnings)
+                additional_files = _additional_movements(candidates[1:], warnings, source=source.stem)
         if notes is None:
             warnings.append("음표 결과가 8 MiB를 넘어 마디 영역만 보관합니다.")
         return OmrDraftResult(
@@ -330,48 +369,29 @@ class OmrDraftManager:
         self._loop: asyncio.AbstractEventLoop | None = None
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.tasks: list[asyncio.Task[None]] = []
-        self.recovery_tasks: set[asyncio.Task[None]] = set()
+        self._scheduled: set[str] = set()
 
     def start(self) -> None:
         if not self.settings.omr_enabled or self.tasks:
             return
         self._loop = asyncio.get_running_loop()
-        stale_before = datetime.now(UTC) - self._claim_duration()
-        with self.database.session_factory() as db:
-            db.execute(
-                update(OmrDraftJob)
-                .where(
-                    OmrDraftJob.status == "running",
-                    OmrDraftJob.updated_at <= stale_before,
-                )
-                .values(status="pending", error=None)
-            )
-            pending = db.scalars(
-                select(OmrDraftJob.id).where(OmrDraftJob.status == "pending").order_by(OmrDraftJob.created_at)
-            ).all()
-            active = db.execute(
-                select(OmrDraftJob.id, OmrDraftJob.updated_at).where(OmrDraftJob.status == "running")
-            ).all()
-            db.commit()
-        for job_id in pending:
-            self.queue.put_nowait(job_id)
-        for job_id, updated_at in active:
-            self._schedule_recovery(job_id, updated_at)
         self.tasks = [
             asyncio.create_task(self._worker(), name=f"omr-worker-{index + 1}")
             for index in range(self.settings.omr_worker_count)
         ]
+        self.tasks.append(asyncio.create_task(self._sweep(), name="omr-recovery"))
 
     async def stop(self) -> None:
         self._loop = None
-        all_tasks = [*self.tasks, *self.recovery_tasks]
+        all_tasks = list(self.tasks)
         for task in all_tasks:
             task.cancel()
         for task in all_tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self.tasks.clear()
-        self.recovery_tasks.clear()
+        self._scheduled.clear()
+        self.queue = asyncio.Queue()
 
     def submit(self, job_id: str) -> None:
         if not self.settings.omr_enabled:
@@ -379,53 +399,53 @@ class OmrDraftManager:
         # A synchronous FastAPI handler submits from another thread after the DB commit.
         loop = self._loop
         if loop is not None:
-            loop.call_soon_threadsafe(self.queue.put_nowait, job_id)
-        # During shutdown the pending row survives and the next worker start requeues it.
+            loop.call_soon_threadsafe(self._enqueue, job_id)
+        # Only persistent rows are authoritative. Every server also polls for missed submissions.
+
+    def _enqueue(self, job_id: str) -> None:
+        if self._loop is not None and job_id not in self._scheduled:
+            self._scheduled.add(job_id)
+            self.queue.put_nowait(job_id)
+
+    def _discover_jobs(self) -> list[str]:
+        stale_before = datetime.now(UTC) - self._claim_duration()
+        with self.database.session_factory() as db:
+            return list(
+                db.scalars(
+                    select(OmrDraftJob.id)
+                    .where(
+                        or_(
+                            OmrDraftJob.status == "pending",
+                            and_(OmrDraftJob.status == "running", OmrDraftJob.updated_at <= stale_before),
+                        )
+                    )
+                    .order_by(OmrDraftJob.created_at, OmrDraftJob.id)
+                    .limit(64)
+                )
+            )
+
+    async def _scan_jobs(self) -> None:
+        for job_id in await asyncio.to_thread(self._discover_jobs):
+            self._enqueue(job_id)
+
+    async def _sweep(self) -> None:
+        while True:
+            try:
+                await self._scan_jobs()
+            except Exception:
+                logger.exception("OMR recovery could not read persistent jobs")
+            await asyncio.sleep(10)
 
     async def _worker(self) -> None:
         while True:
             job_id = await self.queue.get()
             try:
-                try:
-                    await asyncio.to_thread(self._process_job, job_id)
-                except Exception:
-                    logger.exception("OMR worker could not update persistent job state")
-                    self._schedule_recovery(job_id, datetime.now(UTC))
-                    await asyncio.sleep(5)
-                    self.queue.put_nowait(job_id)
+                await asyncio.to_thread(self._process_job, job_id)
+            except Exception:
+                logger.exception("OMR worker could not update persistent job state")
             finally:
+                self._scheduled.discard(job_id)
                 self.queue.task_done()
-
-    def _schedule_recovery(self, job_id: str, updated_at: datetime) -> None:
-        claimed_at = updated_at.replace(tzinfo=UTC) if updated_at.tzinfo is None else updated_at
-        remaining = max(
-            0.0,
-            (claimed_at + self._claim_duration() - datetime.now(UTC)).total_seconds(),
-        )
-        task = asyncio.create_task(
-            self._recover_running_job(job_id, remaining),
-            name=f"omr-recover-{job_id}",
-        )
-        self.recovery_tasks.add(task)
-        task.add_done_callback(self.recovery_tasks.discard)
-
-    async def _recover_running_job(self, job_id: str, delay_seconds: float) -> None:
-        await asyncio.sleep(delay_seconds)
-        stale_before = datetime.now(UTC) - self._claim_duration()
-        with self.database.session_factory() as db:
-            result = db.execute(
-                update(OmrDraftJob)
-                .where(
-                    OmrDraftJob.id == job_id,
-                    OmrDraftJob.status == "running",
-                    OmrDraftJob.updated_at <= stale_before,
-                )
-                .values(status="pending", error=None)
-            )
-            recovered = getattr(result, "rowcount", 0) == 1
-            db.commit()
-        if recovered:
-            self.queue.put_nowait(job_id)
 
     def _claim_duration(self) -> timedelta:
         # Audiveris is bounded by omr_timeout_seconds. The extra minute covers
@@ -434,16 +454,28 @@ class OmrDraftManager:
 
     def _process_job(self, job_id: str) -> None:
         with self.database.session_factory() as db:
+            # A fresh claim timestamp is the attempt token. Reclaim and start are a single CAS.
+            claim_time = datetime.now(UTC)
             claimed = db.execute(
                 update(OmrDraftJob)
-                .where(OmrDraftJob.id == job_id, OmrDraftJob.status == "pending")
-                .values(status="running", error=None)
+                .where(
+                    OmrDraftJob.id == job_id,
+                    or_(
+                        OmrDraftJob.status == "pending",
+                        and_(
+                            OmrDraftJob.status == "running",
+                            OmrDraftJob.updated_at <= claim_time - self._claim_duration(),
+                        ),
+                    ),
+                )
+                .values(status="running", error=None, updated_at=claim_time)
             )
             if getattr(claimed, "rowcount", 0) != 1:
                 db.rollback()
                 return
             job = db.get(OmrDraftJob, job_id)
             assert job is not None
+            claimed_at = job.updated_at
             score = db.get(Score, job.score_id)
             if score is None or score.upload_status != "ready":
                 job.status = "failed"
@@ -451,7 +483,8 @@ class OmrDraftManager:
                 db.commit()
                 return
             storage_key = score.storage_key
-            filename = score.filename
+            original = Path(score.filename)
+            filename = original.stem[:40] + score_object_suffix(score.filename, score.content_type)
             score_id = score.id
             db.commit()
 
@@ -470,11 +503,16 @@ class OmrDraftManager:
                 else "OMR processing failed while reading the score or object storage"
             )
             with self.database.session_factory() as db:
-                job = db.get(OmrDraftJob, job_id)
-                if job is not None:
-                    job.status = "failed"
-                    job.error = message[:500]
-                    db.commit()
+                db.execute(
+                    update(OmrDraftJob)
+                    .where(
+                        OmrDraftJob.id == job_id,
+                        OmrDraftJob.status == "running",
+                        OmrDraftJob.updated_at == claimed_at,
+                    )
+                    .values(status="failed", error=message[:500])
+                )
+                db.commit()
             return
 
         with self.database.session_factory() as db:
@@ -489,7 +527,15 @@ class OmrDraftManager:
             )
             if score is None or score.upload_status != "ready":
                 return
-            job = db.get(OmrDraftJob, job_id)
+            job = db.scalar(
+                select(OmrDraftJob)
+                .where(
+                    OmrDraftJob.id == job_id,
+                    OmrDraftJob.status == "running",
+                    OmrDraftJob.updated_at == claimed_at,
+                )
+                .with_for_update()
+            )
             if job is None:
                 return
             accepted = False
@@ -525,6 +571,6 @@ class OmrDraftManager:
                         raise
                     job.warnings = [
                         *result.warnings,
-                        "추가 악장 ZIP을 저장할 수 없어 첫 악장만 보관했습니다.",
+                        "추가 악장 ZIP을 저장할 수 없어 미리보기 악장만 보관했습니다.",
                     ]
             db.commit()

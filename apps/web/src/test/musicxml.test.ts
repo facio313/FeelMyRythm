@@ -44,6 +44,44 @@ describe('MusicXML import', () => {
     },
   );
 
+  it.each([false, true])(
+    'reads UTF-8 with an optional BOM and blocks lossy or undeclared UTF-16 (MXL %s)',
+    async (compressed) => {
+      const xml = fixture.replace('Music</part-name>', '현악기</part-name>');
+      const wrap = (bytes: Uint8Array) =>
+        compressed
+          ? archiveFile(zipSync({ 'score.xml': bytes }))
+          : archiveFile(bytes, 'score.musicxml');
+      await expect(readMusicXml(wrap(strToU8(xml)))).resolves.toBe(xml);
+      await expect(readMusicXml(wrap(strToU8('\ufeff' + xml)))).resolves.toBe(xml);
+      await expect(readMusicXml(wrap(new Uint8Array([255, 254, 60, 0, 63, 0])))).rejects.toThrow(
+        'UTF-8',
+      );
+      await expect(readMusicXml(wrap(strToU8(xml.replace('UTF-8', 'UTF-16'))))).rejects.toThrow(
+        'UTF-8',
+      );
+    },
+  );
+  it.each([
+    [
+      '<work><work-title>합성 연습</work-title></work><movement-title>둘째 악장</movement-title>',
+      '합성 연습',
+    ],
+    [
+      '<work><work-title> </work-title></work><movement-title>둘째 악장</movement-title>',
+      '둘째 악장',
+    ],
+    ['', '불러온 파일'],
+  ])('uses the same written title as a project draft for %s', (titles, expected) => {
+    const xml = fixture.replace('<part-list>', titles + '<part-list>');
+    expect(musicXmlToTempoMap(xml, '불러온 파일').sections[0]?.label).toBe(expected);
+  });
+
+  it('rejects a highly compressed score before requesting a project upload', async () => {
+    const bytes = zipSync({ 'score.xml': strToU8(' '.repeat(120000) + fixture) });
+    await expect(readMusicXml(archiveFile(bytes))).rejects.toThrow('100배');
+  });
+
   it('selects the declared score without inflating unrelated archive entries', async () => {
     const bytes = zipSync({
       'META-INF/container.xml': strToU8(
@@ -82,6 +120,18 @@ describe('MusicXML import', () => {
     await expect(readMusicXml(archiveFile(bytes))).rejects.toThrow(
       '지정된 MusicXML 파일이 없습니다',
     );
+  });
+
+  it.each([-1, 0, 1])('checks the original file byte limit at 50 MiB %i byte', async (delta) => {
+    const xml = fixture.replace('Music</part-name>', '현악기 A</part-name>');
+    const file = archiveFile(strToU8(xml), '합주.musicxml');
+    // The guard runs on file metadata before reading or decoding the payload.
+    Object.defineProperty(file, 'size', { value: 50 * 1024 * 1024 + delta });
+    if (delta > 0)
+      await expect(readMusicXml(file)).rejects.toThrow(
+        '50 MiB(52,428,800바이트) 이하여야 합니다. 현재 52,428,801바이트',
+      );
+    else await expect(readMusicXml(file)).resolves.toBe(xml);
   });
 
   it('rejects an oversized XML entry before allocating its decompressed output', async () => {

@@ -27,6 +27,7 @@ export type {
 export { TempoMapValidationError, TimelineExpansionError } from './errors.js';
 
 export {
+  assertPlayableTempoMap,
   buildCountIn,
   createScoreMeasureClock,
   expandTimeline,
@@ -40,6 +41,7 @@ export {
   beatsPerMeasure,
   noteValueInQuarterNotes,
   validateTempoMap,
+  validateEditableTempoMap,
 } from './validation.js';
 
 export type {

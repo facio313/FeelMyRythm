@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from threading import Event
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
@@ -24,6 +28,7 @@ from app.models import (
     Todo,
     User,
 )
+from app.routers import auth as auth_routes
 from app.security import GoogleIdentity
 from app.storage_lifecycle import StorageLifecycleWorker
 
@@ -210,6 +215,66 @@ def _delete_body(current_password: str | None = "correct-horse-battery-staple") 
     if current_password is not None:
         body["currentPassword"] = current_password
     return body
+
+
+def test_deletion_keeps_group_work_independent_of_the_departing_members_log(
+    client: TestClient,
+) -> None:
+    seeded = _seed_account_data(client)
+    headers = auth(seeded["target"]["accessToken"])
+    before = client.post("/api/users/me/deletion-review", headers=headers).json()
+    with client.app.state.database.session_factory() as db:
+        log = db.get(PracticeLog, seeded["targetLogId"])
+        other_log = db.get(PracticeLog, seeded["keptLogId"])
+        assert log is not None and other_log is not None
+        other_id = other_log.author_id
+        shared = Annotation(
+            score_id=seeded["sharedScoreId"],
+            author_id=log.author_id,
+            scope="project",
+            data={"kind": "text", "page": 1, "payload": {"text": "cresc."}},
+        )
+        tasks = [
+            Todo(
+                repertoire_id=log.repertoire_id,
+                practice_log_id=log.id,
+                created_by_id=creator,
+                assignee_id=assignee,
+                content="Keep group task",
+                done=True,
+                due_date=date(2030, 2, 3),
+            )
+            for creator, assignee in [(other_id, log.author_id), (log.author_id, other_id)]
+        ]
+        db.add_all([shared, *tasks])
+        db.commit()
+        task_ids = [task.id for task in tasks]
+        shared_id = shared.id
+    changed = client.request(
+        "DELETE", "/api/users/me", headers=headers, json={**_delete_body(), "reviewId": before["reviewId"]}
+    )
+    assert changed.status_code == 409
+    review = client.post("/api/users/me/deletion-review", headers=headers).json()
+    joined = next(group for group in review["groups"] if not group["owned"])
+    assert joined["privateAnnotations"] == 1
+    assert joined["sharedAnnotations"] == 1
+    assert joined["practiceLogs"] == 1
+    assert joined["detachedTodos"] == 2
+    result = client.request(
+        "DELETE", "/api/users/me", headers=headers, json={**_delete_body(), "reviewId": review["reviewId"]}
+    )
+    assert result.status_code == 204
+    with client.app.state.database.session_factory() as db:
+        assert db.get(PracticeLog, seeded["targetLogId"]) is None
+        assert db.get(Annotation, seeded["targetAnnotationId"]) is None
+        mark = db.get(Annotation, shared_id)
+        assert mark is not None and mark.author_id == seeded["targetId"]
+        assert mark.data["payload"]["text"] == "cresc."
+        for key, expected_assignee in zip(task_ids, [None, other_id], strict=True):
+            task = db.get(Todo, key)
+            assert task is not None and task.practice_log_id is None
+            assert task.done and task.due_date == date(2030, 2, 3)
+            assert task.assignee_id == expected_assignee
 
 
 def test_password_account_deletion_requires_exact_confirmation_and_anonymizes_audit_references(
@@ -481,3 +546,100 @@ def test_owned_score_cleanup_failure_retries_after_account_transaction_commits(
         assert failed.status == "pending"
         assert failed.attempt_count == 1
     assert client.get("/api/users/me", headers=headers).status_code == 401
+
+
+def test_review_rechecks_ownership_and_resolution_never_repeats_delete(client: TestClient) -> None:
+    seed = _seed_account_data(client)
+    headers = auth(seed["target"]["accessToken"])
+    review_path = "/api/users/me/deletion-review"
+    resolve_path = "/api/users/deletion-resolution"
+    review = client.post(review_path, headers=headers).json()
+    owned = next(g for g in review["groups"] if g["owned"])
+    assert (owned["name"], owned["members"], owned["projects"], owned["scores"]) == (
+        "Owned group",
+        1,
+        1,
+        len(seed["ownedScoreIds"]),
+    )
+    assert [g["name"] for g in review["groups"] if not g["owned"]] == ["Other group"]
+    assert (
+        client.post(
+            "/api/groups", headers=headers, json={"name": "New owned group", "description": ""}
+        ).status_code
+        == 201
+    )
+
+    def perform(review_id: str) -> int:
+        return client.request(
+            "DELETE", "/api/users/me", headers=headers, json={**_delete_body(), "reviewId": review_id}
+        ).status_code
+
+    assert perform(review["reviewId"]) == 409
+    before = client.post(review_path, headers=headers).json()["reviewId"]
+    assert client.post(resolve_path, json={"reviewId": before}).json() == {"state": "cancelled"}
+    assert perform(before) == 409
+    assert client.get("/api/users/me", headers=headers).status_code == 200
+    committed = client.post(review_path, headers=headers).json()["reviewId"]
+    assert perform(committed) == 204
+    assert client.get("/api/users/me", headers=headers).status_code == 401
+    for _ in range(2):
+        response = client.post(resolve_path, json={"reviewId": committed})
+        assert response.json() == {"state": "deleted"}
+        assert response.headers["cache-control"] == "no-store"
+    assert client.post(resolve_path, json={"reviewId": before}).json() == {"state": "unknown"}
+
+
+@pytest.mark.parametrize("intervening", ["cancel", "replace", "reauth"])
+def test_sqlite_review_change_while_delete_proof_is_being_checked(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, intervening: str
+) -> None:
+    seed = _seed_account_data(client)
+    headers = auth(seed["target"]["accessToken"])
+    review_path = "/api/users/me/deletion-review"
+    result_path = "/api/users/deletion-resolution"
+    receipt = client.post(review_path, headers=headers).json()["reviewId"]
+    entered = Event()
+    release = Event()
+    original = auth_routes.verify_password
+
+    def pause_after_verification(password: str, encoded: str) -> bool:
+        verified = original(password, encoded)
+        entered.set()
+        assert release.wait(10)
+        return verified
+
+    monkeypatch.setattr(auth_routes, "verify_password", pause_after_verification)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        deletion = workers.submit(
+            client.request,
+            "DELETE",
+            "/api/users/me",
+            headers=headers,
+            json={**_delete_body(), "reviewId": receipt},
+        )
+        try:
+            assert entered.wait(10)
+            if intervening == "cancel":
+                assert client.post(result_path, json={"reviewId": receipt}).json() == {"state": "cancelled"}
+            elif intervening == "reauth":
+                with client.app.state.database.session_factory() as db:
+                    account = db.get(User, seed["targetId"])
+                    assert account is not None
+                    account.auth_generation += 1
+                    db.commit()
+            else:
+                fresh = client.post(review_path, headers=headers)
+                assert fresh.status_code == 200
+                assert fresh.json()["reviewId"] != receipt
+        finally:
+            release.set()
+        assert deletion.result(timeout=10).status_code == (401 if intervening == "reauth" else 409)
+    assert client.get("/api/users/me", headers=headers).status_code == (
+        401 if intervening == "reauth" else 200
+    )
+    with client.app.state.database.session_factory() as db:
+        assert db.get(Group, seed["ownedGroupId"]) is not None
+        assert all(db.get(Score, key) is not None for key in seed["ownedScoreIds"])
+        assert db.scalar(select(func.count()).select_from(StorageDeletionJob)) == 0
+    expected = "unknown" if intervening == "replace" else "cancelled"
+    assert client.post(result_path, json={"reviewId": receipt}).json() == {"state": expected}

@@ -1,3 +1,4 @@
+import { editorAction, observeEditorJourney } from '../test/editorJourney';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expandTimeline, type TempoMap } from '@feelmyrythm/core';
 import type * as FeelMyRythmUi from '@feelmyrythm/ui';
@@ -8,7 +9,10 @@ import { localDb } from '../lib/localDb';
 
 const authState = vi.hoisted(() => ({
   user: null as null | { id: string },
-  client: { get: vi.fn(), put: vi.fn() },
+  client: {
+    get: vi.fn<(path: string, signal?: AbortSignal) => Promise<unknown>>(),
+    put: vi.fn(),
+  },
 }));
 const playback = vi.hoisted(() => ({
   map: null as TempoMap | null,
@@ -56,12 +60,16 @@ function renderJourney(path = '/') {
     ],
     { initialEntries: [path] },
   );
-  return { router, ...render(<RouterProvider router={router} />) };
+  const phase = observeEditorJourney(router);
+  const view = render(<RouterProvider router={router} />);
+  phase('waiting for data');
+  return { router, phase, ...view };
 }
 
 describe('tempo map playback journeys with persisted local data', () => {
   beforeEach(async () => {
     const values = new Map<string, string>();
+    window.sessionStorage.clear();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => values.set(key, value),
@@ -80,29 +88,59 @@ describe('tempo map playback journeys with persisted local data', () => {
     vi.unstubAllGlobals();
   });
 
+  it('renames, duplicates and opens an unlinked personal map by title', async () => {
+    const original = { ...createDefaultTempoMap(), name: '연습 1' };
+    await localDb.putTempoMap(original);
+    const view = renderJourney('/editor?library=1');
+    const library = await screen.findByRole('dialog', { name: '기기에 저장한 템포맵' });
+    fireEvent.click(await within(library).findByRole('button', { name: '이름 변경' }));
+    fireEvent.change(within(library).getByLabelText('새 이름'), { target: { value: '연습 2' } });
+    fireEvent.click(within(library).getByRole('button', { name: '이름 저장' }));
+    await within(library).findByRole('heading', { name: '연습 2' });
+    expect((await localDb.getTempoMap(original.id))?.revision).toBe(2);
+    fireEvent.click(within(library).getByRole('button', { name: '저장본 복제' }));
+    const copy = await within(library).findByRole('region', { name: /연습 2 · 연습 사본/ });
+    fireEvent.change(within(library).getByLabelText('이름 또는 연결 악보 찾기'), {
+      target: { value: '사본' },
+    });
+    expect(within(library).queryByRole('heading', { name: '연습 2' })).toBeNull();
+    fireEvent.click(within(copy).getByRole('button', { name: '편집' }));
+    await waitFor(() => expect(view.router.state.location.search).toBe('?source=local'));
+    expect(view.router.state.location.pathname).not.toContain(original.id);
+    expect(await screen.findByLabelText('BPM')).toHaveValue(100);
+  });
+
   it.each([false, true])(
     'keeps 4/4 at 100 BPM and 3/4 at 150 BPM after editing, saving and reopening (signed in: %s)',
     async (signedIn) => {
       authState.user = signedIn ? { id: 'local-player' } : null;
       const view = renderJourney();
+      view.phase('home ready');
       const edit = screen.getByRole('button', { name: '템포맵' });
       await waitFor(() => expect(edit).toBeEnabled());
+      view.phase('opening editor');
       fireEvent.click(edit);
-
-      await screen.findByLabelText('총 마디 수');
+      await waitFor(() => expect(view.router.state.location.pathname).toMatch(/^\/editor\//));
+      view.phase('waiting for persisted map');
+      const length = await screen.findByLabelText('총 마디 수');
+      expect(length).toBeEnabled();
       expect(view.router.state.location.search).toBe('?source=local');
       const initialMap = (await localDb.listTempoMaps())[0]!;
       expect(view.router.state.location.pathname).toBe(`/editor/${initialMap.id}`);
-      fireEvent.change(screen.getByLabelText('총 마디 수'), { target: { value: '4' } });
+      view.phase('editing section boundaries');
+      fireEvent.change(length, { target: { value: '4' } });
+      fireEvent.blur(length);
       fireEvent.click(screen.getByRole('button', { name: '구간 나누기' }));
       const splitDialog = screen.getByRole('dialog', { name: '구간 나누기' });
       fireEvent.change(within(splitDialog).getByRole('spinbutton'), { target: { value: '3' } });
       fireEvent.click(within(splitDialog).getByRole('button', { name: '나누기' }));
       fireEvent.change(screen.getByLabelText('BPM'), { target: { value: '150' } });
       fireEvent.change(screen.getByLabelText('박자 분자'), { target: { value: '3' } });
-      fireEvent.click(screen.getAllByRole('button', { name: '저장' })[0]!);
+      view.phase('saving revised local map');
+      fireEvent.click(editorAction('저장'));
       await screen.findByText('저장됨', { exact: true });
-      fireEvent.click(screen.getByRole('button', { name: '메트로놈에서 열기' }));
+      view.phase('switching to playback');
+      fireEvent.click(editorAction('메트로놈에서 열기'));
       await waitFor(() =>
         expect(screen.getByRole('button', { name: '메트로놈 재생' })).toBeEnabled(),
       );
@@ -124,9 +162,11 @@ describe('tempo map playback journeys with persisted local data', () => {
       expect(timeline.totalDurationSec).toBeCloseTo(7.2);
       fireEvent.click(screen.getByRole('button', { name: '메트로놈 재생' }));
       expect(playback.start).toHaveBeenCalledWith(1, 1, true);
+      view.phase('checking on-disk result');
       const saved = await localDb.getTempoMap(initialMap.id);
       expect(saved?.sections).toEqual(playback.map?.sections);
 
+      view.phase('reopening from a clean mount');
       view.unmount();
       renderJourney('/');
       await waitFor(() =>
@@ -150,21 +190,32 @@ describe('tempo map playback journeys with persisted local data', () => {
     const view = renderJourney('/?repertoire=repertoire-1');
     const edit = screen.getByRole('button', { name: '템포맵' });
     await waitFor(() => expect(edit).toBeEnabled());
+    view.phase('opening remote editor');
     fireEvent.click(edit);
-
+    await waitFor(() => expect(view.router.state.location.pathname).toBe('/editor/repertoire-1'));
+    view.phase('waiting for remote access and map');
     expect(await screen.findByLabelText('BPM')).toHaveValue(100);
-    expect(view.router.state.location.pathname).toBe('/editor/repertoire-1');
-    expect(authState.client.get).toHaveBeenCalledWith('/repertoire/repertoire-1/access');
-    expect(authState.client.get).not.toHaveBeenCalledWith('/repertoire/different-map-id/tempomap');
+    view.phase('checking requested repertoire identity');
+    expect(authState.client.get).toHaveBeenCalledWith(
+      '/repertoire/repertoire-1/access',
+      expect.any(AbortSignal),
+    );
+    const requestedPaths = authState.client.get.mock.calls.map(([path]) => path);
+    expect(requestedPaths).toContain('/repertoire/repertoire-1/tempomap');
+    expect(requestedPaths).not.toContain('/repertoire/different-map-id/tempomap');
   });
 
   it('returns to the attached score only after saving the edited local map', async () => {
     const map = createDefaultTempoMap();
     await localDb.putTempoMap(map);
     const view = renderJourney(`/editor/${map.id}?source=local&score=score-1`);
-    fireEvent.change(await screen.findByLabelText('BPM'), { target: { value: '150' } });
+    const bpm = await screen.findByLabelText('BPM');
+    view.phase('editing the attached map');
+    fireEvent.change(bpm, { target: { value: '150' } });
+    view.phase('waiting for unsaved navigation prompt');
     fireEvent.click(screen.getByRole('button', { name: '악보로 돌아가기' }));
     const dialog = await screen.findByRole('dialog', { name: '저장하지 않은 변경이 있습니다' });
+    view.phase('saving before returning to the score');
     fireEvent.click(within(dialog).getByRole('button', { name: '저장 후 이동' }));
 
     expect(await screen.findByRole('heading', { name: '연결된 악보' })).toBeVisible();
@@ -185,7 +236,7 @@ describe('tempo map playback journeys with persisted local data', () => {
       target: { files: [{ text: () => Promise.resolve(JSON.stringify(imported)) }] },
     });
     await waitFor(() => expect(screen.getByLabelText('BPM')).toHaveValue(150));
-    fireEvent.click(screen.getAllByRole('button', { name: '저장' })[0]!);
+    fireEvent.click(editorAction('저장'));
     await screen.findByText('저장됨', { exact: true });
 
     expect(await localDb.getTempoMap(map.id)).toMatchObject({

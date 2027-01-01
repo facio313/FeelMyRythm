@@ -23,6 +23,20 @@ for (const viewport of [
     await expect(start).toBeEnabled();
     await start.focus();
     await expect(start).toBeFocused();
+    // Capture the popup and the accessible context in the same rendered update.
+    // A screenshot can span a beat; sampling after it can miss the first bar.
+    const sequence = await page.evaluateHandle(() => {
+      const frames: string[] = [];
+      const observer = new MutationObserver(() => {
+        const value = document.querySelector('.fmr-count-in__value')?.textContent;
+        if (!value) return;
+        const text = document.querySelector('.performance-context strong')?.textContent;
+        const frame = value + ' / ' + text;
+        if (frames.at(-1) !== frame) frames.push(frame);
+      });
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      return { frames, observer };
+    });
     await start.press('Space');
     const popup = page.locator('.fmr-count-in');
     await expect(popup).toHaveCount(1);
@@ -66,13 +80,17 @@ for (const viewport of [
     });
     if (viewport.width === 390 && viewport.scale === 1) {
       await page.screenshot({ path: testInfo.outputPath('count-in-mobile.png') });
-      await expect(popup.locator('.fmr-count-in__value')).toHaveText('2');
-      await expect(popup.locator('.fmr-count-in__value')).toHaveText('1');
-      await expect(popup.locator('.fmr-count-in__value')).toHaveText('0');
-      await expect(page.locator('.performance-context strong')).toHaveText('마디 1 · 예비박 0');
       await expect(popup).toHaveCount(0);
+      const displayed = await sequence.evaluate(({ frames }) => frames);
+      expect(displayed).toEqual(
+        ['1/2마디', '마지막 마디'].flatMap((bar) =>
+          [3, 2, 1, 0].map((beat) => beat + ' / 마디 1 · 예비박 ' + bar + ' · ' + beat),
+        ),
+      );
       await expect(page.locator('.performance-context strong')).toHaveText('마디 1');
     }
+    await sequence.evaluate(({ observer }) => observer.disconnect());
+    await sequence.dispose();
     await stop.click();
     await expect(popup).toHaveCount(0);
     await expect(start).toBeVisible();

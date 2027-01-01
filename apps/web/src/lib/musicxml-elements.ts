@@ -27,5 +27,15 @@ export function parseScoreDocument(xml: string): Element {
   if (root.localName !== 'score-partwise' && root.localName !== 'score-timewise') {
     throw new Error('파트별 또는 마디별 MusicXML 악보가 필요합니다.');
   }
+  if (root.localName === 'score-timewise') {
+    let number = 0;
+    for (const measure of children(root, 'measure')) {
+      number++;
+      if (!firstChild(measure, 'part'))
+        throw new Error(
+          `${number}마디에 파트 정보가 없습니다. 쉬는 마디에도 파트를 포함해 MusicXML을 다시 내보내 주세요.`,
+        );
+    }
+  }
   return root;
 }

@@ -27,6 +27,7 @@ COPY apps/web apps/web
 COPY apps/mobile/src apps/mobile/src
 COPY packages packages
 
+ARG FMR_SOURCE_REVISION
 RUN pnpm --filter @feelmyrythm/core build \
     && pnpm --filter @feelmyrythm/audio build \
     && pnpm --filter @feelmyrythm/web build
@@ -36,6 +37,8 @@ ARG PORTFOLIO_BRANCH
 ARG PORTFOLIO_AUTH_MODE
 ENV PORTFOLIO_BRANCH=${PORTFOLIO_BRANCH}
 ENV PORTFOLIO_AUTH_MODE=${PORTFOLIO_AUTH_MODE}
+ARG FMR_SOURCE_REVISION
+LABEL org.opencontainers.image.revision=${FMR_SOURCE_REVISION}
 LABEL work.bonifacio.portfolio.branch=${PORTFOLIO_BRANCH} \
     work.bonifacio.portfolio.auth-mode=${PORTFOLIO_AUTH_MODE}
 COPY nginx/nginx.conf /etc/nginx/conf.d/default.conf

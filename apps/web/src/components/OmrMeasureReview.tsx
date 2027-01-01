@@ -4,6 +4,7 @@ import { Button } from '@feelmyrythm/ui';
 import { useMemo, useState } from 'react';
 import type { MusicXmlPart } from '../lib/musicxml-accompaniment';
 import { findOmrMeasureIssues, omrPartCoverage, type MeasureToReview } from '../lib/omr-notation';
+import { partEntries, type PartEntry } from '../lib/scoreAccompaniment';
 import { canonicalMeasureNumber, type OmrDraft } from '../lib/scoreApi';
 
 export type ReviewRegion = OmrDraft['regions'][number];
@@ -18,6 +19,8 @@ export interface OmrReviewLocation {
 
 export interface OmrReviewOptions extends OmrReviewLocation {
   draftRegions: readonly ReviewRegion[];
+  onCorrect?: (partId: string, measure: number) => void;
+  listeningParts?: string[];
   regionStatus: 'ready' | 'loading' | 'error';
 }
 
@@ -82,20 +85,15 @@ function Coverage({ range }: { range: ReturnType<typeof omrPartCoverage> }) {
   );
 }
 
-function firstPartNote(part?: MusicXmlPart) {
-  if (!part) return;
-  // The parser orders voices by onset within each written measure.
-  const index = part.measures.findIndex((bar) => bar.notes.length > 0);
-  const notes = part.measures[index]?.notes;
+function firstPartNote(entry?: PartEntry) {
+  const notes = entry?.first?.notes;
   const first = notes?.[0];
-  if (!notes || !first) return;
+  if (!entry?.first || !first) return;
   const pitch = midiNoteName(first.midi);
   const name = first.percussion ? '타악기 MIDI ' + first.midi : '실음 ' + pitch.name + pitch.octave;
-  const chord = notes.filter(
-    (note) => Math.abs(note.onsetQuarters - first.onsetQuarters) < 1e-7,
-  ).length;
+  const chord = entry.first.notes.length;
   return {
-    measure: index + 1,
+    measure: entry.first.measure,
     onset: first.onsetQuarters,
     name: chord > 1 ? name + ' 외 ' + (chord - 1) + '음' : name,
   };
@@ -104,10 +102,12 @@ function firstPartNote(part?: MusicXmlPart) {
 const pageSize = 12;
 export function OmrMeasureReview({
   parts,
+  entries,
   options,
   disabled,
 }: {
   parts: MusicXmlPart[];
+  entries?: ReadonlyMap<string, PartEntry>;
   options: OmrReviewOptions;
   disabled: boolean;
 }) {
@@ -141,10 +141,12 @@ export function OmrMeasureReview({
         (part) => issues.has(part.id) || coverages.get(part.id)?.practice?.uncovered.length,
       )?.id ?? parts[0]?.id);
   const coverage = active ? coverages.get(active) : undefined;
-  const firstNote = useMemo(
-    () => firstPartNote(parts.find((part) => part.id === active)),
-    [active, parts],
+  const openings = useMemo(
+    () => entries ?? partEntries(parts, options.map, options.offset),
+    [entries, parts, options.map, options.offset],
   );
+  const opening = active ? openings.get(active) : undefined;
+  const firstNote = firstPartNote(opening);
   const entryRegion = firstNote && regions.get(firstNote.measure);
   const entryMeasure = firstNote && canonicalMeasureNumber(firstNote.measure, options.offset);
   const entryCanonical =
@@ -183,6 +185,16 @@ export function OmrMeasureReview({
           ))}
         </select>
       </label>
+      {active && options.listeningParts?.length && !options.listeningParts.includes(active) ? (
+        <p role="status">
+          검토하는 파트 {parts.find((part) => part.id === active)?.name} ({active})와 들을 파트{' '}
+          {parts
+            .filter((part) => options.listeningParts?.includes(part.id))
+            .map((part) => part.name + ' (' + part.id + ')')
+            .join(', ')}
+          가 다릅니다.
+        </p>
+      ) : null}
       {coverage && <Coverage range={coverage} />}
       {firstNote ? (
         <div>
@@ -196,6 +208,14 @@ export function OmrMeasureReview({
               : ' 처음부터 4분음표 ' + number.format(firstNote.onset) + '개 뒤'}
             {' · ' + firstNote.name}
           </p>
+          {active && options.onCorrect ? (
+            <Button
+              disabled={disabled}
+              onClick={() => options.onCorrect?.(active, firstNote.measure)}
+            >
+              이 파트의 첫 음표 마디 교정
+            </Button>
+          ) : null}
           {entryRegion && (
             <Button
               disabled={disabled}
@@ -205,6 +225,11 @@ export function OmrMeasureReview({
             </Button>
           )}
         </div>
+      ) : opening?.silentTie ? (
+        <p>
+          파일 처음부터 연주하면 붙임줄의 첫 음이 무음이라 소리가 나지 않습니다.
+          {opening.restartMeasure && ` 악보 ${opening.restartMeasure}마디부터 따로 들어 보세요.`}
+        </p>
       ) : (
         <p>이 파트에서 반주로 읽은 음표가 없습니다.</p>
       )}
@@ -223,6 +248,14 @@ export function OmrMeasureReview({
                   ? ' · 연습 ' + issue.canonical + '마디'
                   : ''}
               {' · ' + description(issue)}
+              {active && options.onCorrect ? (
+                <Button
+                  disabled={disabled}
+                  onClick={() => options.onCorrect?.(active, issue.scoreMeasure)}
+                >
+                  이 파트의 {issue.scoreMeasure}마디 교정
+                </Button>
+              ) : null}
               {match ? (
                 <Button
                   disabled={disabled}

@@ -5,6 +5,23 @@ import type { ApiClient } from './api';
 import { measureMapFromRecord } from './scoreApi';
 
 export type SharedPracticeSummary = components['schemas']['SharedPracticeVersionSummary'];
+export function sharedPracticeDescription(
+  version: Pick<
+    SharedPracticeSummary,
+    'startMeasure' | 'practiceLoop' | 'practiceSpeedPercent' | 'createdAt'
+  >,
+) {
+  const range = version.practiceLoop
+    ? `${version.startMeasure}–${version.practiceLoop.endMeasure}마디 · ${version.practiceLoop.times}회`
+    : `${version.startMeasure}마디부터`;
+  // SQLite may omit the UTC offset attached to server-generated timestamps.
+  const timestamp = version.createdAt;
+  const date = new Date(
+    /T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(timestamp) ? timestamp + 'Z' : timestamp,
+  );
+  const saved = Number.isFinite(date.getTime()) ? date.toLocaleString('ko-KR') : '저장 시각 미기록';
+  return `${range} · ${version.practiceSpeedPercent}% · ${saved}`;
+}
 type GeneratedPracticeCreate = components['schemas']['SharedPracticeVersionCreate'];
 export type SharedPracticeCreate = Omit<GeneratedPracticeCreate, 'concertAHz'> & {
   concertAHz?: GeneratedPracticeCreate['concertAHz'];
@@ -33,6 +50,7 @@ export async function loadSharedPractice(
   const map: unknown = revision.data;
   assertValidTempoMap(map);
   if (
+    detail.id !== versionId ||
     detail.scoreId !== scoreId ||
     revision.repertoireId !== repertoireId ||
     revision.revision !== detail.tempoMapRevision
@@ -54,6 +72,7 @@ export async function loadSharedPractice(
     ...(detail.practiceLoop ? { practiceLoop: detail.practiceLoop } : {}),
     tempoMap: { ...map, repertoireItemId: repertoireId, revision: revision.revision },
     accompanimentWithdrawn: Boolean(detail.approvedJobId && !notes),
+    savedMapRevision: detail.measureMap?.revision ?? null,
     ...(detail.measureMap ? { measureMap: measureMapFromRecord(detail.measureMap).map } : {}),
     ...(notes
       ? {

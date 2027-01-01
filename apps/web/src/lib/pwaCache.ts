@@ -12,6 +12,25 @@ const DEFAULT_TRANSITION_TIMEOUT_MS = 15_000;
 type CacheStoragePort = Pick<CacheStorage, 'delete' | 'keys'>;
 
 export type SafePwaRuntimeState = 'controlled' | 'uncontrolled';
+export type PwaCheckPhase = 'cache' | 'registry' | 'registration' | 'control' | 'retirement';
+
+export async function withStartupDeadline<T>(
+  operation: () => Promise<T>,
+  timeoutMs = DEFAULT_TRANSITION_TIMEOUT_MS,
+): Promise<T> {
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = globalThis.setTimeout(
+      () => reject(new PwaSecurityTransitionError('앱 시작 확인 시간이 초과되었습니다.')),
+      timeoutMs,
+    );
+  });
+  try {
+    return await Promise.race([operation(), expired]);
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
 
 export interface SafePwaRuntimeOptions {
   cacheStorage?: CacheStoragePort | null;
@@ -19,6 +38,7 @@ export interface SafePwaRuntimeOptions {
   locationHref?: string;
   enableServiceWorker?: boolean;
   transitionTimeoutMs?: number;
+  onPhase?: (phase: PwaCheckPhase) => void;
 }
 
 export class PwaSecurityTransitionError extends Error {
@@ -63,7 +83,8 @@ async function purgeSensitiveRuntimeCaches(cacheStorage: CacheStoragePort): Prom
         cause,
       });
     }
-    if (!deleted) {
+    // A second tab may have removed the same cache after our first keys() call.
+    if (!deleted && (await readCacheNames(cacheStorage)).includes(name)) {
       throw new PwaSecurityTransitionError(`민감한 레거시 캐시(${name}) 삭제가 거부되었습니다.`);
     }
   }
@@ -118,7 +139,10 @@ function expectedWorkerScope(locationHref: string): string {
   return new URL(SAFE_SERVICE_WORKER_SCOPE, locationHref).href;
 }
 
-function isSafeWorker(worker: ServiceWorker | null, locationHref: string): worker is ServiceWorker {
+export function isSafeWorker(
+  worker: ServiceWorker | null,
+  locationHref: string,
+): worker is ServiceWorker {
   if (!worker) return false;
   try {
     return new URL(worker.scriptURL, locationHref).href === expectedWorkerUrl(locationHref);
@@ -238,20 +262,31 @@ function waitForRedundantWorker(worker: ServiceWorker, timeoutMs: number): Promi
 export async function establishSafePwaRuntime(
   options: SafePwaRuntimeOptions = {},
 ): Promise<SafePwaRuntimeState> {
-  const cacheStorage = resolveCacheStorage(options.cacheStorage);
-  const serviceWorker = resolveServiceWorker(options.serviceWorker);
-  const locationHref = resolveLocationHref(options.locationHref);
   const transitionTimeoutMs = options.transitionTimeoutMs ?? DEFAULT_TRANSITION_TIMEOUT_MS;
+  const report = (phase: PwaCheckPhase) => options.onPhase?.(phase);
+  report('cache');
+  const cacheStorage = resolveCacheStorage(options.cacheStorage);
+  const purge = () => {
+    report('cache');
+    return withStartupDeadline(() => purgeLegacyRuntimeCaches(cacheStorage), transitionTimeoutMs);
+  };
 
   // Remove any already-persisted authenticated response before an update can start.
-  await purgeLegacyRuntimeCaches(cacheStorage);
+  await purge();
 
+  report('registry');
+  const serviceWorker = resolveServiceWorker(options.serviceWorker);
+  const locationHref = resolveLocationHref(options.locationHref);
   if (!serviceWorker) {
-    await purgeLegacyRuntimeCaches(cacheStorage);
+    await purge();
     return 'uncontrolled';
   }
 
-  const registrationsBefore = await readRegistrations(serviceWorker);
+  const registrations = () => {
+    report('registry');
+    return withStartupDeadline(() => readRegistrations(serviceWorker), transitionTimeoutMs);
+  };
+  const registrationsBefore = await registrations();
   const initialController = serviceWorker.controller;
 
   if (options.enableServiceWorker === false) {
@@ -260,7 +295,7 @@ export async function establishSafePwaRuntime(
         '서비스 워커가 비활성화된 환경에서 기존 제어권을 안전하게 해제할 수 없습니다.',
       );
     }
-    await purgeLegacyRuntimeCaches(cacheStorage);
+    await purge();
     return 'uncontrolled';
   }
 
@@ -270,38 +305,47 @@ export async function establishSafePwaRuntime(
       )
     : undefined;
 
+  report('registration');
   try {
-    await serviceWorker.register(SAFE_SERVICE_WORKER_SCRIPT, {
-      scope: SAFE_SERVICE_WORKER_SCOPE,
-      updateViaCache: 'none',
-    });
+    await withStartupDeadline(
+      () =>
+        serviceWorker.register(SAFE_SERVICE_WORKER_SCRIPT, {
+          scope: SAFE_SERVICE_WORKER_SCOPE,
+          updateViaCache: 'none',
+        }),
+      transitionTimeoutMs,
+    );
   } catch (cause) {
-    const registrationsAfterFailure = await readRegistrations(serviceWorker);
+    // A timeout is not proof of a failed registration. Its result may still arrive later.
+    if (cause instanceof PwaSecurityTransitionError) throw cause;
+    const registrationsAfterFailure = await registrations();
     if (
       isSafeWorker(serviceWorker.controller, locationHref) &&
       hasSafeRegistration(registrationsAfterFailure, locationHref)
     ) {
-      await purgeLegacyRuntimeCaches(cacheStorage);
+      await purge();
       return 'controlled';
     }
     if (
       !serviceWorker.controller &&
       !hasApplicableRegistration(registrationsAfterFailure, locationHref)
     ) {
-      await purgeLegacyRuntimeCaches(cacheStorage);
+      await purge();
       return 'uncontrolled';
     }
+    report('registration');
     throw new PwaSecurityTransitionError('안전한 서비스 워커를 등록하지 못했습니다.', { cause });
   }
 
   if (!serviceWorker.controller) {
-    const uncontrolledRegistrations = await readRegistrations(serviceWorker);
+    const uncontrolledRegistrations = await registrations();
     if (hasSafeRegistration(uncontrolledRegistrations, locationHref)) {
-      await purgeLegacyRuntimeCaches(cacheStorage);
+      await purge();
       return 'uncontrolled';
     }
   }
 
+  report('control');
   await waitForSafeController(serviceWorker, locationHref, transitionTimeoutMs);
 
   if (
@@ -310,10 +354,12 @@ export async function establishSafePwaRuntime(
     initialRegistration &&
     new URL(initialRegistration.scope, locationHref).href === expectedWorkerScope(locationHref)
   ) {
+    report('retirement');
     await waitForRedundantWorker(initialController, transitionTimeoutMs);
   }
 
-  const registrationsAfter = await readRegistrations(serviceWorker);
+  const registrationsAfter = await registrations();
+  report('control');
   if (
     !isSafeWorker(serviceWorker.controller, locationHref) ||
     !hasSafeRegistration(registrationsAfter, locationHref)
@@ -323,6 +369,6 @@ export async function establishSafePwaRuntime(
 
   // A legacy worker may have recreated fmr-api while its replacement installed. Purge and
   // verify again only after the safe controller owns fetches and the same-scope worker retired.
-  await purgeLegacyRuntimeCaches(cacheStorage);
+  await purge();
   return 'controlled';
 }

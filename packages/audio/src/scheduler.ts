@@ -70,6 +70,7 @@ export interface ScheduledBeat {
   readonly accent: 0 | 1 | 2;
   readonly isSubdivision: boolean;
   readonly isCountIn: boolean;
+  readonly muted?: boolean;
   readonly countdown?: number;
   readonly measureNumber?: number;
   readonly pass?: number;
@@ -85,10 +86,29 @@ export class BeatQueue {
     return this.beats.length;
   }
 
+  get latestAudioTime(): number | undefined {
+    return this.beats.at(-1)?.audioTime;
+  }
+
   push(beat: ScheduledBeat): void {
-    const index = this.beats.findIndex((candidate) => candidate.audioTime > beat.audioTime);
-    if (index < 0) this.beats.push(beat);
-    else this.beats.splice(index, 0, beat);
+    const last = this.beats.at(-1);
+    if (!last || last.audioTime <= beat.audioTime) {
+      this.beats.push(beat);
+      return;
+    }
+    this.beats.splice(this.boundary(beat.audioTime, true), 0, beat);
+  }
+
+  private boundary(time: number, after = false) {
+    let left = 0,
+      right = this.beats.length;
+    while (left < right) {
+      const mid = Math.floor((left + right) / 2);
+      const at = this.beats[mid]!.audioTime;
+      if (at < time || (after && at === time)) left = mid + 1;
+      else right = mid;
+    }
+    return left;
   }
 
   snapshot(): readonly ScheduledBeat[] {
@@ -98,39 +118,30 @@ export class BeatQueue {
   between(fromAudioTime: number, toAudioTime: number): readonly ScheduledBeat[] {
     assertFiniteNumber(fromAudioTime, 'fromAudioTime');
     assertFiniteNumber(toAudioTime, 'toAudioTime');
-    return this.beats.filter(
-      (beat) => beat.audioTime >= fromAudioTime && beat.audioTime < toAudioTime,
-    );
+    return this.beats.slice(this.boundary(fromAudioTime), this.boundary(toAudioTime));
   }
 
   currentAt(audioTime: number, maxAgeSec = 0.2): ScheduledBeat | null {
     assertFiniteNumber(audioTime, 'audioTime');
     assertFiniteNumber(maxAgeSec, 'maxAgeSec');
-    for (let index = this.beats.length - 1; index >= 0; index -= 1) {
-      const beat = this.beats[index]!;
-      if (beat.audioTime <= audioTime) {
-        return audioTime - beat.audioTime <= maxAgeSec ? beat : null;
-      }
-    }
-    return null;
+    const beat = this.beats[this.boundary(audioTime, true) - 1];
+    return beat && audioTime - beat.audioTime <= maxAgeSec ? beat : null;
   }
 
   nextAtOrAfter(audioTime: number): ScheduledBeat | null {
     assertFiniteNumber(audioTime, 'audioTime');
-    return this.beats.find((beat) => beat.audioTime >= audioTime) ?? null;
+    return this.beats[this.boundary(audioTime)] ?? null;
   }
 
   pruneBefore(audioTime: number): void {
     assertFiniteNumber(audioTime, 'audioTime');
-    const firstRetained = this.beats.findIndex((beat) => beat.audioTime >= audioTime);
-    if (firstRetained < 0) this.beats.length = 0;
-    else if (firstRetained > 0) this.beats.splice(0, firstRetained);
+    const count = this.boundary(audioTime);
+    if (count) this.beats.splice(0, count);
   }
 
   removeFrom(audioTime: number): void {
     assertFiniteNumber(audioTime, 'audioTime');
-    const firstRemoved = this.beats.findIndex((beat) => beat.audioTime >= audioTime);
-    if (firstRemoved >= 0) this.beats.splice(firstRemoved);
+    this.beats.length = this.boundary(audioTime);
   }
 
   clear(): void {
@@ -140,7 +151,7 @@ export class BeatQueue {
 
 export interface SchedulerTimer {
   readonly running: boolean;
-  start(listener: () => void): void;
+  start(listener: () => void, onFailure?: (error: Error) => void): void;
   stop(): void;
 }
 
@@ -149,12 +160,22 @@ const workerTimerScript = `let timer=null;onmessage=(event)=>{if(event.data==='s
 /** A main-thread controller whose cadence is generated inside a Web Worker. */
 export class WorkerSchedulerTimer implements SchedulerTimer {
   private worker: Worker | null = null;
+  private blobUrl?: string | undefined;
+  private releaseScript() {
+    if (this.blobUrl === undefined) return;
+    URL.revokeObjectURL(this.blobUrl);
+    this.blobUrl = undefined;
+  }
+  private startInline(listener: () => void, onFailure?: (error: Error) => void) {
+    const url = 'data:application/javascript,' + encodeURIComponent(workerTimerScript);
+    this.startWorker(new Worker(url), listener, false, onFailure);
+  }
 
   get running(): boolean {
     return this.worker !== null;
   }
 
-  start(listener: () => void): void {
+  start(listener: () => void, onFailure?: (error: Error) => void): void {
     this.stop();
     if (
       typeof Worker === 'undefined' ||
@@ -168,43 +189,82 @@ export class WorkerSchedulerTimer implements SchedulerTimer {
       );
     }
 
-    const url = URL.createObjectURL(
-      new Blob([workerTimerScript], { type: 'application/javascript' }),
-    );
     try {
-      this.startWorker(new Worker(url), listener, globalThis.navigator?.onLine === false);
-    } finally {
-      URL.revokeObjectURL(url);
+      this.blobUrl = URL.createObjectURL(
+        new Blob([workerTimerScript], { type: 'application/javascript' }),
+      );
+      this.startWorker(new Worker(this.blobUrl), listener, true, onFailure);
+    } catch {
+      this.releaseScript();
+      this.startInline(listener, onFailure);
     }
   }
 
-  private startWorker(worker: Worker, listener: () => void, retryOffline = false): void {
+  private startWorker(
+    worker: Worker,
+    listener: () => void,
+    retryInline: boolean,
+    onFailure?: (error: Error) => void,
+  ): void {
     this.worker = worker;
     let receivedTick = false;
     worker.onmessage = ({ data }) => {
       if (worker !== this.worker || data !== 'tick') return;
+      // WebKit may still be fetching the local module after the constructor returns.
+      if (!receivedTick) this.releaseScript();
       receivedTick = true;
       listener();
     };
-    if (retryOffline) {
-      // WebKit can reject a Blob URL offline before starting this local timer.
-      worker.onerror = (event) => {
-        if (worker !== this.worker || receivedTick) return;
+    worker.onerror = (event) => {
+      if (worker !== this.worker) return;
+      this.releaseScript();
+      if (retryInline && !receivedTick) {
         worker.terminate();
         this.worker = null;
         event.preventDefault();
-        const url = 'data:application/javascript,' + encodeURIComponent(workerTimerScript);
-        this.startWorker(new Worker(url), listener);
-      };
+        try {
+          this.startInline(listener, onFailure);
+        } catch (cause) {
+          if (!onFailure) throw cause;
+          onFailure(
+            new AudioEnvironmentError(
+              'worker-unsupported',
+              '박자 예약 타이머를 다시 시작하지 못했습니다.',
+              { cause },
+            ),
+          );
+        }
+      } else if (onFailure) {
+        event.preventDefault();
+        worker.terminate();
+        this.worker = null;
+        onFailure(
+          new AudioEnvironmentError(
+            'worker-unsupported',
+            '박자 예약이 중단되었습니다. 다시 재생하세요.',
+          ),
+        );
+      }
+    };
+    try {
+      worker.postMessage('start');
+    } catch (cause) {
+      this.worker = null;
+      worker.terminate();
+      throw cause;
     }
-    worker.postMessage('start');
   }
 
   stop(): void {
+    this.releaseScript();
     if (this.worker === null) return;
-    this.worker.postMessage('stop');
-    this.worker.terminate();
+    const worker = this.worker;
     this.worker = null;
+    try {
+      worker.postMessage('stop');
+    } finally {
+      worker.terminate();
+    }
   }
 }
 
@@ -214,6 +274,10 @@ export interface SchedulerStartOptions {
   readonly anchorTimelineTimeSec: number;
   readonly anchorAudioTime: number;
   readonly countIn?: readonly CountInBeatLike[];
+  /** Only a free-running local timeline may move its anchor during setup. */
+  readonly localLeadSec?: number;
+  /** A synchronized transport must rejoin at a different boundary instead. */
+  readonly requireFirstBeat?: boolean;
 }
 
 export interface LookaheadSchedulerOptions {
@@ -233,6 +297,10 @@ export class LookaheadScheduler {
   readonly beatQueue: BeatQueue;
   onScheduledBeat: ((beat: ScheduledBeat) => void) | null = null;
   onEnded: (() => void) | null = null;
+  onError: ((error: Error) => void) | null = null;
+  onMissedBeat: ((beat: ScheduledBeat, observedAudioTime: number) => void) | null = null;
+  missedClickCount = 0;
+  private nextBeat = 0;
 
   private readonly timer: SchedulerTimer;
   private readonly lookaheadSec: number;
@@ -259,25 +327,56 @@ export class LookaheadScheduler {
     return this.running;
   }
 
-  start(options: SchedulerStartOptions): void {
+  start(options: SchedulerStartOptions): number {
     this.stop();
     validateStartOptions(options);
+    this.missedClickCount = 0;
     this.tones = this.prepareTones(options);
     this.pending = flattenSchedule(options);
     this.endAudioTime = Math.max(
       options.anchorAudioTime + options.timeline.totalDurationSec - options.anchorTimelineTimeSec,
-      maximumAudioTime(this.pending) ?? Number.NEGATIVE_INFINITY,
+      this.pending.at(-1)?.scheduled.audioTime ?? Number.NEGATIVE_INFINITY,
     );
     this.running = true;
     try {
-      this.timer.start(() => this.tick());
+      this.timer.start(
+        () => {
+          try {
+            this.tick();
+          } catch (error) {
+            this.fail(error);
+          }
+        },
+        (error) => this.fail(error),
+      );
+      const earliest = options.anchorAudioTime + Math.min(0, options.countIn?.[0]?.timeSec ?? 0);
+      const now = this.engine.now();
+      let adjustment = 0;
+      if (options.localLeadSec !== undefined && earliest < now + 0.04) {
+        adjustment = now + positive(options.localLeadSec, 'localLeadSec') - earliest;
+        this.pending = this.pending.map((p) => ({
+          ...p,
+          scheduled: { ...p.scheduled, audioTime: p.scheduled.audioTime + adjustment },
+        }));
+        this.tones = this.tones.map((t) => ({ ...t, audioTime: t.audioTime + adjustment }));
+        this.endAudioTime += adjustment;
+      }
+      if (options.requireFirstBeat && earliest < now)
+        throw new AudioEnvironmentError('start-boundary-expired', '첫 박 예약 시각이 지났습니다.');
+      this.tick();
+      return options.anchorAudioTime + adjustment;
     } catch (error) {
-      this.running = false;
-      this.pending = [];
-      this.endAudioTime = null;
+      this.stop();
       throw error;
     }
-    this.tick();
+  }
+
+  private fail(error: unknown) {
+    if (!this.running) return;
+    this.stop();
+    this.onError?.(
+      error instanceof Error ? error : new Error('재생 예약이 중단되었습니다.', { cause: error }),
+    );
   }
 
   tick(): void {
@@ -309,33 +408,45 @@ export class LookaheadScheduler {
     }
     let consumed = 0;
     const due: PendingBeat[] = [];
-    for (const pending of this.pending) {
+    for (let index = this.nextBeat; index < this.pending.length; index++) {
+      const pending = this.pending[index]!;
       const beat = pending.scheduled;
       if (beat.audioTime > horizon + Number.EPSILON) break;
       consumed += 1;
-      if (beat.audioTime < now - this.lateToleranceSec) continue;
+      if (beat.audioTime < now - this.lateToleranceSec) {
+        if (!pending.muted) {
+          this.missedClickCount += 1;
+          this.onMissedBeat?.(beat, now);
+        }
+        continue;
+      }
       due.push(pending);
     }
     const audible = due.filter((beat) => !beat.muted);
-    if (canScheduleAudioBatch(this.engine) && audible.length > 0) {
+    if (
+      canScheduleAudioBatch(this.engine) &&
+      (audible.length > 0 || (consumed > 0 && this.engine.schedulingStrategy === 'entireTimeline'))
+    ) {
       this.engine.scheduleClicks(
         audible.map(({ scheduled }) => ({
           atAudioTime: scheduled.audioTime,
           kind: scheduled.kind,
         })),
+        this.endAudioTime ?? undefined,
       );
     } else {
       for (const { scheduled } of audible)
         this.engine.scheduleClick(scheduled.audioTime, scheduled.kind);
     }
-    for (const { scheduled: beat } of due) {
+    for (const { scheduled, muted } of due) {
+      const beat = muted ? { ...scheduled, muted: true } : scheduled;
       this.beatQueue.push(beat);
       this.onScheduledBeat?.(beat);
     }
-    if (consumed > 0) this.pending = this.pending.slice(consumed);
+    this.nextBeat += consumed;
 
     if (
-      this.pending.length === 0 &&
+      this.nextBeat >= this.pending.length &&
       (this.endAudioTime === null || now >= this.endAudioTime + this.endTailSec)
     ) {
       this.finish();
@@ -359,9 +470,16 @@ export class LookaheadScheduler {
     validateStartOptions(replacement);
     const replacementTones = this.prepareTones(replacement);
 
-    const scheduledAcrossBoundary = this.beatQueue
-      .snapshot()
-      .some((beat) => beat.audioTime >= transitionAudioTime);
+    const incoming = flattenSchedule(replacement).filter(
+      ({ scheduled }) => scheduled.audioTime >= transitionAudioTime - Number.EPSILON,
+    );
+    if (transitionAudioTime < this.engine.now() - this.lateToleranceSec) {
+      throw new AudioEnvironmentError(
+        'timeline-transition-unavailable',
+        'The measure boundary passed while preparing replacement clicks.',
+      );
+    }
+    const scheduledAcrossBoundary = this.beatQueue.nextAtOrAfter(transitionAudioTime) !== null;
     if (scheduledAcrossBoundary && !canCancelScheduledAudio(this.engine)) {
       throw new AudioEnvironmentError(
         'timeline-transition-unavailable',
@@ -382,12 +500,10 @@ export class LookaheadScheduler {
     this.tones = [...retainedTones, ...replacementTones];
     this.nextTone = 0;
 
-    const retained = this.pending.filter(
-      ({ scheduled }) => scheduled.audioTime < transitionAudioTime,
-    );
-    const incoming = flattenSchedule(replacement).filter(
-      ({ scheduled }) => scheduled.audioTime >= transitionAudioTime - Number.EPSILON,
-    );
+    const retained = this.pending
+      .slice(this.nextBeat)
+      .filter(({ scheduled }) => scheduled.audioTime < transitionAudioTime);
+    this.nextBeat = 0;
     this.pending = [...retained, ...incoming].sort(
       (left, right) => left.scheduled.audioTime - right.scheduled.audioTime,
     );
@@ -395,7 +511,8 @@ export class LookaheadScheduler {
       replacement.anchorAudioTime +
         replacement.timeline.totalDurationSec -
         replacement.anchorTimelineTimeSec,
-      maximumAudioTime(this.pending, this.beatQueue.snapshot()) ?? Number.NEGATIVE_INFINITY,
+      this.pending.at(-1)?.scheduled.audioTime ?? Number.NEGATIVE_INFINITY,
+      this.beatQueue.latestAudioTime ?? Number.NEGATIVE_INFINITY,
     );
     this.tick();
   }
@@ -407,6 +524,7 @@ export class LookaheadScheduler {
     this.timer.stop();
     this.running = false;
     this.pending = [];
+    this.nextBeat = 0;
     this.endAudioTime = null;
     this.tones = [];
     this.nextTone = 0;
@@ -451,6 +569,7 @@ export class LookaheadScheduler {
     this.timer.stop();
     this.running = false;
     this.pending = [];
+    this.nextBeat = 0;
     this.tones = [];
     this.nextTone = 0;
     this.onEnded?.();
@@ -467,7 +586,7 @@ function flattenSchedule(options: SchedulerStartOptions): PendingBeat[] {
       audioTime,
       timelineTimeSec: options.anchorTimelineTimeSec + countIn.timeSec,
       kind: 'countIn' as const,
-      accent: countIn.accent ?? (index === 0 ? (2 as const) : (0 as const)),
+      accent: countIn.accent ?? (index === 0 ? (2 as const) : (1 as const)),
       isSubdivision: false,
       isCountIn: true,
     };
@@ -483,9 +602,10 @@ function flattenSchedule(options: SchedulerStartOptions): PendingBeat[] {
         beat.timeSec,
         `timeline.entries[${entryIndex}].beats[${beatIndex}].timeSec`,
       );
-      const audioTime = options.anchorAudioTime + beat.timeSec - options.anchorTimelineTimeSec;
+      const audioTime = options.anchorAudioTime + (beat.timeSec - options.anchorTimelineTimeSec);
       result.push({
-        muted: options.timeline.withBeatClicks === false,
+        muted:
+          options.timeline.withBeatClicks === false || (!beat.isSubdivision && beat.accent === 0),
         scheduled: {
           id: `timeline:${entryIndex}:${beatIndex}:${audioTime}`,
           audioTime,
@@ -510,7 +630,7 @@ function flattenSchedule(options: SchedulerStartOptions): PendingBeat[] {
         beat.timeSec,
         `timeline.entries[${entryIndex}].resumeCountIn[${cueIndex}].timeSec`,
       );
-      const audioTime = options.anchorAudioTime + beat.timeSec - options.anchorTimelineTimeSec;
+      const audioTime = options.anchorAudioTime + (beat.timeSec - options.anchorTimelineTimeSec);
       result.push({
         scheduled: {
           id: `resume-count-in:${entryIndex}:${cueIndex}:${audioTime}`,
@@ -542,16 +662,6 @@ function validateStartOptions(options: SchedulerStartOptions): void {
   assertFiniteNumber(options.anchorTimelineTimeSec, 'anchorTimelineTimeSec');
   assertFiniteNumber(options.anchorAudioTime, 'anchorAudioTime');
   assertFiniteNumber(options.timeline.totalDurationSec, 'timeline.totalDurationSec');
-}
-
-function maximumAudioTime(
-  pending: readonly PendingBeat[],
-  queued: readonly ScheduledBeat[] = [],
-): number | null {
-  let maximum = Number.NEGATIVE_INFINITY;
-  for (const value of pending) maximum = Math.max(maximum, value.scheduled.audioTime);
-  for (const value of queued) maximum = Math.max(maximum, value.audioTime);
-  return maximum === Number.NEGATIVE_INFINITY ? null : maximum;
 }
 
 function positive(value: number, label: string): number {

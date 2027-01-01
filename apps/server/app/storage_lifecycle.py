@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, or_, select
 from sqlalchemy.orm import Session
 
 from .config import Settings
@@ -49,9 +52,36 @@ def enqueue_storage_deletion(
 ) -> StorageDeletionJob:
     """Create or reopen a durable deletion without contacting object storage."""
 
-    existing = db.scalar(
-        select(StorageDeletionJob).where(StorageDeletionJob.storage_key == storage_key).with_for_update()
-    )
+    return _enqueue_batch(db, {storage_key: guard_until}, reason, now)[0]
+
+
+def _enqueue_batch(
+    db: Session, entries: dict[str, datetime | None], reason: str, now: datetime
+) -> list[StorageDeletionJob]:
+    jobs: list[StorageDeletionJob] = []
+    # Keep locks globally ordered and below SQLite's bind-parameter limit.
+    for keys in batched(sorted(entries), 400, strict=False):
+        rows = db.scalars(
+            select(StorageDeletionJob)
+            .where(StorageDeletionJob.storage_key.in_(keys))
+            .order_by(StorageDeletionJob.storage_key)
+            .with_for_update()
+        ).all()
+        existing = {row.storage_key: row for row in rows}
+        for key in keys:
+            job = _prepare_job(existing.get(key), key, reason, now, entries[key])
+            jobs.append(job)
+    db.add_all(jobs)
+    return jobs
+
+
+def _prepare_job(
+    existing: StorageDeletionJob | None,
+    storage_key: str,
+    reason: str,
+    now: datetime,
+    guard_until: datetime | None,
+) -> StorageDeletionJob:
     if existing is None:
         job = StorageDeletionJob(
             storage_key=storage_key,
@@ -61,7 +91,6 @@ def enqueue_storage_deletion(
             next_attempt_at=now,
             guard_until=guard_until,
         )
-        db.add(job)
         return job
 
     existing.reason = reason
@@ -78,17 +107,24 @@ def enqueue_storage_deletion(
     return existing
 
 
+def upload_deadline(score: Score, settings: Settings) -> datetime:
+    if score.upload_expires_at is not None:
+        return _as_utc(score.upload_expires_at)
+    return _as_utc(score.created_at) + timedelta(seconds=settings.legacy_pending_upload_ttl_seconds)
+
+
+def completion_deadline(score: Score, settings: Settings) -> datetime:
+    return upload_deadline(score, settings) + timedelta(seconds=settings.pending_upload_grace_seconds)
+
+
 def _staging_guard_until(score: Score, settings: Settings) -> datetime | None:
     if score.staging_key is None and score.upload_status != "pending":
         return None
-    if score.upload_expires_at is not None:
-        capability_expires = _as_utc(score.upload_expires_at)
-        capability_expires += timedelta(seconds=settings.pending_upload_grace_seconds)
-    else:
-        capability_expires = _as_utc(score.created_at) + timedelta(
-            seconds=settings.legacy_pending_upload_ttl_seconds
-        )
-    return capability_expires + timedelta(seconds=settings.late_upload_guard_seconds)
+    # The local PUT must lock and recheck a pending row immediately before
+    # publishing. A presigned S3 writer can outlive that database transition.
+    if settings.storage_backend == "local":
+        return None
+    return completion_deadline(score, settings) + timedelta(seconds=settings.late_upload_guard_seconds)
 
 
 def enqueue_score_deletions(
@@ -112,16 +148,7 @@ def enqueue_score_deletions(
                 entries.get(score.staging_key),
                 _staging_guard_until(score, settings),
             )
-    return [
-        enqueue_storage_deletion(
-            db,
-            storage_key,
-            reason=reason,
-            now=queued_at,
-            guard_until=guard_until,
-        )
-        for storage_key, guard_until in sorted(entries.items())
-    ]
+    return _enqueue_batch(db, entries, reason, queued_at)
 
 
 def enqueue_promoted_staging_deletion(
@@ -165,6 +192,7 @@ class StorageLifecycleWorker:
         self.clock = clock
         self.worker_id = worker_id or str(uuid.uuid4())
         self._stop = asyncio.Event()
+        self._inflight: threading.Thread | None = None
         self._task: asyncio.Task[None] | None = None
 
     @property
@@ -197,19 +225,56 @@ class StorageLifecycleWorker:
                 )
 
     def run_once(self) -> int:
-        self.reap_stale_pending_scores()
+        if self._stop.is_set() or (self._inflight and self._inflight.is_alive()):
+            return 0
+        for cleanup in (self.reap_stale_pending_scores, self._remove_expired_files, self._prune_history):
+            if self._stop.is_set():
+                return 0
+            try:
+                cleanup()
+            except Exception as exc:
+                logger.error("Storage maintenance %s failed (%s)", cleanup.__name__, type(exc).__name__)
+        processed = 0
+        for _ in range(self.settings.storage_delete_batch_size):
+            if self._stop.is_set():
+                break
+            # Claim only when a writer is available. There is no queue of leases
+            # waiting behind a slow network operation or a shutdown request.
+            claims = self.claim_due_deletions(limit=1)
+            if not claims:
+                break
+            self._process_claim(claims[0])
+            processed += 1
+            if self._inflight and self._inflight.is_alive():
+                break
+        return processed
+
+    def _remove_expired_files(self) -> None:
         if isinstance(self.storage, LocalObjectStorage):
             before = _as_utc(self.clock()) - timedelta(seconds=self.settings.local_upload_temp_ttl_seconds)
             self.storage.cleanup_temporary_uploads(before)
-        claimed = self.claim_due_deletions()
-        for job in claimed:
-            self._process_claim(job)
-        return len(claimed)
+
+    def _prune_history(self) -> None:
+        retention = self.settings.storage_completed_retention_days
+        if not retention:
+            return
+        before = _as_utc(self.clock()) - timedelta(days=retention)
+        with self.database.session_factory() as db:
+            jobs = db.scalars(
+                select(StorageDeletionJob)
+                .where(StorageDeletionJob.status == "completed", StorageDeletionJob.completed_at < before)
+                .order_by(StorageDeletionJob.completed_at, StorageDeletionJob.id)
+                .limit(self.settings.storage_delete_batch_size)
+                .with_for_update(skip_locked=True)
+            ).all()
+            for job in jobs:
+                db.delete(job)
+            db.commit()
 
     def reap_stale_pending_scores(self) -> int:
         now = _as_utc(self.clock())
         signed_cutoff = now - timedelta(seconds=self.settings.pending_upload_grace_seconds)
-        legacy_cutoff = now - timedelta(seconds=self.settings.legacy_pending_upload_ttl_seconds)
+        legacy_cutoff = signed_cutoff - timedelta(seconds=self.settings.legacy_pending_upload_ttl_seconds)
         with self.database.session_factory() as db:
             rows = db.scalars(
                 select(Score)
@@ -230,19 +295,13 @@ class StorageLifecycleWorker:
                 .limit(self.settings.storage_delete_batch_size)
                 .with_for_update(skip_locked=True)
             ).all()
+            enqueue_score_deletions(db, rows, self.settings, reason="stale-pending", now=now)
             for score in rows:
-                enqueue_score_deletions(
-                    db,
-                    [score],
-                    self.settings,
-                    reason="stale-pending",
-                    now=now,
-                )
                 db.delete(score)
             db.commit()
             return len(rows)
 
-    def claim_due_deletions(self) -> list[ClaimedDeletion]:
+    def claim_due_deletions(self, *, limit: int | None = None) -> list[ClaimedDeletion]:
         now = _as_utc(self.clock())
         lease_expires_at = now + timedelta(seconds=self.settings.storage_delete_lease_seconds)
         with self.database.session_factory() as db:
@@ -261,11 +320,19 @@ class StorageLifecycleWorker:
                     )
                 )
                 .order_by(
+                    case(
+                        (
+                            StorageDeletionJob.guard_until.is_not(None)
+                            & (StorageDeletionJob.guard_until > now),
+                            1,
+                        ),
+                        else_=0,
+                    ),
                     StorageDeletionJob.next_attempt_at,
                     StorageDeletionJob.created_at,
                     StorageDeletionJob.id,
                 )
-                .limit(self.settings.storage_delete_batch_size)
+                .limit(limit or self.settings.storage_delete_batch_size)
                 .with_for_update(skip_locked=True)
             ).all()
             claimed: list[ClaimedDeletion] = []
@@ -277,18 +344,66 @@ class StorageLifecycleWorker:
             db.commit()
             return claimed
 
+    def _renew(self, job_id: str) -> bool:
+        now = _as_utc(self.clock())
+        with self.database.session_factory() as db:
+            job = self._leased_job(db, job_id)
+            if not job or not job.lease_expires_at or _as_utc(job.lease_expires_at) <= now:
+                return False
+            if self._stop.is_set():
+                job.status = "pending"
+                job.lease_owner = None
+                job.lease_expires_at = None
+                job.next_attempt_at = now
+                db.commit()
+                return False
+            job.lease_expires_at = now + timedelta(seconds=self.settings.storage_delete_lease_seconds)
+            db.commit()
+            return True
+
     def _process_claim(self, claimed: ClaimedDeletion) -> None:
-        try:
-            self.storage.delete(claimed.storage_key)
-        except Exception as exc:
-            self._finalize_failure(claimed.id, exc)
+        if not self._renew(claimed.id):
+            return
+        failure: list[Exception] = []
+
+        def delete_object() -> None:
+            try:
+                self.storage.delete(claimed.storage_key)
+            except Exception as exc:
+                failure.append(exc)
+
+        # A blocking file driver cannot be cancelled safely. Keep at most one
+        # outstanding operation per worker. An interrupted lease is recovered by
+        # the normal retry path, never acknowledged on an unknown result.
+        work = threading.Thread(target=delete_object, daemon=True, name="fmr-storage-delete")
+        self._inflight = work
+        # Only a delete sent after the guard can cover every in-flight upload.
+        # A provider may apply the delete long before it returns a response.
+        dispatched_at = _as_utc(self.clock())
+        work.start()
+        started = time.monotonic()
+        interval = self.settings.storage_delete_lease_seconds / 3
+        renew_at = started + interval
+        while work.is_alive():
+            work.join(timeout=min(0.2, interval))
+            if not work.is_alive():
+                break
+            now = time.monotonic()
+            if self._stop.is_set() or now - started >= self.settings.storage_delete_timeout_seconds:
+                logger.warning("Storage deletion left for lease recovery (%s)", claimed.id)
+                return
+            if now >= renew_at:
+                if not self._renew(claimed.id):
+                    return
+                renew_at = now + interval
+        self._inflight = None
+        if failure:
+            self._finalize_failure(claimed.id, failure[0])
             logger.warning(
-                "Storage deletion retry scheduled for job %s (%s)",
-                claimed.id,
-                type(exc).__name__,
+                "Storage deletion retry scheduled for job %s (%s)", claimed.id, type(failure[0]).__name__
             )
             return
-        self._finalize_success(claimed.id)
+        self._finalize_success(claimed.id, dispatched_at)
 
     def _leased_job(self, db: Session, job_id: str) -> StorageDeletionJob | None:
         return db.scalar(
@@ -301,7 +416,7 @@ class StorageLifecycleWorker:
             .with_for_update()
         )
 
-    def _finalize_success(self, job_id: str) -> None:
+    def _finalize_success(self, job_id: str, dispatched_at: datetime) -> None:
         now = _as_utc(self.clock())
         with self.database.session_factory() as db:
             row = self._leased_job(db, job_id)
@@ -312,7 +427,7 @@ class StorageLifecycleWorker:
             row.lease_owner = None
             row.lease_expires_at = None
             row.last_error = None
-            if guard_until is not None and now < guard_until:
+            if guard_until is not None and dispatched_at < guard_until:
                 row.status = "pending"
                 row.next_attempt_at = min(
                     now + timedelta(seconds=self.settings.staging_redelete_interval_seconds),

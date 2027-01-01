@@ -6,8 +6,11 @@ export interface BeatFrame {
   progress: number;
   accent: 0 | 1 | 2;
   isSubdivision?: boolean;
+  subdivisionIndex?: number;
   isCountIn?: boolean;
   countInValue?: number;
+  countInMeasure?: number;
+  countInMeasures?: number;
   measureNumber?: number;
   isWaiting?: boolean;
   isResting?: boolean;
@@ -239,8 +242,12 @@ function drawFrame(
     context.textAlign = 'center';
     context.textBaseline = 'middle';
     context.fillStyle = css('--text', '#f4f1e8');
-    context.font = `500 ${Math.max(18, Math.min(48, width / 7, height * 0.4))}px 'Pretendard Variable', sans-serif`;
-    context.fillText(frame.isResting ? '숨 고르기' : '페르마타', width / 2, height / 2);
+    context.font = `500 ${Math.max(18, Math.min(48, width / 9, height * 0.4))}px 'Pretendard Variable', sans-serif`;
+    context.fillText(
+      frame.isResting ? '숨 고르기' : String(frame.beatIndex + 1) + '박 페르마타',
+      width / 2,
+      height / 2,
+    );
     return;
   }
 
@@ -301,10 +308,13 @@ function drawFrame(
     const current = !frame.isWaiting && beatIndex === activeBeatIndex;
     const x = startX + slot * (radius * 2 + gap);
     const downbeat = beatIndex === 0;
-    const emphasized = downbeat || frame.accent === 2;
-    const currentRadius = current
-      ? Math.min(radius * (downbeat ? 1.18 : 1.1), radius + (downbeat ? 10 : 7))
-      : radius;
+    const subdivision = current && frame.isSubdivision;
+    const emphasized = !subdivision && (downbeat || frame.accent === 2);
+    const currentRadius = subdivision
+      ? radius * 0.9
+      : current
+        ? Math.min(radius * (downbeat ? 1.18 : 1.1), radius + (downbeat ? 10 : 7))
+        : radius;
     context.beginPath();
     context.arc(x, y, currentRadius, 0, Math.PI * 2);
     context.fillStyle = current
@@ -313,7 +323,7 @@ function drawFrame(
         : css('--beat', '#f4f1e8')
       : css('--surface-raised', '#1c1f26');
     context.fill();
-    context.lineWidth = current ? Math.max(3, Math.min(5, radius * 0.1)) : 2;
+    context.lineWidth = subdivision ? 2 : current ? Math.max(3, Math.min(5, radius * 0.1)) : 2;
     context.strokeStyle = current ? css('--text', '#f4f1e8') : css('--control-border', '#626a78');
     context.stroke();
 
@@ -324,6 +334,18 @@ function drawFrame(
       : css('--text-secondary', '#a8adb8');
     context.font = `600 ${Math.max(12, Math.min(26, radius * 0.52))}px 'Pretendard Variable', sans-serif`;
     context.fillText(String(beatIndex + 1), x, y + 1);
+    if (subdivision) {
+      // Keep the primary beat numeral stable. Short ticks below its baseline
+      // identify the second, third and fourth subdivisions without motion.
+      const ticks = Math.min(3, Math.max(1, frame.subdivisionIndex ?? 1));
+      for (let i = 0; i < ticks; i++)
+        context.fillRect(
+          x + (i - (ticks - 1) / 2) * 4 - 1,
+          y + radius * 0.52,
+          2,
+          Math.max(2, radius * 0.14),
+        );
+    }
   }
 
   if (pageStart > 0 || pageEnd < count) {
@@ -365,7 +387,9 @@ export function BeatVisualizer({
   const announcementRef = useRef('');
   const boundaryActiveRef = useRef(false);
   const lastAnnouncedRef = useRef('');
-  const [countIn, setCountIn] = useState<{ value: number; measure: number } | null>(null);
+  const [countIn, setCountIn] = useState<{ value: number; measure: number; label: string } | null>(
+    null,
+  );
   const countInRef = useRef(countIn);
 
   useEffect(() => {
@@ -377,7 +401,7 @@ export function BeatVisualizer({
     if (!canvas) return;
     const context = canvas.getContext('2d');
     if (!context) return;
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
     let animationFrame = 0;
 
     const render = (scheduleNext: boolean) => {
@@ -393,6 +417,12 @@ export function BeatVisualizer({
         canvas.height = Math.round(height * ratio);
       }
       const frame = sourceRef.current();
+      const countInLabel =
+        frame.countInMeasures === 2
+          ? frame.countInMeasure === 1
+            ? '예비박 1/2마디'
+            : '마지막 예비 마디'
+          : '예비박';
       const nextCountIn =
         running &&
         countInDisplay === 'overlay' &&
@@ -401,10 +431,15 @@ export function BeatVisualizer({
         !frame.isResting &&
         !frame.isFermata &&
         frame.countInValue !== undefined
-          ? { value: frame.countInValue - 1, measure: frame.measureNumber ?? 1 }
+          ? {
+              value: frame.countInValue - 1,
+              measure: frame.measureNumber ?? 1,
+              label: countInLabel,
+            }
           : null;
       if (
         nextCountIn?.value !== countInRef.current?.value ||
+        nextCountIn?.label !== countInRef.current?.label ||
         nextCountIn?.measure !== countInRef.current?.measure
       ) {
         countInRef.current = nextCountIn;
@@ -416,7 +451,7 @@ export function BeatVisualizer({
         width,
         height,
         frame,
-        reduced,
+        motion.matches,
         running,
         variant,
         showProgress,
@@ -429,22 +464,25 @@ export function BeatVisualizer({
         frame.isResting || frame.isFermata
           ? {
               key: `${frame.isResting ? 'breath' : 'fermata'}:${frame.measureNumber ?? 1}`,
-              text: frame.isResting ? '숨 고르기' : '페르마타',
+              text: frame.isResting ? '숨 고르기' : String(frame.beatIndex + 1) + '박 페르마타',
             }
           : frame.isCountIn
             ? frame.countInValue === undefined
               ? null
               : {
-                  key: `count-in:${frame.countInValue}`,
+                  key: countInLabel + ':' + frame.countInValue,
                   text:
                     countInDisplay === 'overlay'
-                      ? `예비박 ${frame.countInValue - 1}, ${frame.measureNumber ?? 1}마디에서 시작`
-                      : `예비박 ${frame.countInValue}`,
+                      ? `${countInLabel} ${frame.countInValue - 1}, ${frame.measureNumber ?? 1}마디에서 시작`
+                      : `${countInLabel} ${frame.countInValue}`,
                 }
             : frame.beatIndex === 0 && !frame.isSubdivision
               ? {
-                  key: `measure:${frame.measureNumber ?? 1}`,
-                  text: `${frame.measureNumber ?? 1}마디 시작`,
+                  key: 'measure:' + frame.measureNumber + ':' + frame.pass,
+                  text:
+                    String(frame.measureNumber ?? 1) +
+                    '마디 시작' +
+                    ((frame.pass ?? 1) > 1 ? ' · ' + frame.pass + '회차' : ''),
                 }
               : null;
       if (
@@ -484,6 +522,7 @@ export function BeatVisualizer({
       typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(renderWhenIdle);
     resizeObserver?.observe(canvas);
     window.addEventListener('resize', renderWhenIdle);
+    motion.addEventListener?.('change', renderWhenIdle);
 
     const themeObserver =
       typeof MutationObserver === 'undefined'
@@ -501,6 +540,7 @@ export function BeatVisualizer({
       resizeObserver?.disconnect();
       themeObserver?.disconnect();
       window.removeEventListener('resize', renderWhenIdle);
+      motion.removeEventListener?.('change', renderWhenIdle);
     };
   }, [
     frameSource,
@@ -529,7 +569,7 @@ export function BeatVisualizer({
       {running && countInDisplay === 'overlay' && countIn ? (
         <div className="fmr-count-in" aria-hidden="true">
           <div className="fmr-count-in__card">
-            <span className="fmr-count-in__label">예비박</span>
+            <span className="fmr-count-in__label">{countIn.label}</span>
             <strong className="fmr-count-in__value fmr-tabular">{countIn.value}</strong>
             <span className="fmr-count-in__destination">{countIn.measure}마디에서 시작</span>
           </div>

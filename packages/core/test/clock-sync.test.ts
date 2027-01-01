@@ -145,6 +145,23 @@ describe('clock offset estimation', () => {
     expect(rejected.state.acceptedSamples).toBe(2);
   });
 
+  it('counts a second slow probe as part of the same interval without weighting it twice', () => {
+    const estimator = new ClockSyncEstimator({ initialBurstSize: 1 });
+    estimator.initialize([symmetricSample(0, 4, 1000)]);
+    for (let period = 1; period < 8; period++) {
+      const sentAt = period * 10_000;
+      expect(estimator.observe(symmetricSample(sentAt, 90, 1200)).accepted).toBe(false);
+      const delayed = estimator.observe(symmetricSample(sentAt + 390, 80, 1200), {
+        retryOfLastInterval: true,
+      });
+      expect(delayed).toMatchObject({ accepted: false, state: { minRttMs: 4, offsetMs: 1000 } });
+    }
+    expect(estimator.observe(symmetricSample(80_000, 90, 1005))).toMatchObject({
+      accepted: true,
+      state: { offsetMs: 1001, minRttMs: 80, acceptedSamples: 2 },
+    });
+  });
+
   it('rejects isolated delay spikes and recovers after a sustained switch to a slower link', () => {
     const estimator = new ClockSyncEstimator({ initialBurstSize: 1 });
     estimator.initialize([symmetricSample(0, 4, 1_000)]);

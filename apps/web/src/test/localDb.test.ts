@@ -3,6 +3,9 @@ import { deleteDB, openDB, type DBSchema } from 'idb';
 import { describe, expect, it, vi } from 'vitest';
 import {
   localDb,
+  listDownloads,
+  clearDownloads,
+  storageEstimate,
   type CachedPracticeLog,
   type DeviceCalibration,
   type LocalAnnotation,
@@ -61,19 +64,16 @@ function openLegacyDatabase() {
 }
 
 describe('offline storage', () => {
-  it('aborts a broken v2 migration, then purges unscoped remote rows before v3 opens', async () => {
+  it('recovers a mixed v2 database in place, isolating only positively identified local damage', async () => {
     await deleteDB(DB_NAME);
-    let legacy = await openLegacyDatabase();
+    const legacy = await openLegacyDatabase();
     await legacy.put('scores', { id: 'broken-cache-row' } as unknown as LocalScore);
-    legacy.close();
-
-    await expect(localDb.listTempoMaps()).rejects.toBeDefined();
-    const afterAbort = await openDB(DB_NAME);
-    expect(afterAbort.version).toBe(2);
-    afterAbort.close();
-
-    await deleteDB(DB_NAME);
-    legacy = await openLegacyDatabase();
+    await legacy.put('scores', {
+      id: 'broken-private',
+      repertoireItemId: 'local',
+      name: 'violin.pdf',
+    } as LocalScore);
+    await legacy.put('tempoMaps', { id: 'broken-unknown' } as unknown as TempoMap);
     const localMap = createDefaultTempoMap();
     const remoteMap = {
       ...createDefaultTempoMap('legacy-remote-repertoire'),
@@ -140,12 +140,87 @@ describe('offline storage', () => {
     await expect(localDb.listAnnotations(localScore.id)).resolves.toEqual([localAnnotation]);
     await expect(localDb.getTempoMap(remoteMap.id)).resolves.toBeUndefined();
     await expect(localDb.getScore(remoteScore.id)).resolves.toBeUndefined();
+    const recovered = await openDB(DB_NAME);
+    expect(recovered.version).toBe(6);
+    expect(await recovered.getAll('legacyRecovery')).toEqual([
+      {
+        kind: 'scores',
+        data: { id: 'broken-private', repertoireItemId: 'local', name: 'violin.pdf' },
+      },
+    ]);
+    recovered.close();
+    for (const scope of [undefined, USER_A, USER_B]) {
+      expect(await localDb.getScore('broken-cache-row', scope)).toBeUndefined();
+      expect(await localDb.getTempoMap('broken-unknown', scope)).toBeUndefined();
+      expect(await localDb.getScore(remoteScore.id, scope)).toBeUndefined();
+    }
     await expect(localDb.getMeasureMap(remoteScore.id)).resolves.toBeUndefined();
     await expect(localDb.listAnnotations(remoteScore.id)).resolves.toEqual([]);
     await expect(
       localDb.getPracticeLogSnapshot(remoteScore.repertoireItemId, USER_A),
     ).resolves.toBeUndefined();
   });
+
+  it.each([undefined, USER_A])(
+    'updates the original and its measure offsets atomically for %j',
+    async (scope) => {
+      const score: LocalScore = {
+        id: 'atomic-local-settings',
+        repertoireItemId: scope ? 'song-id' : 'local:atomic-local-settings',
+        name: 'piano.pdf',
+        kind: 'part',
+        instrument: 'Piano',
+        mimeType: 'application/pdf',
+        blob: new Blob(['data']),
+        updatedAt: new Date().toISOString(),
+      };
+      const map: LocalMeasureMap = {
+        scoreId: score.id,
+        regions: [],
+        measureNumberOffset: 1,
+        updatedAt: score.updatedAt,
+      };
+      await localDb.putScoreSettings(score, map, scope);
+      const changed = { ...score, instrument: 'Flute' };
+      const changedMap = { ...map, measureNumberOffset: 3 };
+      for (const failed of ['score', 'map']) {
+        const unclonable = { badValue: () => undefined };
+        await expect(
+          localDb.putScoreSettings(
+            failed === 'score' ? { ...changed, ...unclonable } : changed,
+            failed === 'map' ? { ...changedMap, ...unclonable } : changedMap,
+            scope,
+          ),
+        ).rejects.toMatchObject({ name: 'DataCloneError' });
+        await expect(localDb.getScoreSettings(score.id, scope)).resolves.toMatchObject({
+          score: { instrument: 'Piano' },
+          map: { measureNumberOffset: 1 },
+        });
+      }
+      await localDb.putScoreSettings(changed, changedMap, scope);
+      await expect(localDb.getScoreSettings(score.id, scope)).resolves.toMatchObject({
+        score: { instrument: 'Flute' },
+        map: { measureNumberOffset: 3 },
+      });
+      if (!scope)
+        expect((await localDb.listScoreSummaries()).some((row) => row.id === score.id)).toBe(true);
+      await localDb.putScoreSettings(score, undefined, scope);
+      const empty = await localDb.getScoreSettings(score.id, scope);
+      expect(empty.map).toBeUndefined();
+      if (scope) {
+        expect(empty.mapSavedAt).toEqual(expect.any(String));
+        expect(empty.score).not.toHaveProperty('emptyMapSavedAt');
+        await localDb.putScoreSettings(changed, changedMap, scope);
+        const full = await localDb.getScoreSettings(score.id, scope);
+        expect(full.mapSavedAt).toEqual(expect.any(String));
+        expect(full.map).not.toHaveProperty('mapSavedAt');
+        await localDb.putScoreSettings(score, undefined, scope);
+        await localDb.putScore(score, scope);
+        expect((await localDb.getScoreSettings(score.id, scope)).mapSavedAt).toBeUndefined();
+      }
+      await localDb.deleteScore(score.id, scope);
+    },
+  );
 
   it('round-trips a tempo map through IndexedDB', async () => {
     const map = createDefaultTempoMap();
@@ -376,6 +451,15 @@ describe('offline storage', () => {
       localDb.putPracticeLogs(score.repertoireItemId, [practiceLog], USER_B),
     ]);
 
+    const target = score.repertoireItemId;
+    expect(await listDownloads(USER_A)).toContainEqual(
+      expect.objectContaining({ id: target, scores: [score.name], journal: true }),
+    );
+    await clearDownloads(USER_A, ['logs']);
+    await expect(localDb.getPracticeLogSnapshot(target, USER_A)).resolves.toBeUndefined();
+    await expect(localDb.getPracticeLogSnapshot(target, USER_B)).resolves.toBeDefined();
+    await expect(localDb.getScore(score.id, USER_A)).resolves.toBeDefined();
+    await localDb.putPracticeLogs(target, [practiceLog], USER_A);
     await localDb.deleteRemoteCache(USER_A);
 
     await expect(localDb.getTempoMap(remoteMap.id, USER_A)).resolves.toBeUndefined();
@@ -481,4 +565,111 @@ describe('offline storage', () => {
     });
     await expect(localDb.getPracticeLogSnapshot('practice-empty', USER_B)).resolves.toBeUndefined();
   });
+});
+
+it('commits only one competing local edit to the same revision', async () => {
+  const map = createDefaultTempoMap();
+  await localDb.putTempoMap(map, undefined, null);
+  const versions = [111, 150].map((bpm) => ({
+    ...map,
+    revision: map.revision + 1,
+    sections: [{ ...map.sections[0]!, bpm }],
+  }));
+  const writes = await Promise.allSettled(
+    versions.map((next) => localDb.putTempoMap(next, undefined, map.revision)),
+  );
+  expect(writes.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+  const saved = await localDb.getTempoMap(map.id);
+  expect(saved).toMatchObject(
+    versions[writes.findIndex((result) => result.status === 'fulfilled')]!,
+  );
+  await expect(localDb.putTempoMap(map, undefined, null)).rejects.toMatchObject({ latest: saved });
+  await localDb.deleteTempoMap(map.id);
+  await expect(localDb.putTempoMap(map, undefined, map.revision)).rejects.toThrow(/삭제/);
+  expect(await localDb.getTempoMap(map.id)).toBeUndefined();
+});
+
+it('changes only the requested link, preserves newer companion bytes and rejects stale edits across tabs', async () => {
+  const score: LocalScore = {
+    id: 'multi-window',
+    repertoireItemId: 'local',
+    name: 'duet',
+    kind: 'full',
+    mimeType: 'application/pdf',
+    blob: new Blob(['score']),
+    updatedAt: new Date().toISOString(),
+  };
+  const map = createDefaultTempoMap();
+  await localDb.putScore(score);
+  const companion = await localDb.setLocalScoreAccompaniment(
+    score.id,
+    { name: 'strings', xml: new Blob(['notes']) },
+    undefined,
+    score,
+  );
+  const linked = await localDb.connectLocalScoreTempo(score.id, undefined, map);
+  expect(linked.accompaniment?.name).toBe('strings');
+  await expect(localDb.connectLocalScoreTempo(score.id, undefined, undefined)).rejects.toThrow(
+    '다른 창',
+  );
+  await expect(
+    localDb.setLocalScoreAccompaniment(score.id, undefined, undefined, score),
+  ).rejects.toThrow('다른 창');
+  const detached = await localDb.setLocalScoreAccompaniment(
+    score.id,
+    undefined,
+    undefined,
+    companion,
+  );
+  expect(detached.tempoMapId).toBe(map.id);
+  await localDb.connectLocalScoreTempo(score.id, map.id, undefined);
+  const restored = await localDb.getScore(score.id);
+  expect(restored?.accompaniment).toBeUndefined();
+  expect(restored?.tempoMapId).toBeUndefined();
+  expect((await localDb.getTempoMap(map.id))?.id).toBe(map.id);
+});
+
+it('checks the latest score links and map version atomically before library deletion', async () => {
+  const map = { ...createDefaultTempoMap(), name: '독주' };
+  const score: LocalScore = {
+    id: 'tempo-linked',
+    repertoireItemId: 'local',
+    name: '개인 악보',
+    kind: 'full',
+    mimeType: 'application/pdf',
+    blob: new Blob(['score']),
+    updatedAt: new Date().toISOString(),
+    tempoMapId: map.id,
+  };
+  await localDb.putTempoMap(map);
+  await localDb.putScore(score);
+  expect(
+    (await localDb.listLocalTempoLibrary()).find(({ map: item }) => item.id === map.id)?.linked,
+  ).toEqual([score.name]);
+  await expect(localDb.deleteUnlinkedTempoMap(map.id, map.revision)).rejects.toThrow(
+    '연결을 먼저 해제',
+  );
+  await localDb.deleteScore(score.id);
+  await localDb.putTempoMap({ ...map, revision: map.revision + 1 }, undefined, map.revision);
+  await expect(localDb.deleteUnlinkedTempoMap(map.id, map.revision)).rejects.toThrow('다른 창');
+  await localDb.deleteUnlinkedTempoMap(map.id, map.revision + 1);
+  expect(await localDb.getTempoMap(map.id)).toBeUndefined();
+});
+
+it('returns only known quota and usage measures and propagates temporary estimate errors', async () => {
+  try {
+    vi.stubGlobal('navigator', { storage: {} });
+    await expect(storageEstimate()).resolves.toBeNull();
+    const estimate = vi
+      .fn()
+      .mockResolvedValueOnce({ quota: 0 })
+      .mockResolvedValueOnce({ usage: 0 })
+      .mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('navigator', { storage: { estimate } });
+    await expect(storageEstimate()).resolves.toEqual({ usage: null, quota: 0 });
+    await expect(storageEstimate()).resolves.toEqual({ usage: 0, quota: null });
+    await expect(storageEstimate()).rejects.toThrow('denied');
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

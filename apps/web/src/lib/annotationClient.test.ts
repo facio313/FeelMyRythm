@@ -115,11 +115,12 @@ describe('AnnotationSyncClient', () => {
     });
 
     joined(socket);
-    expect(statuses.at(-1)).toEqual({ state: 'live' });
+    expect(statuses.at(-1)).toEqual({ state: 'connecting' });
     socket.message({
       type: 'ANNOTATION_SNAPSHOT',
       payload: { repertoireId: 'repertoire-1', annotations: [annotationRecord] },
     });
+    expect(statuses.at(-1)).toEqual({ state: 'live' });
     expect(snapshots[0]?.[0]).toMatchObject({
       id: 'annotation-1',
       scoreId: 'score-1',
@@ -158,6 +159,175 @@ describe('AnnotationSyncClient', () => {
 
     vi.advanceTimersByTime(15_000);
     expect(sent(socket).some((envelope) => envelope.type === 'ANNOTATION_PING')).toBe(true);
+    client.disconnect();
+  });
+
+  it.each(['missing', 'malformed', 'unanswered ping', 'wrong nonce'])(
+    'stops reporting live and reconnects for %s',
+    (scenario) => {
+      const statuses: AnnotationSyncStatus[] = [];
+      const onSnapshot = vi.fn();
+      const client = new AnnotationSyncClient('repertoire-1', 'token', {
+        onSnapshot,
+        onEvent: vi.fn(),
+        onStatus: (status) => statuses.push(status),
+      });
+      client.connect();
+      const socket = FakeWebSocket.instances[0]!;
+      socket.open();
+      joined(socket);
+      if (scenario !== 'missing') {
+        socket.message({
+          type: 'ANNOTATION_SNAPSHOT',
+          payload: {
+            repertoireId: 'repertoire-1',
+            annotations: scenario === 'malformed' ? [{}] : [],
+          },
+        });
+      }
+      if (scenario === 'missing' || scenario === 'malformed') {
+        expect(onSnapshot).not.toHaveBeenCalled();
+        expect(statuses.some((status) => status.state === 'live')).toBe(false);
+        if (scenario === 'missing') vi.advanceTimersByTime(15_000);
+      } else {
+        vi.advanceTimersByTime(15_000);
+        expect(sent(socket).at(-1)?.type).toBe('ANNOTATION_PING');
+        if (scenario === 'wrong nonce')
+          socket.message({ type: 'ANNOTATION_PONG', payload: { nonce: 'wrong' } });
+        vi.advanceTimersByTime(10_000);
+      }
+      expect(statuses.at(-1)?.state).toBe('reconnecting');
+      expect(socket.readyState).toBe(3);
+      vi.advanceTimersByTime(500);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      client.disconnect();
+      vi.advanceTimersByTime(60_000);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+    },
+  );
+
+  it.each(['pageshow', 'visibilitychange'])(
+    'rechecks a stale live badge on %s even if timers were frozen',
+    (eventName) => {
+      const statuses: AnnotationSyncStatus[] = [];
+      const client = new AnnotationSyncClient('repertoire-1', 'token', {
+        onSnapshot: vi.fn(),
+        onEvent: vi.fn(),
+        onStatus: (status) => statuses.push(status),
+      });
+      const resume = () =>
+        (eventName === 'pageshow' ? window : document).dispatchEvent(new Event(eventName));
+      const snapshot = {
+        type: 'ANNOTATION_SNAPSHOT',
+        payload: { repertoireId: 'repertoire-1', annotations: [] },
+      };
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+      client.connect();
+      try {
+        const socket = FakeWebSocket.instances[0]!;
+        socket.open();
+        joined(socket);
+        socket.message(snapshot);
+        vi.advanceTimersByTime(15_000);
+        const ping = sent(socket).at(-1)!;
+        socket.message({ type: 'ANNOTATION_PONG', payload: { nonce: ping.payload.nonce } });
+        const confirmed = Date.now();
+        vi.setSystemTime(confirmed + 24_999);
+        resume();
+        expect(statuses.at(-1)?.state).toBe('live');
+        expect(socket.readyState).toBe(FakeWebSocket.OPEN);
+        vi.setSystemTime(confirmed + 120_000);
+        resume();
+        resume();
+        expect(statuses.at(-1)?.state).toBe('reconnecting');
+        expect(socket.readyState).toBe(3);
+        socket.message(snapshot);
+        vi.advanceTimersByTime(500);
+        expect(FakeWebSocket.instances).toHaveLength(2);
+        const next = FakeWebSocket.instances[1]!;
+        next.open();
+        joined(next);
+        expect(statuses.at(-1)?.state).not.toBe('live');
+        next.message(snapshot);
+        expect(statuses.at(-1)?.state).toBe('live');
+      } finally {
+        client.disconnect();
+      }
+      vi.setSystemTime(Date.now() + 120_000);
+      resume();
+      vi.advanceTimersByTime(60_000);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+    },
+  );
+
+  it('keeps a healthy connection alive only when the server echoes the outstanding ping', () => {
+    const onStatus = vi.fn();
+    const client = new AnnotationSyncClient('repertoire-1', 'token', {
+      onSnapshot: vi.fn(),
+      onEvent: vi.fn(),
+      onStatus,
+    });
+    client.connect();
+    const socket = FakeWebSocket.instances[0]!;
+    socket.open();
+    joined(socket);
+    socket.message({
+      type: 'ANNOTATION_SNAPSHOT',
+      payload: { repertoireId: 'repertoire-1', annotations: [] },
+    });
+    for (let i = 0; i < 8; i++) {
+      vi.advanceTimersByTime(15_000);
+      const ping = sent(socket).at(-1);
+      expect(ping?.type).toBe('ANNOTATION_PING');
+      socket.message({ type: 'ANNOTATION_PONG', payload: { nonce: ping?.payload.nonce } });
+    }
+    expect(onStatus).toHaveBeenLastCalledWith({ state: 'live' });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it.each([4403, 4404])('closes on access loss %s without retrying authentication', (code) => {
+    const onAccessLost = vi.fn();
+    const onUnauthorized = vi.fn();
+    const onStatus = vi.fn();
+    const client = new AnnotationSyncClient('repertoire-1', 'token', {
+      onSnapshot: vi.fn(),
+      onEvent: vi.fn(),
+      onStatus,
+      onAccessLost,
+      onUnauthorized,
+    });
+    client.connect();
+    const socket = FakeWebSocket.instances[0]!;
+    socket.open();
+    socket.serverClose(code);
+    vi.advanceTimersByTime(120_000);
+    expect(onAccessLost).toHaveBeenCalledOnce();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'closed' }));
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it('retries a temporary refresh failure before reconnecting with a rotated token', async () => {
+    const onUnauthorized = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce('rotated');
+    const onStatus = vi.fn();
+    const client = new AnnotationSyncClient('repertoire-1', 'token', {
+      onSnapshot: vi.fn(),
+      onEvent: vi.fn(),
+      onStatus,
+      onUnauthorized,
+    });
+    client.connect();
+    FakeWebSocket.instances[0]!.serverClose(4401);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onStatus).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'reconnecting' }));
+    await vi.advanceTimersByTimeAsync(500);
+    const replacement = FakeWebSocket.instances[1]!;
+    replacement.open();
+    expect(sent(replacement)[0]?.payload.accessToken).toBe('rotated');
     client.disconnect();
   });
 

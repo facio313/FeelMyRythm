@@ -1,3 +1,4 @@
+import { selectCalibration } from './outputCalibration';
 import { act, renderHook } from '@testing-library/react';
 import {
   calibratedVisualTimeMs,
@@ -18,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const powerMocks = vi.hoisted(() => ({
   native: false,
+  latencyHints: [] as Array<AudioContextLatencyCategory | undefined>,
   foregroundStart: vi.fn(async () => undefined),
   foregroundDispose: vi.fn(async () => undefined),
   schedulers: [] as Array<{ onEnded: (() => void) | null }>,
@@ -29,6 +31,7 @@ const powerMocks = vi.hoisted(() => ({
   releaseWakeLock: vi.fn(async () => undefined),
   disposeWakeLock: vi.fn(async () => undefined),
   keepAwake: vi.fn(async () => undefined),
+  beatHaptic: vi.fn(async (_accent: number) => undefined),
   allowSleep: vi.fn(async () => undefined),
   createAudioEngine: vi.fn(
     () =>
@@ -82,6 +85,7 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
       this.options = options;
       powerMocks.starts.push(options);
       this.isPlaying = true;
+      return options.anchorAudioTime;
     }
 
     stop() {
@@ -104,6 +108,9 @@ vi.mock('@feelmyrythm/audio', async (importOriginal) => {
   }
 
   class MockWebAudioEngine {
+    constructor(options: { latencyHint?: AudioContextLatencyCategory }) {
+      powerMocks.latencyHints.push(options.latencyHint);
+    }
     start = powerMocks.foregroundStart;
     scheduleTone() {}
     now() {
@@ -132,7 +139,7 @@ vi.mock('@feelmyrythm/mobile', () => ({
     get native() {
       return powerMocks.native;
     },
-    beatHaptic: vi.fn(async () => undefined),
+    beatHaptic: powerMocks.beatHaptic,
     keepAwake: powerMocks.keepAwake,
     allowSleep: powerMocks.allowSleep,
     createAudioEngine: powerMocks.createAudioEngine,
@@ -194,8 +201,10 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
   });
   powerMocks.native = false;
+  powerMocks.latencyHints.length = 0;
   powerMocks.foregroundStart.mockReset().mockResolvedValue(undefined);
   powerMocks.foregroundDispose.mockReset().mockResolvedValue(undefined);
   powerMocks.schedulers.length = 0;
@@ -207,6 +216,7 @@ beforeEach(() => {
   powerMocks.releaseWakeLock.mockClear();
   powerMocks.disposeWakeLock.mockClear();
   powerMocks.keepAwake.mockClear();
+  powerMocks.beatHaptic.mockClear();
   powerMocks.allowSleep.mockClear();
   powerMocks.createAudioEngine.mockReset().mockReturnValue(null);
   vi.stubGlobal(
@@ -348,6 +358,83 @@ describe('scheduled playback display phase', () => {
     });
   }
 
+  it('keeps silent beats on screen through the last bar without extra clicks or haptics', async () => {
+    const { LookaheadScheduler } =
+      await vi.importActual<typeof FeelMyRythmAudio>('@feelmyrythm/audio');
+    powerMocks.native = true;
+    const advance = controllableEngine();
+    const muted: TempoMap = {
+      ...map,
+      totalMeasures: 8,
+      sections: [{ ...map.sections[0]!, endMeasure: 8, accentPattern: [2, 0, 1, 0] }],
+    };
+    const { result, unmount } = renderHook(() => useMetronome(muted));
+    await act(async () => result.current.start(1, 1, true));
+    const start = powerMocks.starts.at(-1)!;
+    const queue = powerMocks.queues.at(-1)!;
+    const scheduleClick = vi.fn();
+    const scheduler = new LookaheadScheduler(
+      { ...createEngine(), scheduleClick },
+      { beatQueue: queue, timer: { running: false, start() {}, stop() {} }, lookaheadSec: 20 },
+    );
+    scheduler.start(start);
+    expect(scheduleClick).toHaveBeenCalledTimes(20);
+    expect(queue.size).toBe(36);
+    expect(start.timeline.totalDurationSec).toBe(16);
+    for (let i = 0; i < 36; i++) {
+      await act(async () => advance(start.anchorAudioTime - 2 + i / 2 + 0.01));
+      const frame = result.current.frameSource();
+      if (i < 4) {
+        expect(frame).toMatchObject({ isCountIn: true, countInValue: 4 - i });
+      } else {
+        const expected = { measureNumber: Math.floor(i / 4), beatIndex: i % 4 };
+        expect(frame).toMatchObject({ ...expected, accent: [2, 0, 1, 0][i % 4] });
+        expect(result.current.position).toMatchObject(expected);
+      }
+    }
+    expect(powerMocks.beatHaptic).toHaveBeenCalledTimes(20);
+    expect(powerMocks.beatHaptic).not.toHaveBeenCalledWith(0);
+    scheduler.stop();
+    unmount();
+  });
+
+  it('skips hidden and stale haptics and stops requesting an unavailable plugin for this playback', async () => {
+    powerMocks.native = true;
+    const advance = controllableEngine();
+    const { result, unmount } = renderHook(() => useMetronome(map));
+    await act(async () => result.current.start(1, 1, false));
+    queueAnchorBeat();
+    const queue = powerMocks.queues.at(-1)!;
+    const first = queue.snapshot()[0]!;
+    advance(first.audioTime + 0.3);
+    expect(powerMocks.beatHaptic).not.toHaveBeenCalled();
+    const add = (index: number) =>
+      queue.push({ ...first, audioTime: first.audioTime + index / 2, id: String(index) });
+    add(1);
+    advance(first.audioTime + 0.45);
+    document.dispatchEvent(new Event('visibilitychange'));
+    powerMocks.beatHaptic.mockRejectedValueOnce(new Error('not supported'));
+    await act(async () => advance(first.audioTime + 0.51));
+    expect(powerMocks.beatHaptic).toHaveBeenCalledOnce();
+    add(2);
+    await act(async () => advance(first.audioTime + 1.01));
+    expect(powerMocks.beatHaptic).toHaveBeenCalledOnce();
+    unmount();
+  });
+
+  it('does not interrupt playback on failed wake calls and reports a missing native engine', async () => {
+    powerMocks.native = true;
+    powerMocks.keepAwake.mockRejectedValueOnce(new Error('not available'));
+    powerMocks.allowSleep.mockRejectedValueOnce(new Error('try again'));
+    const { result, unmount } = renderHook(() => useMetronome(map));
+    expect(result.current.foregroundAudioOnly).toBe(true);
+    await act(async () => result.current.start(1, 1, false));
+    expect(result.current.playing).toBe(true);
+    await act(async () => result.current.stop());
+    expect(result.current.playing).toBe(false);
+    unmount();
+  });
+
   it('shows half-beat progress before the next click enters the lookahead queue', async () => {
     const advanceAudio = controllableEngine();
     const { result } = renderHook(() => useMetronome(map));
@@ -394,6 +481,36 @@ describe('scheduled playback display phase', () => {
         isFermata: false,
         progress: 0.5,
       });
+    },
+  );
+
+  it.each([
+    [null, 1],
+    [null, 2],
+    [1, 1],
+    [1, 2],
+    [2, 1],
+    [2, 2],
+  ] as const)(
+    'uses device %s only when selected at start and retains score %i after a breath',
+    async (device, score) => {
+      localStorage.setItem('fmr.practiceDefaults.v1', JSON.stringify({ countInMeasures: device }));
+      const rehearsal: TempoMap = {
+        ...map,
+        totalMeasures: 2,
+        sections: [{ ...map.sections[0]!, endMeasure: 2 }],
+        countIn: { ...map.countIn, measures: score },
+        measureExpressions: [{ measure: 1, breath: { durationSec: 1, countIn: true } }],
+      };
+      for (const source of ['score', 'settings'] as const) {
+        controllableEngine();
+        const hook = renderHook(() => useMetronome(rehearsal, source));
+        await act(async () => hook.result.current.start(1, 1, true));
+        const length = source === 'score' ? score : (device ?? score);
+        expect(powerMocks.starts.at(-1)?.countIn).toHaveLength(length * 4);
+        expect(hook.result.current.timeline?.entries[0]?.resumeCountIn).toHaveLength(score * 4);
+        hook.unmount();
+      }
     },
   );
 
@@ -587,7 +704,7 @@ describe('scheduled playback display phase', () => {
     },
   );
 
-  it.each([-100, 100])(
+  it.each([-100, 0, 100])(
     'applies a %sms visual offset to count-in and normal progress',
     async (offset) => {
       localStorage.setItem('fmr.visualOffsetMs', String(offset));
@@ -600,6 +717,12 @@ describe('scheduled playback display phase', () => {
       expect(result.current.frameSource()).toMatchObject({ isCountIn: true, countInValue: 1 });
       expect(result.current.frameSource().progress).toBeCloseTo(0.5);
 
+      for (const t of [-0.005, 0.005]) {
+        advanceAudio(start.anchorAudioTime + t - offset / 1000);
+        expect(result.current.frameSource().isCountIn === true).toBe(t < 0);
+        expect(result.current.visualPosition?.isCountIn).toBe(t < 0);
+        expect(result.current.position.isCountIn).toBe(t - offset / 1000 < 0);
+      }
       const entry = start.timeline.entries.find((entry) => entry.measureNumber === 5)!;
       const halfBeat = (entry.beats[1]!.timeSec - entry.beats[0]!.timeSec) / 2;
       advanceAudio(start.anchorAudioTime + halfBeat - offset / 1_000);
@@ -608,7 +731,7 @@ describe('scheduled playback display phase', () => {
     },
   );
 
-  it.each([-100, 100])(
+  it.each([-100, 0, 100])(
     'keeps the old tempo until the queued transition with a %sms visual offset',
     async (offset) => {
       localStorage.setItem('fmr.visualOffsetMs', String(offset));
@@ -638,10 +761,15 @@ describe('scheduled playback display phase', () => {
       });
       rerender({ map: editedMap });
       expect(powerMocks.queueTimelineTransition).toHaveBeenCalledTimes(1);
+      advanceAudio(start.anchorAudioTime + 3.5 - offset / 1000);
+      expect(result.current.displaySections).toBe(originalMap.sections);
+      expect(result.current.changeNotice).toBe('2마디부터 변경을 적용합니다.');
       expect(result.current.frameSource()).toMatchObject({ measureNumber: 1, beatIndex: 3 });
       expect(result.current.frameSource().progress).toBeCloseTo(0.5);
 
       advanceAudio(start.anchorAudioTime + 4.05 - offset / 1_000);
+      expect(result.current.displaySections).toBe(editedMap.sections);
+      expect(result.current.changeNotice).toBe('');
       expect(result.current.frameSource()).toMatchObject({ measureNumber: 2, beatIndex: 0 });
       expect(result.current.frameSource().progress).toBeCloseTo(0.1);
       advanceAudio(start.anchorAudioTime + 4.25 - offset / 1_000);
@@ -649,6 +777,38 @@ describe('scheduled playback display phase', () => {
       expect(powerMocks.starts).toHaveLength(1);
     },
   );
+
+  it.each([
+    ['timeline-transition-ended', '다음 재생부터'],
+    ['timeline-transition-unavailable', '다시 재생하세요'],
+  ])('retains the playing meter and explains %s', async (code, reason) => {
+    const advanceAudio = controllableEngine();
+    const { result, rerender } = renderHook(({ map }) => useMetronome(map), {
+      initialProps: { map },
+    });
+    await act(async () => result.current.start(1, 1, false));
+    const start = powerMocks.starts.at(-1)!;
+    powerMocks.queueTimelineTransition.mockImplementation(() => {
+      throw Object.assign(new Error('no following boundary'), { code });
+    });
+    const next = {
+      ...map,
+      revision: 2,
+      sections: [{ ...map.sections[0]!, timeSignature: { num: 3, denom: 4 } }],
+    };
+    rerender({ map: next });
+    advanceAudio(start.anchorAudioTime + 0.4);
+    expect(result.current.displaySections).toBe(map.sections);
+    expect(result.current.frameSource().beatCount).toBe(4);
+    expect(result.current.changeNotice).toContain(reason);
+    act(() => result.current.stop());
+    expect(result.current.displaySections).toBeUndefined();
+    expect(result.current.changeNotice).toBe('');
+    await act(async () => result.current.start(1, 1, false));
+    expect(result.current.displaySections).toBe(next.sections);
+    advanceAudio(powerMocks.starts.at(-1)!.anchorAudioTime + 0.4);
+    expect(result.current.frameSource().beatCount).toBe(3);
+  });
 
   it('keeps the selected 5th measure and 3-beat section during the local scheduling lead time', async () => {
     const advanceAudio = controllableEngine();
@@ -695,10 +855,19 @@ describe('scheduled playback display phase', () => {
     { saved: null, timed: false, expected: 5.93 },
     { saved: '0', timed: true, expected: 5.93 },
     { saved: '20', timed: true, expected: 5.91 },
+    { saved: '1200', timed: true, expected: 5.81 },
+    { saved: '-20', timed: true, baseline: 0.03, expected: 5.99 },
   ])(
     'schedules a room click with calibration $saved and output timing $timed',
-    async ({ saved, timed, expected }) => {
+    async ({ saved, timed, expected, baseline }) => {
       if (saved !== null) localStorage.setItem('fmr.calibrationOffsetMs', saved);
+      if (saved?.trim() && Number.isFinite(Number(saved)) && Math.abs(Number(saved)) <= 1000) {
+        selectCalibration({
+          outputLabel: 'wire',
+          offsetMs: Number(saved),
+          ...(baseline === undefined ? {} : { outputLatencySec: baseline }),
+        });
+      }
       const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000);
       try {
         const stamp = { audioTimeSec: 4.8, performanceTimeMs: 990 };
@@ -779,6 +948,40 @@ describe('scheduled playback display phase', () => {
         expect(start.anchorAudioTime).toBeCloseTo(4.98 + barSec - 0.995);
       } finally {
         now.mockRestore();
+      }
+    },
+  );
+
+  it.each([0, 0.05, 0.1])(
+    'compares a candidate downbeat against the corrected device deadline at %ss latency',
+    async (latency) => {
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+      try {
+        const engine = createEngine();
+        engine.outputLatency.mockReturnValue(latency);
+        powerMocks.createAudioEngine.mockReturnValue(engine);
+        powerMocks.scheduledAudioTime = undefined;
+        selectCalibration({ outputLabel: 'speaker', offsetMs: 0, outputLatencySec: latency });
+        const piece = {
+          ...map,
+          totalMeasures: 3,
+          sections: [{ ...map.sections[0]!, endMeasure: 3 }],
+        };
+        const { result } = renderHook(() => useMetronome(piece));
+        await act(async () =>
+          result.current.startSynchronized({
+            measure: 1,
+            pass: 1,
+            serverStartTimeMs: 1050,
+            serverOffsetMs: 0,
+            withCountIn: false,
+          }),
+        );
+        const run = powerMocks.starts.at(-1)!;
+        expect(run.anchorTimelineTimeSec).toBe(latency === 0 ? 0 : 2);
+        expect(run.anchorAudioTime).toBeGreaterThan(1);
+      } finally {
+        clock.mockRestore();
       }
     },
   );
@@ -1051,6 +1254,44 @@ describe('audio preparation', () => {
     unmount();
   });
 
+  it('selects continuous playback only for uncalibrated web rooms, including direct joins', async () => {
+    const { result } = renderHook(() => useMetronome(map, 'settings', undefined, 'member'));
+    const join = () =>
+      result.current.startSynchronized({
+        measure: 1,
+        pass: 1,
+        serverStartTimeMs: 4_000,
+        serverOffsetMs: 0,
+        withCountIn: false,
+      });
+    selectCalibration({ outputLabel: 'speaker', offsetMs: 0 }, 'someone-else');
+    await act(async () => result.current.prepareAudio());
+    expect(powerMocks.latencyHints).toEqual(['playback']);
+    await act(join);
+    expect(powerMocks.latencyHints).toEqual(['playback']);
+    act(() => result.current.stop());
+    selectCalibration({ outputLabel: 'speaker', offsetMs: 0, outputLatencySec: 0.03 }, 'member');
+    await act(join);
+    expect(powerMocks.latencyHints).toEqual(['playback', 'interactive']);
+    act(() => result.current.stop());
+    await act(async () => result.current.prepareAudio());
+    selectCalibration(null, 'member');
+    await act(join);
+    expect(powerMocks.latencyHints).toEqual(['playback', 'interactive', 'playback']);
+    act(() => result.current.stop());
+    await act(async () => result.current.start(1, 1, false));
+    expect(powerMocks.latencyHints).toEqual(['playback', 'interactive', 'playback', 'interactive']);
+    expect(powerMocks.foregroundDispose).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not open a native playback session when only marking ready', async () => {
+    powerMocks.native = true;
+    const { result } = renderHook(() => useMetronome(map));
+    await act(async () => result.current.prepareAudio());
+    expect(powerMocks.createAudioEngine).not.toHaveBeenCalled();
+    expect(result.current.playing).toBe(false);
+  });
+
   it('prepares one engine for concurrent clicks without starting playback or wake controls', async () => {
     const engine = createEngine();
     powerMocks.createAudioEngine.mockReturnValue(engine);
@@ -1212,6 +1453,27 @@ describe('audio preparation', () => {
 });
 
 describe('natural playback power cleanup', () => {
+  it('keeps an unconfirmed native stop local and clears the warning only on a new attempt', async () => {
+    const engine = { ...createEngine(), onInterrupted: null as null | ((reason?: string) => void) };
+    const interruptRoom = vi.fn();
+    powerMocks.createAudioEngine.mockReturnValue(engine);
+    const { result } = renderHook(() => useMetronome(map, 'settings', interruptRoom));
+    await act(async () => result.current.start(1, 1, false));
+    act(() => powerMocks.schedulers[0]?.onEnded?.());
+    expect(result.current.completed).toBe(true);
+    act(() => engine.onInterrupted?.('stopError'));
+    expect(result.current.playbackError).toMatch(/정지를 확인할 수 없습니다/);
+    expect(result.current.completed).toBe(false);
+    expect(result.current.playing).toBe(false);
+    expect(powerMocks.allowSleep).toHaveBeenCalledOnce();
+    expect(interruptRoom).not.toHaveBeenCalled();
+    act(() => result.current.stop());
+    expect(result.current.playbackError).toMatch(/정지를 확인할 수 없습니다/);
+    await act(async () => result.current.start(1, 1, false));
+    expect(result.current.playbackError).toBe('');
+    expect(result.current.playing).toBe(true);
+  });
+
   it('stops an audio session that finishes starting after the user has cancelled playback', async () => {
     let finishStart: (() => void) | undefined;
     const nativeEngine = {
@@ -1244,6 +1506,43 @@ describe('natural playback power cleanup', () => {
     expect(nativeEngine.stop).toHaveBeenCalledTimes(1);
     expect(result.current.playing).toBe(false);
     expect(powerMocks.keepAwake).not.toHaveBeenCalled();
+  });
+
+  it('retains the interrupted pass on the audio clock and resumes at its downbeat', async () => {
+    const engine = { ...createEngine(), onInterrupted: null as null | ((reason?: string) => void) };
+    powerMocks.createAudioEngine.mockReturnValue(engine);
+    const twoBars = {
+      ...map,
+      totalMeasures: 2,
+      sections: [{ ...map.sections[0]!, endMeasure: 2 }],
+    };
+    const { result } = renderHook(() => useMetronome(twoBars, 'score'));
+    const loop = { startMeasure: 1, endMeasure: 2, times: 3 };
+    await act(async () => result.current.start(1, 1, false, undefined, 100, loop));
+    const initial = powerMocks.starts.at(-1)!;
+    const expected = initial.timeline.entries[2]!;
+    engine.now.mockReturnValue(initial.anchorAudioTime + expected.startTimeSec + 0.05);
+    act(() => engine.onInterrupted?.());
+    expect(result.current.playing).toBe(false);
+    expect(result.current.interruption).toEqual({ measure: 1, pass: 2 });
+    await act(async () => result.current.start(1, 2, true, undefined, 100, loop, true));
+    expect(powerMocks.starts.at(-1)?.anchorTimelineTimeSec).toBeCloseTo(expected.startTimeSec);
+    expect(result.current.interruption).toBeUndefined();
+  });
+
+  it('stops audio and power controls when a worker fails after launch', async () => {
+    const engine = createEngine();
+    powerMocks.createAudioEngine.mockReturnValue(engine);
+    const interrupted = vi.fn();
+    const { result } = renderHook(() => useMetronome(map, 'settings', interrupted));
+    await act(async () => result.current.start(1, 1, false));
+    const scheduler = powerMocks.schedulers.at(-1) as { onError?: (error: Error) => void };
+    act(() => scheduler.onError?.(new Error('timer stopped')));
+    expect(result.current.playing).toBe(false);
+    expect(result.current.playbackError).toContain('다시 재생');
+    expect(interrupted).toHaveBeenCalledOnce();
+    expect(powerMocks.releaseWakeLock).toHaveBeenCalledOnce();
+    expect(powerMocks.allowSleep).toHaveBeenCalledOnce();
   });
 
   it('closes the current audio session when synchronized start validation fails', async () => {

@@ -1,4 +1,6 @@
-import { API_BASE } from './paths';
+import { isNetworkFailure, sendRequest, withReadDeadline } from './requestTransport';
+import { API_BASE, IS_MOBILE_BUILD } from './paths';
+import { portfolioSsoEnabled } from './runtimeMode';
 import type { components } from '@feelmyrythm/protocol';
 
 export interface ApiErrorPayload {
@@ -59,6 +61,45 @@ function isAuthoritativeRefreshRejection(error: unknown): error is ApiError {
 }
 
 export class ApiClient {
+  // Only a successful rotation by this client proves two token pairs belong
+  // to the same login. A later login may even be for the same user.
+  private readonly pending = new Set<{ tokens: TokenPair }>();
+
+  private readonly disconnected = new Set<() => void>();
+
+  onConnectionFailure(listener: () => void): () => void {
+    this.disconnected.add(listener);
+    return () => this.disconnected.delete(listener);
+  }
+
+  private async inSession<T>(
+    authenticated: boolean,
+    run: (session?: { tokens: TokenPair }) => Promise<T>,
+  ): Promise<T> {
+    const tokens = authenticated ? this.readTokens() : null;
+    if (!tokens) return run();
+    const session = { tokens };
+    this.pending.add(session);
+    try {
+      const result = await run(session);
+      this.assertSession(session);
+      return result;
+    } catch (error) {
+      if (isNetworkFailure(error) && sameTokenGeneration(this.readTokens(), session.tokens)) {
+        for (const notify of this.disconnected) notify();
+      }
+      throw error;
+    } finally {
+      this.pending.delete(session);
+    }
+  }
+
+  private assertSession(session?: { tokens: TokenPair }): void {
+    if (session && !sameTokenGeneration(this.readTokens(), session.tokens)) {
+      throw new DOMException('Authentication session changed', 'AbortError');
+    }
+  }
+
   private refreshFlight: { source: TokenPair; promise: Promise<TokenPair> } | null = null;
 
   constructor(
@@ -69,25 +110,50 @@ export class ApiClient {
   async request<T>(
     path: string,
     init: RequestInit = {},
-    options: { authenticated?: boolean; retryAuth?: boolean } = {},
+    options: {
+      authenticated?: boolean;
+      retryAuth?: boolean;
+      onHeaders?: (headers: Headers) => void;
+    } = {},
   ): Promise<T> {
-    const response = await this.fetchResponse(path, init, options);
-    if (response.status === 204) return undefined as T;
-    return (await response.json()) as T;
+    const execute = (request: RequestInit) =>
+      this.inSession(options.authenticated !== false, async (session) => {
+        const response = await this.fetchResponse(path, request, options, session);
+        request.signal?.throwIfAborted();
+        options.onHeaders?.(response.headers);
+        return (response.status === 204 ? undefined : await response.json()) as T;
+      });
+    // A rotating refresh must have its own deadline, independent of each caller.
+    if (['GET', 'HEAD'].includes((init.method ?? 'GET').toUpperCase()) || path === '/auth/refresh')
+      return withReadDeadline(init.signal, (signal) => execute({ ...init, signal }));
+    return execute(init);
   }
 
   async getBlob(path: string, accept: string, signal: AbortSignal): Promise<Blob> {
-    const response = await this.fetchResponse(path, { headers: { Accept: accept }, signal });
-    return response.blob();
+    return withReadDeadline(
+      signal,
+      (downloadSignal) =>
+        this.inSession(true, async (session) => {
+          const response = await this.fetchResponse(
+            path,
+            { headers: { Accept: accept }, signal: downloadSignal },
+            {},
+            session,
+          );
+          return response.blob();
+        }),
+      60_000,
+    );
   }
 
   private async fetchResponse(
     path: string,
     init: RequestInit,
     options: { authenticated?: boolean; retryAuth?: boolean } = {},
+    session?: { tokens: TokenPair },
   ): Promise<Response> {
     const authenticated = options.authenticated ?? true;
-    const tokens = this.readTokens();
+    const tokens = session?.tokens;
     const headers = new Headers(init.headers);
     if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
@@ -95,24 +161,22 @@ export class ApiClient {
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
     if (authenticated && tokens) headers.set('Authorization', `Bearer ${tokens.accessToken}`);
 
-    const response = await fetch(`${API_BASE}${path.startsWith('/') ? path : `/${path}`}`, {
+    const response = await sendRequest(`${API_BASE}${path.startsWith('/') ? path : `/${path}`}`, {
       ...init,
       headers,
+      ...(IS_MOBILE_BUILD && portfolioSsoEnabled()
+        ? { credentials: 'include', redirect: 'manual', cache: 'no-store' }
+        : {}),
     });
+    if (response.type === 'opaqueredirect') throw new ApiError(401, {});
 
+    if (authenticated) this.assertSession(session);
     if (response.status === 401 && authenticated && tokens && options.retryAuth !== false) {
       const currentTokens = this.readTokens();
       if (currentTokens) {
-        const retryTokens = sameTokenGeneration(currentTokens, tokens)
-          ? await this.refresh(currentTokens)
-          : currentTokens;
-        const retryHeaders = new Headers(headers);
-        retryHeaders.set('Authorization', `Bearer ${retryTokens.accessToken}`);
-        return this.fetchResponse(
-          path,
-          { ...init, headers: retryHeaders },
-          { authenticated, retryAuth: false },
-        );
+        if (sameTokenGeneration(currentTokens, tokens)) await this.refresh(currentTokens);
+        this.assertSession(session);
+        return this.fetchResponse(path, init, { authenticated, retryAuth: false }, session);
       }
     }
 
@@ -121,6 +185,7 @@ export class ApiClient {
         .json()
         .then((value: unknown) => value as ApiErrorPayload)
         .catch((): ApiErrorPayload => ({ detail: response.statusText }));
+      if (authenticated) this.assertSession(session);
       throw new ApiError(response.status, payload);
     }
 
@@ -134,6 +199,7 @@ export class ApiClient {
       return activeFlight.promise
         .catch(() => undefined)
         .then(() => {
+          this.assertSession({ tokens: source });
           const currentTokens = this.readTokens();
           if (!currentTokens) {
             throw new ApiError(401, { detail: 'Authentication is required.' });
@@ -150,16 +216,19 @@ export class ApiClient {
       .then((refreshedTokens) => {
         const currentTokens = this.readTokens();
         if (sameTokenGeneration(currentTokens, source)) {
+          for (const session of this.pending) {
+            if (sameTokenGeneration(session.tokens, source)) session.tokens = refreshedTokens;
+          }
           this.writeTokens(refreshedTokens);
           return refreshedTokens;
         }
-        if (currentTokens) return currentTokens;
-        throw new ApiError(401, { detail: 'Authentication session changed during refresh.' });
+        this.assertSession({ tokens: source });
+        throw new DOMException('Authentication session changed', 'AbortError');
       })
       .catch((error: unknown) => {
         const currentTokens = this.readTokens();
         if (!sameTokenGeneration(currentTokens, source)) {
-          if (currentTokens) return currentTokens;
+          this.assertSession({ tokens: source });
           throw error;
         }
         if (isAuthoritativeRefreshRejection(error)) this.writeTokens(null);
@@ -183,13 +252,14 @@ export class ApiClient {
     return this.refresh(currentTokens);
   }
 
-  get<T>(path: string): Promise<T> {
-    return this.request<T>(path);
+  get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return signal ? this.request<T>(path, { signal }) : this.request<T>(path);
   }
 
-  post<T>(path: string, body?: unknown): Promise<T> {
+  post<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     return this.request<T>(path, {
       method: 'POST',
+      ...(signal ? { signal } : {}),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   }
@@ -202,7 +272,10 @@ export class ApiClient {
     return this.request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
   }
 
-  delete<T = void>(path: string): Promise<T> {
-    return this.request<T>(path, { method: 'DELETE' });
+  delete<T = void>(path: string, body?: unknown): Promise<T> {
+    return this.request<T>(path, {
+      method: 'DELETE',
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
   }
 }

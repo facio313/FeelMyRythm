@@ -68,8 +68,9 @@ function sendServerEnvelope(
   socket: WebSocketRoute,
   type: string,
   payload: Record<string, unknown>,
+  requestId?: string,
 ): void {
-  socket.send(JSON.stringify({ type, payload }));
+  socket.send(JSON.stringify({ type, payload, requestId }));
 }
 
 test('creates a repertoire room and sends CMD_START through the mocked WebSocket', async ({
@@ -82,6 +83,7 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
   let roomReadAttempts = 0;
   let roomSocket: WebSocketRoute | undefined;
   let acceptRoomJoin = true;
+  let currentVersion = 0;
 
   await page.addInitScript((state) => {
     localStorage.setItem('fmr.auth.session.v1', JSON.stringify(state));
@@ -231,25 +233,32 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
             roomId,
             repertoireId,
             tempoMapRevision,
-            status: 'idle',
+            status: currentVersion === 0 ? 'idle' : 'stopped',
+            version: currentVersion,
             anchor: { measure: 1, pass: 1 },
             countIn: true,
           });
         }
 
         if (message.type === 'CMD_START') {
-          sendServerEnvelope(socket, 'TRANSPORT', {
-            roomId,
-            repertoireId,
-            tempoMapRevision,
-            status: 'playing',
-            anchor: {
-              measure: Number(message.payload?.measure ?? 1),
-              pass: Number(message.payload?.pass ?? 1),
+          sendServerEnvelope(
+            socket,
+            'TRANSPORT',
+            {
+              roomId,
+              repertoireId,
+              tempoMapRevision,
+              status: 'playing',
+              version: ++currentVersion,
+              anchor: {
+                measure: Number(message.payload?.measure ?? 1),
+                pass: Number(message.payload?.pass ?? 1),
+              },
+              countIn: message.payload?.countIn !== false,
+              serverStartTimeNs: (Date.now() + 3_000) * 1_000_000,
             },
-            countIn: message.payload?.countIn !== false,
-            serverStartTimeNs: (Date.now() + 3_000) * 1_000_000,
-          });
+            message.requestId,
+          );
         }
         if (message.type === 'PING') {
           sendServerEnvelope(socket, 'PONG', {
@@ -268,8 +277,8 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
   await page.getByRole('button', { name: '세션 열기' }).click();
 
   await expect(page).toHaveURL(new RegExp(`/feelmyrythm/session/${roomId}$`));
-  expect(createBody).toEqual({ repertoireId });
-  await expect(page.getByText(/세션의 템포맵을 불러오지 못했습니다/)).toBeVisible();
+  expect(createBody).toEqual({ repertoireId, tempoMapRevision, requestId: expect.any(String) });
+  await expect(page.getByText(/temporary room read failure|잠시 후 다시 시도/)).toBeVisible();
   await page.getByRole('button', { name: '다시 시도' }).click();
   await expect
     .poll(() =>
@@ -307,8 +316,17 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
   });
 
   await expect(page.getByText('방 연결됨', { exact: true })).toBeVisible();
-  await expect(page.getByText(authState.user.displayName, { exact: true }).last()).toBeVisible();
-  await expect(page.getByText('1명', { exact: true })).toBeVisible();
+  if ((page.viewportSize()?.width ?? 1024) < 840) {
+    await page.getByRole('button', { name: '참가자 1' }).click();
+    const roster = page.getByRole('dialog', { name: '참가자와 준비 상태' });
+    await expect(roster.getByText(authState.user.displayName, { exact: true })).toBeVisible();
+    await expect(roster.getByText(/1명이 연결/)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(roster).toBeHidden();
+  } else {
+    await expect(page.getByText(authState.user.displayName, { exact: true }).last()).toBeVisible();
+    await expect(page.getByText('1명', { exact: true })).toBeVisible();
+  }
 
   for (const viewport of [
     { width: 256, height: 568 },
@@ -427,11 +445,13 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
   await playbackSettings.getByLabel('시작 마디').fill('26');
   await playbackSettings.getByLabel('반복 차수').fill('2');
   await playbackSettings.getByRole('button', { name: '설정 완료' }).click();
-  await page.getByRole('button', { name: '3초 뒤 시작' }).evaluate((button) => {
+  const startControl = page.getByRole('button', { name: '3초 뒤 시작' });
+  await startControl.evaluate((button) => {
     if (!(button instanceof HTMLButtonElement)) throw new Error('Start control is not a button');
-    button.click();
-    button.click();
+    // Exercise re-entry in the same turn as the trusted audio-unlock gesture.
+    button.addEventListener('click', () => button.click(), { once: true });
   });
+  await startControl.click();
 
   await expect
     .poll(() => clientMessages.filter((message) => message.type === 'CMD_START').length)
@@ -439,19 +459,34 @@ test('creates a repertoire room and sends CMD_START through the mocked WebSocket
   const startMessage = clientMessages.findLast((message) => message.type === 'CMD_START');
   expect(startMessage).toMatchObject({
     type: 'CMD_START',
-    payload: { measure: 26, pass: 2, countIn: true },
+    payload: {
+      measure: 26,
+      pass: 2,
+      countIn: true,
+      expectedVersion: 0,
+      durationMs: expect.any(Number),
+    },
   });
   expect(startMessage?.requestId).toEqual(expect.any(String));
 
   await expect(page.getByText('연주 중', { exact: true })).toBeVisible();
-  await expect(page.getByText('26마디 · 100 BPM · 4/4', { exact: true })).toBeVisible();
+  await expect(page.getByText('26마디 · 2회차 · 100 BPM · 4/4', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '정지' })).toBeVisible();
 
   acceptRoomJoin = false;
   const connectedSocket = roomSocket;
   if (!connectedSocket) throw new Error('Mock room WebSocket was not opened');
   await connectedSocket.close({ code: 1012, reason: 'E2E reconnect audit' });
-  await expect(page.getByText('재연결 중', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '정지' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: '준비 취소' })).toBeDisabled();
+  await expect(page.getByText('재연결 중', { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole('button', { name: '정지' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '준비 완료' })).toBeDisabled();
+  currentVersion += 1;
+  acceptRoomJoin = true;
+  if (roomSocket !== connectedSocket) await roomSocket?.close({ code: 1012, reason: 'retry' });
+  await expect(page.getByText('방 연결됨', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '3초 뒤 시작' })).toBeEnabled();
+  expect(
+    clientMessages.filter((message) => message.type === 'JOIN_ROOM').length,
+  ).toBeGreaterThanOrEqual(2);
+  expect(clientMessages.filter((message) => message.type === 'CMD_START')).toHaveLength(1);
 });

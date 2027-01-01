@@ -18,6 +18,45 @@ function score(...rows: string[]) {
 }
 
 describe('MusicXML written measure alignment', () => {
+  it.each([0, 1, 2])('does not erase a timewise measure with no parts at index %i', (index) => {
+    const normal = '<measure><part id="A"><sound tempo="90"/></part></measure>';
+    const bars = [normal, normal, normal];
+    bars[index] = '<measure/>';
+    const xml = '<score-timewise>' + bars.join('') + '</score-timewise>';
+    expect(() => musicXmlToTempoMap(xml)).toThrow(`${index + 1}마디에 파트 정보`);
+    expect(() => parseMusicXmlAccompaniment(xml)).toThrow(`${index + 1}마디에 파트 정보`);
+  });
+
+  it.each([1, 2, 3])('identifies just the missing timewise part at position %i', (index) => {
+    const list = '<part-list><score-part id="A"/><score-part id="B"/></part-list>';
+    const bars = [1, 2, 3].map((n) =>
+      bar(
+        String(n),
+        '<part id="A"/>' + (n === index ? '' : '<part id="B">' + divisions + note('C') + '</part>'),
+      ),
+    );
+    const xml = '<score-timewise>' + list + bars.join('') + '</score-timewise>';
+    const warnings: string[] = [];
+    expect(musicXmlToTempoMap(xml, 'Study', (m) => warnings.push(m)).totalMeasures).toBe(3);
+    const { parts, warnings: playbackWarnings } = parseMusicXmlAccompaniment(xml);
+    const expected = 'B 파트의 누락 마디 1개(순서 ' + index + '마디)';
+    expect(warnings.join(' ')).toContain(expected);
+    expect(playbackWarnings.join(' ')).toContain(expected);
+    expect(parts[1]?.measures.map((m) => m.notes.length)).toEqual(
+      [1, 2, 3].map((n) => Number(index !== n)),
+    );
+  });
+
+  it('reports inconsistent equal-length labels without shifting the later entrance', () => {
+    const xml = score(
+      bar('1', divisions + note('C')) + bar('3'),
+      bar('1', divisions) + bar('2', note('D')),
+    );
+    const { parts, warnings } = parseMusicXmlAccompaniment(xml);
+    expect(warnings.join(' ')).toContain('순서 2마디');
+    expect(parts[1]?.measures.map((m) => m.notes.map((n) => n.midi))).toEqual([[], [62]]);
+  });
+
   it('keeps the first part’s directions and uses the complete part only in its missing bar', () => {
     const a = bar('A', divisions + '<sound tempo="100"/>' + note('C'));
     const b = bar(

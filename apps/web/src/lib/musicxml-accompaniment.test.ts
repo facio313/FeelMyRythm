@@ -362,7 +362,7 @@ describe('General MIDI percussion', () => {
     ).toBeUndefined();
   });
 
-  it('handles timewise parts, skipping an instrument with a mid-score kit change from that bar onward', () => {
+  it('preserves hits preceding an unsupported timewise kit change and other instruments', () => {
     const setup = declaration('a') + declaration('b') + mapping('a', 38) + mapping('b', 42);
     const xml =
       '<score-timewise xmlns="urn:score"><part-list><score-part id="P1"><part-name>kit</part-name>' +
@@ -381,6 +381,37 @@ describe('General MIDI percussion', () => {
       '</part></measure></score-timewise>';
     expect(
       parseMusicXmlAccompaniment(xml).parts[0]?.measures.map((m) => m.notes.map((n) => n.midi)),
-    ).toEqual([[38], [42], []]);
+    ).toEqual([[38], [38, 42], []]);
+    const warning = parseMusicXmlAccompaniment(xml).warnings.join(' ');
+    expect(warning).toContain('Kit (a) · 2마디');
+    expect(warning).toContain('4분음표 1개 뒤');
+  });
+
+  it('preserves a repeated declaration, changes supported keys and resumes after a later matching bank', () => {
+    const xml = part(
+      declaration('a') + mapping('a', 38),
+      bar(
+        hit('a') +
+          '<sound>' +
+          mapping('a', 38) +
+          '</sound>' +
+          hit('a') +
+          '<sound>' +
+          mapping('a', 42) +
+          '</sound>' +
+          hit('a'),
+      ) +
+        bar('<sound>' + mapping('a', 42, '<midi-bank>9</midi-bank>') + '</sound>' + hit('a')) +
+        bar('<sound>' + mapping('a', 38, '<midi-bank>1</midi-bank>') + '</sound>' + hit('a')),
+    );
+    const result = parseMusicXmlAccompaniment(xml);
+    expect(result.parts[0]?.measures.map((m) => m.notes.map((n) => n.midi))).toEqual([
+      [38, 38, 42],
+      [],
+      [38],
+    ]);
+    expect(result.warnings.join(' ')).toContain('연주를 재개');
+    expect(result.warnings.join(' ')).toContain('Kit (a) · 2마디 시작부터 음색');
+    expect(result.warnings.join(' ')).toContain('Kit (a) · 3마디 시작부터 지원 음색');
   });
 });

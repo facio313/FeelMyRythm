@@ -117,13 +117,15 @@ class Settings(BaseSettings):
 
     storage_backend: Literal["local", "s3"] = "local"
     local_uploads_dir: Path = Path("./uploads")
-    max_upload_bytes: int = 50 * 1024 * 1024
+    max_upload_bytes: int = Field(default=50 * 1024 * 1024, ge=1)
     upload_url_ttl_seconds: int = 900
     s3_bucket: str | None = None
     s3_region: str | None = None
     s3_endpoint_url: str | None = None
     storage_worker_enabled: bool = True
     storage_worker_interval_seconds: float = Field(default=30.0, ge=0.1, le=3600)
+    storage_completed_retention_days: int = Field(default=30, ge=0, le=3650)
+    storage_delete_timeout_seconds: float = Field(default=30, ge=0.1, le=3600)
     storage_delete_batch_size: int = Field(default=100, ge=1, le=10_000)
     storage_delete_lease_seconds: int = Field(default=300, ge=1, le=24 * 60 * 60)
     storage_delete_retry_base_seconds: int = Field(default=5, ge=1, le=24 * 60 * 60)
@@ -181,6 +183,20 @@ class Settings(BaseSettings):
                 f"FMR_SSO_ENABLED conflicts with the canonical PORTFOLIO_AUTH_MODE ({expected_auth_mode})"
             )
         self.sso_enabled = expected_sso_enabled
+        if "cors_origins" not in self.model_fields_set:
+            if normalized_branch == "dev" and self.environment != "production":
+                self.cors_origins = [
+                    "http://localhost:5173",
+                    "http://127.0.0.1:5173",
+                    "capacitor://dev.app.feelmyrythm.local",
+                    "https://dev.app.feelmyrythm.local",
+                ]
+            elif normalized_branch == "main":
+                self.cors_origins = [
+                    "https://bonifacio.work",
+                    "capacitor://app.feelmyrythm.local",
+                    "https://app.feelmyrythm.local",
+                ]
 
         smtp_host_configured = bool(self.smtp_host and self.smtp_host.strip())
         smtp_from_configured = self.smtp_from_email is not None

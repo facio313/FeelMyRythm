@@ -1,0 +1,94 @@
+.timeline-card .measure-timeline {
+  --repeat-height: max(32px, 2rem);
+  padding-block-start: calc(20px + var(--repeat-height) * var(--repeat-lanes, 0));
+}
+.timeline-card .measure-timeline__track {
+  height: max(108px, 48px + 4rem);
+  background-image: linear-gradient(90deg, var(--border) 1px, transparent 1px);
+  background-size: var(--measure-size) 100%;
+}
+.timeline-card .tempo-block {
+  box-sizing: border-box;
+  min-width: 0;
+  touch-action: manipulation;
+  padding: 6px;
+}
+.timeline-card .tempo-block[aria-pressed='true'] {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+[data-theme='light'] .timeline-card .tempo-block {
+  background: hsl(var(--section-hue) 66% 92%);
+  color: #382607;
+}
+[data-theme='light'] .timeline-card .tempo-block span {
+  color: #563912;
+}
+.timeline-card .repeat-arch {
+  height: calc(var(--repeat-height) - 4px);
+  line-height: 1.25;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.tempo-order {
+  padding: 0 20px 12px;
+}
+.tempo-order summary {
+  min-height: var(--fmr-touch-target, 48px);
+  line-height: 2.5;
+  cursor: pointer;
+}
+.tempo-order button,
+.validation-summary button {
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+  height: auto;
+  min-height: var(--fmr-touch-target, 48px);
+  overflow-wrap: anywhere;
+}
+.tempo-order ol {
+  padding-inline-start: 3.25rem;
+}
+
+.tempo-library-row {
+  border-top: 1px solid var(--border);
+  padding-block: 12px;
+  overflow-wrap: anywhere;
+}
+.tempo-library-row .cluster {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 599px) {
+  .app-content[data-editor-overlay] {
+    scroll-padding-bottom: var(--editor-clearance);
+  }
+  .app-content[data-editor-overlay] .editor-page {
+    padding-bottom: var(--editor-clearance);
+  }
+  .editor-page .editor-save-bar[data-inline] {
+    position: static;
+  }
+  .editor-page .editor-save-bar .fmr-button {
+    flex-basis: auto;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.editor-page .accent-editor .accent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
+}
+.editor-page .accent-editor .accent-grid .fmr-field {
+  display: grid;
+}
+
+.editor-page .accent-editor summary {
+  min-height: var(--fmr-touch-target, 48px);
+  align-content: center;
+  cursor: pointer;
+}

@@ -149,11 +149,20 @@ export class ClockSyncEstimator {
     return this.state;
   }
 
-  observe(sample: ClockSyncSample): ClockSyncObservation {
+  observe(
+    sample: ClockSyncSample,
+    options: { retryOfLastInterval?: boolean } = {},
+  ): ClockSyncObservation {
     const estimate = estimateClockSample(sample);
-    // Include outliers in the window so a persistent change of route can replace the old minimum.
-    this.recentRttsMs.push(estimate.rttMs);
-    if (this.recentRttsMs.length > RTT_WINDOW_SIZE) this.recentRttsMs.shift();
+    // A follow-up to a rejected sample shares its interval. Two slow replies
+    // cannot evict two good measurements from the rolling minimum.
+    const last = this.recentRttsMs.length - 1;
+    if (options.retryOfLastInterval && last >= 0) {
+      this.recentRttsMs[last] = Math.min(this.recentRttsMs[last]!, estimate.rttMs);
+    } else {
+      this.recentRttsMs.push(estimate.rttMs);
+      if (this.recentRttsMs.length > RTT_WINDOW_SIZE) this.recentRttsMs.shift();
+    }
     const minRttMs = Math.min(...this.recentRttsMs);
     if (this.currentState === undefined) {
       this.currentState = {

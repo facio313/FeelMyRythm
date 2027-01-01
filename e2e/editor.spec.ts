@@ -1,135 +1,14 @@
-import { expect, test, type Page } from '@playwright/test';
-
-const repertoireId = '44444444-4444-4444-8444-444444444444';
-const timestamp = '2026-08-14T12:00:00Z';
-
-const authState = {
-  tokens: {
-    accessToken: 'editor-e2e-access',
-    refreshToken: 'editor-e2e-refresh',
-    tokenType: 'bearer',
-  },
-  user: {
-    id: 'leader-1',
-    email: 'leader@example.test',
-    displayName: 'Editor Leader',
-    emailVerifiedAt: timestamp,
-    hasPassword: true,
-  },
-};
-
-async function installAuthSession(page: Page) {
-  await page.addInitScript((session) => {
-    localStorage.setItem('fmr.auth.session.v1', JSON.stringify(session));
-  }, authState);
-}
-
-function tempoMap(revision: number, bpm: number, id = 'server-map') {
-  return {
-    id,
-    repertoireItemId: repertoireId,
-    revision,
-    totalMeasures: 100,
-    sections: [
-      {
-        id: `${id}-section`,
-        label: 'A',
-        startMeasure: 1,
-        endMeasure: 100,
-        timeSignature: { num: 4, denom: 4 },
-        bpm,
-        beatUnit: 'quarter',
-        accentPattern: [2, 1, 1, 1],
-        subdivision: 1,
-      },
-    ],
-    jumps: [],
-    countIn: { measures: 1, useSectionMeter: true },
-  };
-}
-
-function serverTempoMap(data: ReturnType<typeof tempoMap>) {
-  return {
-    id: data.id,
-    repertoireId,
-    revision: data.revision,
-    data,
-    createdById: authState.user.id,
-    createdAt: timestamp,
-  };
-}
-
-async function readCachedTempoMaps(page: Page, cacheOwnerId?: string) {
-  return page.evaluate(
-    ({ ownerId }) =>
-      new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
-        const openRequest = indexedDB.open('feelmyrythm');
-        openRequest.onerror = () =>
-          reject(openRequest.error ?? new Error('Failed to open the E2E IndexedDB database'));
-        openRequest.onsuccess = () => {
-          const database = openRequest.result;
-          try {
-            const storeName = ownerId ? 'remoteTempoMaps' : 'tempoMaps';
-            const transaction = database.transaction(storeName, 'readonly');
-            const request = transaction.objectStore(storeName).getAll();
-            request.onerror = () =>
-              reject(request.error ?? new Error('Failed to read the saved E2E tempo maps'));
-            request.onsuccess = () => {
-              const records = request.result as Array<Record<string, unknown>>;
-              resolve(
-                ownerId ? records.filter((record) => record.cacheOwnerId === ownerId) : records,
-              );
-            };
-            transaction.oncomplete = () => database.close();
-          } catch (error) {
-            database.close();
-            reject(error instanceof Error ? error : new Error(String(error)));
-          }
-        };
-      }),
-    { ownerId: cacheOwnerId },
-  );
-}
-
-async function seedCachedTempoMap(
-  page: Page,
-  cached: ReturnType<typeof tempoMap> & { updatedAt?: string },
-  cacheOwnerId?: string,
-) {
-  await page.evaluate(
-    ({ ownerId, value }) =>
-      new Promise<void>((resolve, reject) => {
-        const openRequest = indexedDB.open('feelmyrythm');
-        openRequest.onerror = () =>
-          reject(openRequest.error ?? new Error('Failed to open the E2E IndexedDB database'));
-        openRequest.onsuccess = () => {
-          const database = openRequest.result;
-          try {
-            const storeName = ownerId ? 'remoteTempoMaps' : 'tempoMaps';
-            const transaction = database.transaction(storeName, 'readwrite');
-            transaction.objectStore(storeName).put(
-              ownerId
-                ? {
-                    ...value,
-                    cacheOwnerId: ownerId,
-                  }
-                : value,
-            );
-            transaction.oncomplete = () => {
-              database.close();
-              resolve();
-            };
-            transaction.onerror = () =>
-              reject(transaction.error ?? new Error('Failed to seed the E2E IndexedDB database'));
-          } catch (error) {
-            database.close();
-            reject(error instanceof Error ? error : new Error(String(error)));
-          }
-        };
-      }),
-    { ownerId: cacheOwnerId, value: cached },
-  );
-}
+import { expect, test } from '@playwright/test';
+import {
+  authState,
+  installAuthSession,
+  readCachedTempoMaps,
+  repertoireId,
+  seedCachedTempoMap,
+  serverTempoMap,
+  tempoMap,
+  timestamp,
+} from './editorFixtures';
 
 test('builds and saves the 100 BPM → measure 26 at 130 BPM → 1st/2nd ending scenario', async ({
   page,
@@ -181,7 +60,9 @@ test('builds and saves the 100 BPM → measure 26 at 130 BPM → 1st/2nd ending 
   const targetBpm = sectionProperties.getByLabel('도착 BPM');
   await targetBpm.fill('120');
   await expect(targetBpm).toHaveAttribute('aria-invalid', 'true');
-  await expect(page.locator('.validation-summary')).toContainText('sections[1].tempoChange');
+  await expect(page.locator('.validation-summary')).toContainText(
+    'Allegro · 26–100마디 · 템포 변화',
+  );
   await targetBpm.fill('140');
   await sectionProperties.getByLabel('3박').selectOption('0');
 
@@ -213,7 +94,7 @@ test('builds and saves the 100 BPM → measure 26 at 130 BPM → 1st/2nd ending 
   await expect(sectionTable.getByRole('columnheader', { name: 'BPM' })).toBeVisible();
   const allegroSelector = sectionTable.getByRole('button', { name: 'Allegro' });
   await expect(allegroSelector).toHaveAttribute('aria-pressed', 'true');
-  const openingSelector = sectionTable.getByRole('button', { name: 'A', exact: true });
+  const openingSelector = sectionTable.getByRole('button', { name: 'A · 1–25마디', exact: true });
   await openingSelector.focus();
   await page.keyboard.press('Enter');
   await expect(openingSelector).toHaveAttribute('aria-pressed', 'true');
@@ -256,7 +137,8 @@ test('builds and saves the 100 BPM → measure 26 at 130 BPM → 1st/2nd ending 
   ]);
   const savedId = savedMaps[0]?.id;
   expect(typeof savedId).toBe('string');
-  await page.goto(`/feelmyrythm/editor/${String(savedId)}`);
+  await expect(page).toHaveURL(`/feelmyrythm/editor/${String(savedId)}?source=local`);
+  await page.reload();
   await expect(page.getByLabel('총 마디 수')).toHaveValue('100');
   await expect(page.locator('.tempo-block')).toHaveCount(2);
   expect(pageErrors).toEqual([]);
@@ -321,16 +203,114 @@ test('edits expressions at arbitrary measures without splitting on a phone and p
     buffer: Buffer.from(JSON.stringify({ ...saved, id: 'imported-expression-map' })),
   });
   await expect(page.getByText('템포맵을 가져왔습니다.', { exact: true })).toBeVisible();
+  const saveImport = page
+    .locator('.editor-save-bar')
+    .getByRole('button', { name: '저장', exact: true });
+  await expect(saveImport).toBeDisabled();
+  expect((await readCachedTempoMaps(page))[0]?.revision).toBe(saved.revision);
+  await page.locator('input[type="file"]').setInputFiles({
+    name: 'new-expression-map.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(
+      JSON.stringify({
+        ...saved,
+        id: 'another-map',
+        countIn: { measures: 2, useSectionMeter: true },
+      }),
+    ),
+  });
+  await expect(page.getByRole('combobox', { name: '예비박', exact: true })).toHaveValue('2');
+  await expect(saveImport).toBeEnabled();
   await page.locator('.editor-save-bar').getByRole('button', { name: '저장', exact: true }).click();
   await expect.poll(async () => (await readCachedTempoMaps(page))[0]?.revision).toBe(3);
   const imported = (await readCachedTempoMaps(page))[0]!;
   expect(imported.id).toBe(saved.id);
   expect(imported.measureExpressions).toEqual(saved.measureExpressions);
   expect(imported.sections).toHaveLength(1);
+  expect(imported.countIn).toEqual({ measures: 2, useSectionMeter: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByRole('button', { name: '메트로놈에서 열기' }).click();
   await expect(page).toHaveURL(new RegExp(`tempoMap=${String(saved.id)}$`));
   await expect(page.getByRole('heading', { name: '메트로놈', exact: true })).toBeVisible();
+});
+
+test('separates nested and one-measure repeats without clipping counts at minimum zoom', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/feelmyrythm/editor');
+  await expect(page.getByText('유효함', { exact: true })).toBeVisible();
+  const original = tempoMap(1, 100);
+  const ranges = [
+    [1, 12],
+    [2, 11],
+    [3, 10],
+    [13, 18],
+    [13, 15],
+    [19, 19],
+    [20, 20],
+  ];
+  const map = {
+    ...original,
+    totalMeasures: 24,
+    sections: ['', ' ', 'A', 'A'].map((label, index) => ({
+      ...original.sections[0]!,
+      id: 'part-' + index,
+      label,
+      startMeasure: index * 6 + 1,
+      endMeasure: index * 6 + 6,
+    })),
+    jumps: ranges.map(([startMeasure, endMeasure]) => ({
+      type: 'repeat',
+      startMeasure,
+      endMeasure,
+      times: 2,
+    })),
+  };
+  await page.locator('input[type="file"]').setInputFiles({
+    name: 'nested.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(map)),
+  });
+  const arches = page.locator('.repeat-arch');
+  await expect(arches).toHaveCount(ranges.length);
+  const zoomOut = page.getByRole('button', { name: '축소', exact: true });
+  await zoomOut.click();
+  await zoomOut.click();
+  await expect(zoomOut).toBeDisabled();
+  for (const size of [100, 200]) {
+    await page.addStyleTag({ content: 'html{font-size:' + size + '% !important}' });
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+    });
+    const violations = await arches.evaluateAll((elements) => {
+      const boxes = elements.map((element) => element.getBoundingClientRect());
+      return elements.flatMap((element, index) => {
+        const rect = boxes[index]!;
+        const clipped =
+          element.clientWidth < element.scrollWidth || element.clientHeight < element.scrollHeight;
+        const overlaps = boxes
+          .slice(index + 1)
+          .some(
+            (other) =>
+              Math.min(rect.right, other.right) - Math.max(rect.left, other.left) > 0.25 &&
+              Math.min(rect.bottom, other.bottom) - Math.max(rect.top, other.top) > 0.25,
+          );
+        return clipped || overlaps ? [element.getAttribute('aria-label')] : [];
+      });
+    });
+    expect(violations).toEqual([]);
+  }
+  await page.getByRole('button', { name: '표', exact: true }).click();
+  for (const label of ['구간 1 · 1–6마디', '구간 2 · 7–12마디', 'A · 13–18마디', 'A · 19–24마디']) {
+    const row = page.getByRole('table').getByRole('button', { name: label, exact: true });
+    await row.press('Space');
+    await expect(row).toHaveAttribute('aria-pressed', 'true');
+  }
+  await page.getByRole('button', { name: '블록', exact: true }).click();
+  await expect(page.locator('.tempo-block[aria-pressed=true]')).toHaveAccessibleName(
+    'A · 19–24마디',
+  );
 });
 
 test('keeps the server authoritative online and requires an explicit save after a 409 rebase', async ({
@@ -624,7 +604,7 @@ test('taps a slow tempo into one section and starts a fresh series in the next',
   await expect(bpm).toHaveValue('24');
 });
 
-test('keeps the original section tap average and two-second restart in classic mode', async ({
+test('matches the home interval estimator and two-second restart in classic mode', async ({
   page,
 }) => {
   await page.addInitScript(() => localStorage.setItem('fmr.tapTempoMode', 'classic'));
@@ -639,9 +619,114 @@ test('keeps the original section tap average and two-second restart in classic m
     await page.clock.runFor(interval);
     await page.keyboard.press('Enter');
   }
-  await expect(section.getByText('탭 평균 94 BPM')).toBeVisible();
+  await expect(section.getByText('탭 측정 92 BPM')).toBeVisible();
   await page.clock.runFor(2500);
   await page.keyboard.press('Enter');
   await expect(section.getByText('한 번 더 두드리세요.')).toBeVisible();
-  await expect(section.getByLabel('BPM', { exact: true })).toHaveValue('94');
+  await expect(section.getByLabel('BPM', { exact: true })).toHaveValue('92');
+});
+
+for (const size of [
+  { width: 375, height: 1024, scale: 100 },
+  { width: 320, height: 568, scale: 200 },
+]) {
+  test(
+    'keeps editor keyboard focus clear of save and navigation at ' + size.width + 'px',
+    async ({ page }) => {
+      await page.setViewportSize({ width: size.width, height: size.height });
+      await page.goto('/feelmyrythm/editor');
+      await page.addStyleTag({ content: 'html{font-size:' + size.scale + '% !important}' });
+      await expect(page.locator('.editor-save-bar')).toBeVisible();
+      const controls = [
+        page.getByRole('button', { name: '가져오기', exact: true }),
+        page.getByRole('button', { name: '내보내기', exact: true }),
+        page.getByRole('spinbutton', { name: '표현을 추가할 마디', exact: true }),
+        page.getByRole('spinbutton', { name: '끝 마디', exact: true }),
+      ];
+      for (const control of controls) {
+        await control.focus();
+        for (const reverse of [false, true]) {
+          await page.keyboard.press(reverse ? 'Tab' : 'Shift+Tab');
+          await page.keyboard.press(reverse ? 'Shift+Tab' : 'Tab');
+          await expect(control).toBeFocused();
+          await expect
+            .poll(() =>
+              control.evaluate((target) => {
+                const box = target.getBoundingClientRect();
+                const main = document.querySelector('main')!.getBoundingClientRect();
+                const bar = document.querySelector('.editor-save-bar')!.getBoundingClientRect();
+                const center = document.elementFromPoint(
+                  box.x + box.width / 2,
+                  box.y + box.height / 2,
+                );
+                return (
+                  box.top >= main.top + 2 &&
+                  box.bottom <= Math.min(main.bottom, bar.top) - 2 &&
+                  target.contains(center)
+                );
+              }),
+            )
+            .toBe(true);
+        }
+      }
+    },
+  );
+}
+
+test('lets a leader leave a save conflict three ways without replacing their draft or the newer map', async ({
+  page,
+}) => {
+  await installAuthSession(page);
+  const writes: unknown[] = [];
+  await page.route('**/feelmyrythm/api/**', async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && path.endsWith('/access'))
+      return route.fulfill({ json: { role: 'leader' } });
+    if (path.endsWith('/tempomap')) {
+      if (request.method() === 'PUT') {
+        writes.push(request.postDataJSON());
+        return route.fulfill({
+          status: 409,
+          json: {
+            detail: {
+              message: 'tempo map revision conflict',
+              expectedRevision: 5,
+              actualRevision: 6,
+            },
+          },
+        });
+      }
+      if (request.method() === 'GET') {
+        const latest = writes.length ? tempoMap(6, 144) : tempoMap(5, 120);
+        return route.fulfill({ json: serverTempoMap(latest) });
+      }
+    }
+    return route.fulfill({ status: 404 });
+  });
+  await page.goto('/feelmyrythm/editor/' + repertoireId);
+  const bpm = page.locator('.section-properties').getByLabel('BPM');
+  const save = page.getByRole('button', { name: '저장', exact: true });
+  const conflict = page.getByRole('dialog', { name: '저장 충돌을 해결하세요' });
+  await expect(bpm).toHaveValue('120');
+  await bpm.fill('95');
+  for (const [index, how] of ['닫기', 'Escape', '내 초안 계속 검토'].entries()) {
+    await save.click();
+    await expect(conflict).toContainText('서버 최신본 · revision 6');
+    await expect(conflict).toContainText('144 BPM');
+    await expect(conflict).toContainText('95 BPM');
+    if (how === 'Escape') await page.keyboard.press('Escape');
+    else await conflict.getByRole('button', { name: how, exact: true }).click();
+    await expect(conflict).toBeHidden();
+    await expect(bpm).toHaveValue('95');
+    await expect(save).toBeEnabled();
+    expect(writes).toHaveLength(index + 1);
+    expect(writes[index]).toMatchObject({ expectedRevision: 5, data: { sections: [{ bpm: 95 }] } });
+  }
+  await expect
+    .poll(async () => await readCachedTempoMaps(page, authState.user.id))
+    .toContainEqual(
+      expect.objectContaining({ revision: 6, sections: [expect.objectContaining({ bpm: 144 })] }),
+    );
+  expect(writes).toHaveLength(3);
 });

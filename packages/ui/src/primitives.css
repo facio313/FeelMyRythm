@@ -34,25 +34,27 @@
   color: var(--on-accent);
   background: var(--accent);
 }
-.fmr-button--primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
 .fmr-button--secondary {
   color: var(--text);
   background: var(--surface);
   border-color: var(--control-border);
 }
-.fmr-button--secondary:hover:not(:disabled),
-.fmr-button--ghost:hover:not(:disabled) {
-  background: var(--surface-raised);
+@media (any-hover: hover) {
+  .fmr-button--primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+  .fmr-button--secondary:hover:not(:disabled),
+  .fmr-button--ghost:hover:not(:disabled) {
+    background: var(--surface-raised);
+  }
 }
 .fmr-button--ghost {
   color: var(--text-secondary);
   background: transparent;
 }
 .fmr-button--danger {
-  color: #fff;
-  background: var(--danger);
+  color: var(--on-danger);
+  background: var(--danger-fill);
 }
 .fmr-button--compact {
   padding: 0 12px;
@@ -71,6 +73,8 @@
 }
 
 .fmr-field {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 8px;
 }
@@ -80,7 +84,28 @@
   font-weight: 500;
   letter-spacing: 0.02em;
 }
+select.fmr-input {
+  height: max(var(--fmr-touch-target, 44px), 2.5em);
+  padding-inline-end: 2em;
+  appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position:
+    right 1em center,
+    right calc(1em - 5px) center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+@media (forced-colors: active) {
+  select.fmr-input {
+    appearance: auto;
+    background-image: none;
+  }
+}
 .fmr-input {
+  min-width: 0;
+  box-sizing: border-box;
   width: 100%;
   min-height: var(--fmr-touch-target, 44px);
   border: 1px solid var(--control-border);
@@ -158,7 +183,8 @@
 }
 .fmr-dialog__content {
   position: fixed;
-  z-index: 61;
+  /* Each later portal paints its backdrop and content above the previous pair. */
+  z-index: 60;
   inset: auto 0 0;
   max-height: min(90vh, 90dvh);
   overflow: auto;
@@ -185,9 +211,30 @@
   right: 12px;
 }
 
+.fmr-dialog__feedback:empty {
+  display: none;
+}
+.fmr-dialog__notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block-start: 12px;
+  border-inline-start: 3px solid var(--danger);
+  padding-inline-start: 10px;
+  overflow-wrap: anywhere;
+}
+.fmr-dialog__notice > div {
+  flex: 1;
+}
+
 .fmr-toast__viewport {
   position: fixed;
-  z-index: 80;
+  z-index: 58;
+  margin: 0;
+  padding: 0;
+  max-height: min(36dvh, 280px);
+  overflow: auto;
+  list-style: none;
   right: max(16px, var(--fmr-safe-right, 0px));
   bottom: max(16px, var(--fmr-safe-bottom, 0px));
   display: grid;
@@ -195,6 +242,10 @@
   width: min(360px, calc(100vw - 32px));
 }
 .fmr-toast {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
   border: 1px solid var(--border);
   border-left: 3px solid var(--text-muted);
   border-radius: 10px;
@@ -302,6 +353,7 @@
     width: min(560px, calc(100vw - 32px));
     border-radius: 16px;
     transform: translate(-50%, -50%);
+    animation: fmr-fade 160ms ease-out;
   }
   .fmr-button {
     min-height: var(--fmr-touch-target, 44px);
@@ -353,9 +405,25 @@
   }
 }
 
+.fmr-dialog__content[data-segment] {
+  inset: var(--pane-top) auto auto var(--pane-left);
+  width: min(560px, var(--pane-width));
+  max-height: var(--pane-height);
+  transform: translate(-50%, -50%);
+  animation: fmr-fade 160ms ease-out;
+  border-radius: 16px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .fmr-button:active:not(:disabled) {
     transform: none;
+  }
+
+  /* Even a sub-millisecond sheet animation can paint its translated first frame. */
+  .fmr-dialog__content,
+  .fmr-dialog__content[data-segment],
+  .fmr-dialog__overlay {
+    animation: none;
   }
 }
 

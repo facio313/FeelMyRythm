@@ -23,7 +23,8 @@ def test_part_names_upgrade_recovers_only_preserved_selected_labels(
     cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
     monkeypatch.setenv("FMR_DATABASE_URL", settings.database_url)
     monkeypatch.setenv("FMR_ENVIRONMENT", "test")
-    command.upgrade(cfg, "e0a6b3df4281")
+    # Only the current schema supports creating users through today's auth API.
+    command.upgrade(cfg, "head")
     local = settings.model_copy(update={"auto_create_schema": False})
     with TestClient(create_app(local, mail_sender=FakeMailSender())) as client:
         users = ensemble.__wrapped__(client)
@@ -31,6 +32,7 @@ def test_part_names_upgrade_recovers_only_preserved_selected_labels(
         group = f"/api/groups/{users['group']['id']}/practice-versions"
         score = _uploaded_score(client, users)["id"]
         db = client.app.state.database
+        command.downgrade(cfg, "e0a6b3df4281")
         xml = XML.replace(
             '<score-partwise version="4.0">', '<score-partwise xmlns="urn:example" version="4.0">'
         )
@@ -53,6 +55,7 @@ def test_part_names_upgrade_recovers_only_preserved_selected_labels(
             old_table = sa.Table(
                 "shared_practice_versions", sa.MetaData(), autoload_with=session.connection()
             )
+            assert "selected_part_names" not in old_table.c
             for name, job, selected, source_id in [
                 ("One", "stored", ["P1"], source.id),
                 ("Two", "stored", ["P2", "P3"], source.id),

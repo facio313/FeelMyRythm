@@ -1,0 +1,49 @@
+.rehearsal-info {
+  display: grid;
+  gap: 0.75rem;
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rehearsal-info,
+.rehearsal-info .fmr-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rehearsal-info p {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+.rehearsal-info .cluster {
+  flex-wrap: wrap;
+}
+.metronome-page .accent-editor > div {
+  flex-wrap: wrap;
+}
+.metronome-settings-dialog .accent-editor {
+  grid-column: 1 / -1;
+}
+.metronome-page .tap-tempo-panel:has(.tap-tempo-stop) {
+  display: flex;
+  gap: 8px;
+}
+.metronome-page .tap-tempo-panel .tap-tempo-stop {
+  flex: 0 0 auto;
+  align-self: center;
+}
+.metronome-page .tap-tempo-panel:has(.tap-tempo-stop) .tap-tempo-pad {
+  flex: 1;
+  min-width: 0;
+}
+
+.metronome-page:not(.metronome-page--fullscreen) .bpm-display--mobile > .bpm-display__unit {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: end;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: clamp(0.75rem, 3vw, 0.875rem);
+  line-height: 1.15;
+}

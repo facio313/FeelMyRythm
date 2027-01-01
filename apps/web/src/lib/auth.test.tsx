@@ -34,6 +34,7 @@ vi.mock('./localDb', () => ({
 }));
 
 import { AuthProvider, useAuth } from './auth';
+import { RegistrationStorageError } from './emailActions';
 
 const tokens = {
   accessToken: 'native-access',
@@ -123,7 +124,13 @@ function AuthProbe() {
       <button
         type="button"
         onClick={() =>
-          void auth.verifyEmail('verification-token', 'owner-password-123', 'owner-password-123')
+          void auth
+            .verifyEmail('verification-token', 'owner-password-123', 'owner-password-123')
+            .catch((error: unknown) => {
+              setLoginError(
+                error instanceof RegistrationStorageError ? error.message : 'registration-failed',
+              );
+            })
         }
       >
         이메일 인증
@@ -180,7 +187,9 @@ function AuthProbe() {
 
 beforeEach(() => {
   secureStorage.values.clear();
-  secureStorage.getItem.mockClear();
+  secureStorage.getItem
+    .mockReset()
+    .mockImplementation(async (key: string) => secureStorage.values.get(key) ?? null);
   secureStorage.setItem.mockReset().mockImplementation(async (key: string, value: string) => {
     secureStorage.values.set(key, value);
   });
@@ -767,6 +776,92 @@ describe('AuthProvider native storage', () => {
     );
   });
 
+  it('opens a current session without decrypting obsolete values', async () => {
+    secureStorage.values.set('fmr.auth.session.v1', JSON.stringify({ tokens, user }));
+    secureStorage.getItem.mockImplementation(async (key) => {
+      if (key === 'fmr.auth.tokens.v1' || key === 'fmr.auth.user.v1')
+        throw new Error('bad old entry');
+      return secureStorage.values.get(key) ?? null;
+    });
+    render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByText(user.displayName)).toBeVisible();
+    expect(secureStorage.getItem).not.toHaveBeenCalledWith('fmr.auth.tokens.v1');
+    expect(secureStorage.getItem).not.toHaveBeenCalledWith('fmr.auth.user.v1');
+    expect(secureStorage.removeItem).not.toHaveBeenCalledWith('fmr.auth.session.v1');
+  });
+
+  it.each(['WebView', 'secure store'])(
+    'preserves a valid session through a temporary %s read error',
+    async (storage) => {
+      const session = JSON.stringify({ tokens, user });
+      secureStorage.values.set('fmr.auth.session.v1', session);
+      if (storage === 'WebView') {
+        Object.defineProperty(window, 'localStorage', {
+          configurable: true,
+          get() {
+            throw new DOMException('locked', 'SecurityError');
+          },
+        });
+      } else {
+        let failOnce = true;
+        secureStorage.getItem.mockImplementation(async (key) => {
+          if (key === 'fmr.auth.session.v1' && failOnce) {
+            failOnce = false;
+            throw new Error('secure storage temporarily unavailable');
+          }
+          return secureStorage.values.get(key) ?? null;
+        });
+      }
+      render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>,
+      );
+      const retry = await screen.findByRole('button', { name: '로그인 상태 다시 확인' });
+      expect(screen.queryByText(user.displayName)).toBeNull();
+      expect(secureStorage.values.get('fmr.auth.session.v1')).toBe(session);
+      expect(secureStorage.removeItem).not.toHaveBeenCalled();
+      Object.defineProperty(window, 'localStorage', { configurable: true, value: legacyStorage });
+      fireEvent.click(retry);
+      expect(await screen.findByText(user.displayName)).toBeVisible();
+    },
+  );
+
+  it.each(['{bad', '{"tokens":{},"user":{}}', 'invalid-native-value'])(
+    'does not revive a retired account from a malformed current session %s',
+    async (raw) => {
+      if (raw === 'invalid-native-value') {
+        secureStorage.getItem.mockImplementation(async (key) => {
+          if (secureStorage.values.get(key) === raw)
+            throw Object.assign(new Error('invalid encoding'), {
+              code: 'FMR_INVALID_SECURE_VALUE',
+            });
+          return secureStorage.values.get(key) ?? null;
+        });
+      }
+      secureStorage.values.set('fmr.auth.session.v1', raw);
+      secureStorage.values.set('fmr.auth.tokens.v1', JSON.stringify(tokens));
+      secureStorage.values.set('fmr.auth.user.v1', JSON.stringify(user));
+      render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>,
+      );
+      expect(await screen.findByText(/저장된 로그인 정보가 손상/)).toBeVisible();
+      expect(screen.getByText('anonymous')).toBeVisible();
+      expect(screen.queryByText(user.displayName)).toBeNull();
+      expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(false);
+      expect(secureStorage.values.has('fmr.auth.tokens.v1')).toBe(false);
+      expect(secureStorage.values.has('fmr.auth.user.v1')).toBe(false);
+      expect(remoteCache.deleteRemoteCache).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
   it('migrates a complete legacy pair into one atomic envelope and removes it on logout', async () => {
     secureStorage.values.set('fmr.auth.tokens.v1', JSON.stringify(tokens));
     secureStorage.values.set('fmr.auth.user.v1', JSON.stringify(user));
@@ -830,6 +925,36 @@ describe('AuthProvider native storage', () => {
     expect(secureStorage.values.has('fmr.auth.tokens.v1')).toBe(false);
   });
 
+  it('keeps an offline device through a server failure and clears its downloads only on confirmed rejection', async () => {
+    secureStorage.values.set('fmr.auth.session.v1', JSON.stringify({ tokens, user }));
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByText(user.displayName)).toBeVisible();
+    fireEvent(window, new Event('online'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(remoteCache.deleteRemoteCache).not.toHaveBeenCalled();
+    expect(screen.getByText(user.displayName)).toBeVisible();
+    fireEvent(window, new Event('online'));
+    expect(await screen.findByText('anonymous')).toBeVisible();
+    expect(fetchMock.mock.calls.map(([url]) => requestUrl(url).split('/api/').at(-1))).toEqual([
+      'users/me',
+      'users/me',
+      'auth/refresh',
+    ]);
+    expect(remoteCache.deleteRemoteCache).toHaveBeenCalledExactlyOnceWith({ userId: user.id });
+    await waitFor(() => expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(false));
+  });
+
   it('refreshes an old atomic user envelope that predates hasPassword', async () => {
     const oldUser = {
       id: user.id,
@@ -889,6 +1014,89 @@ describe('AuthProvider native storage', () => {
     expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(false);
   });
 
+  it.each(['recovers', 'fails twice', 'logout', 'switches account'])(
+    'binds refreshed credentials to the current native session when storage %s',
+    async (outcome) => {
+      const key = 'fmr.auth.session.v1';
+      const saved = JSON.stringify({ tokens, user });
+      const fresh = { ...tokens, accessToken: 'rotated-access', refreshToken: 'rotated-refresh' };
+      const replacement = {
+        ...tokens,
+        accessToken: 'alternate-access',
+        refreshToken: 'alternate-refresh',
+      };
+      const different = { ...user, id: 'other', displayName: '다른 단원' };
+      secureStorage.values.set(key, saved);
+      const server = vi.fn<typeof fetch>(async (input, init) => {
+        const url = requestUrl(input);
+        if (url.endsWith('/protected'))
+          return Response.json(
+            {},
+            {
+              status:
+                new Headers(init?.headers).get('Authorization') === 'Bearer rotated-access'
+                  ? 200
+                  : 401,
+            },
+          );
+        if (url.endsWith('/auth/refresh')) return Response.json(fresh);
+        if (url.endsWith('/auth/logout')) return Response.json({});
+        if (url.endsWith('/auth/login')) return Response.json({ ...replacement, user: different });
+        throw new Error('unexpected endpoint');
+      });
+      vi.stubGlobal('fetch', server);
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const second = deferred<void>();
+      secureStorage.setItem.mockRejectedValueOnce(new Error('temporary write failure'));
+      if (outcome === 'fails twice')
+        secureStorage.setItem.mockRejectedValueOnce(new Error('still unavailable'));
+      if (outcome === 'logout' || outcome === 'switches account') {
+        secureStorage.setItem.mockImplementationOnce(async (id, data) => {
+          await second.promise;
+          secureStorage.values.set(id, data);
+        });
+      }
+      render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>,
+      );
+      await screen.findByText(user.displayName);
+      fireEvent.click(screen.getByRole('button', { name: '보호 API 호출' }));
+      expect(await screen.findByText('protected-success')).toBeVisible();
+      await waitFor(() => expect(secureStorage.setItem).toHaveBeenCalledTimes(2));
+      const warning = /갱신된 로그인을 기기에 저장하지 못했습니다/;
+      if (outcome === 'fails twice') {
+        expect(await screen.findByText(warning)).toBeVisible();
+        expect(secureStorage.values.get(key)).toBe(saved);
+        expect(screen.getByText(fresh.accessToken)).toBeVisible();
+        return;
+      }
+      if (outcome === 'logout') {
+        fireEvent.click(screen.getByRole('button', { name: '로그아웃' }));
+        second.resolve();
+        await screen.findByText('anonymous');
+        expect(secureStorage.values.has(key)).toBe(false);
+      } else if (outcome === 'switches account') {
+        fireEvent.click(screen.getByRole('button', { name: '테스트 로그인' }));
+        await waitFor(() =>
+          expect(
+            server.mock.calls.some(([input]) => requestUrl(input).endsWith('/auth/login')),
+          ).toBe(true),
+        );
+        second.resolve();
+        expect(await screen.findByText(different.displayName)).toBeVisible();
+        expect(secureStorage.values.get(key)).toBe(
+          JSON.stringify({ tokens: replacement, user: different }),
+        );
+      } else {
+        expect(secureStorage.values.get(key)).toBe(JSON.stringify({ tokens: fresh, user }));
+        expect(screen.getByText(fresh.accessToken)).toBeVisible();
+      }
+      expect(screen.queryByText(warning)).toBeNull();
+    },
+  );
+
   it('does not expose a logged-in in-memory session when atomic persistence fails', async () => {
     const payload = { ...tokens, user };
     vi.stubGlobal(
@@ -915,6 +1123,46 @@ describe('AuthProvider native storage', () => {
     expect(screen.getByText('anonymous')).toBeInTheDocument();
     expect(screen.getByText('no-token')).toBeInTheDocument();
   });
+
+  it.each([false, true])(
+    'distinguishes a successful verification from failed local storage (old account: %s)',
+    async (previous) => {
+      const session = 'fmr.auth.session.v1';
+      const oldUser = { ...user, id: 'different', displayName: '기존 단원' };
+      const old = JSON.stringify({ tokens: { ...tokens, accessToken: 'previous' }, user: oldUser });
+      if (previous) secureStorage.values.set(session, old);
+      const retryTokens = { ...tokens, accessToken: 'login-after-verification' };
+      const server = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ ...tokens, user }))
+        .mockResolvedValueOnce(Response.json({ ...retryTokens, user }));
+      vi.stubGlobal('fetch', server);
+      secureStorage.setItem.mockRejectedValueOnce(new Error('secure storage unavailable'));
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>,
+      );
+      await screen.findByText(previous ? oldUser.displayName : 'anonymous');
+      fireEvent.click(screen.getByRole('button', { name: '이메일 인증' }));
+      expect(await screen.findByText(/가입은 완료됐지만/)).toHaveTextContent(
+        '새 비밀번호로 로그인',
+      );
+      expect(screen.queryByText('registration-failed')).toBeNull();
+      expect(screen.queryByText(user.displayName)).toBeNull();
+      expect(screen.getByText(previous ? oldUser.displayName : 'anonymous')).toBeVisible();
+      expect(secureStorage.values.get(session)).toBe(previous ? old : undefined);
+      expect(secureStorage.setItem).toHaveBeenCalledWith(session, JSON.stringify({ tokens, user }));
+      fireEvent.click(screen.getByRole('button', { name: '테스트 로그인' }));
+      expect(await screen.findByText(retryTokens.accessToken)).toBeVisible();
+      expect(server.mock.calls.map(([input]) => requestUrl(input).split('/api/').at(-1))).toEqual([
+        'auth/verify-email',
+        'auth/login',
+      ]);
+      expect(secureStorage.values.get(session)).toBe(JSON.stringify({ tokens: retryTokens, user }));
+    },
+  );
 
   it('does not persist a registration session before verification succeeds', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
@@ -1102,4 +1350,103 @@ describe('AuthProvider native storage', () => {
     expect(screen.getByText('anonymous')).toBeInTheDocument();
     expect(screen.getByText('no-token')).toBeInTheDocument();
   });
+
+  it('locks a failed logout and clears residual device credentials before a restart can restore them', async () => {
+    secureStorage.values.set('fmr.auth.session.v1', JSON.stringify({ tokens, user }));
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const first = render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    await screen.findByText(user.displayName);
+    secureStorage.removeItem.mockImplementationOnce(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '로그아웃' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('로그인 정보를 지우지 못했습니다');
+    expect(screen.queryByText(user.displayName)).toBeNull();
+    expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(true);
+    first.unmount();
+    render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByText('anonymous')).toBeVisible();
+    expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(false);
+    expect(screen.queryByText(user.displayName)).toBeNull();
+  });
+
+  it('clears residual device data before restoring an identity when both logout paths failed', async () => {
+    secureStorage.values.set('fmr.auth.session.v1', JSON.stringify({ tokens, user }));
+    const revoke = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('offline'));
+    vi.stubGlobal('fetch', revoke);
+    const first = render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    await screen.findByText(user.displayName);
+    secureStorage.removeItem.mockRejectedValueOnce(new Error('device locked'));
+    fireEvent.click(screen.getByRole('button', { name: '로그아웃' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('로그인 정보를 지우지 못했습니다');
+    expect(screen.queryByText(user.displayName)).toBeNull();
+    expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(true);
+    expect(secureStorage.values.get('fmr.auth.logout-pending.v1')).toBe('1');
+    expect(revoke).toHaveBeenCalledOnce();
+    first.unmount();
+    // Recover even if the web view was recreated without its local storage.
+    window.localStorage.clear();
+    render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByText('anonymous')).toBeVisible();
+    expect(screen.queryByText(user.displayName)).toBeNull();
+    expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(false);
+    expect(secureStorage.values.has('fmr.auth.logout-pending.v1')).toBe(false);
+    expect(revoke).toHaveBeenCalledOnce();
+  });
+
+  it('distinguishes offline revocation from device logout', async () => {
+    secureStorage.values.set('fmr.auth.session.v1', JSON.stringify({ tokens, user }));
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
+    render(
+      <AuthProvider>
+        <AuthProbe />
+      </AuthProvider>,
+    );
+    await screen.findByText(user.displayName);
+    fireEvent.click(screen.getByRole('button', { name: '로그아웃' }));
+    expect(await screen.findByText(/서버 세션 해제 여부/)).toBeVisible();
+    expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(false);
+  });
+
+  it.each(['deleted', 'cancelled'] as const)(
+    'resolves a lost deletion response (%s) on restart without repeating DELETE',
+    async (state) => {
+      secureStorage.values.set('fmr.auth.session.v1', JSON.stringify({ tokens, user }));
+      secureStorage.values.set(
+        'fmr.auth.deletion-pending.v1',
+        JSON.stringify({ userId: user.id, reviewId: 'a'.repeat(64) }),
+      );
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(JSON.stringify({ state })));
+      vi.stubGlobal('fetch', fetchMock);
+      render(
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>,
+      );
+      await screen.findByText(state === 'deleted' ? 'anonymous' : user.displayName);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('POST');
+      expect(secureStorage.values.has('fmr.auth.session.v1')).toBe(state === 'cancelled');
+      expect(secureStorage.values.has('fmr.auth.deletion-pending.v1')).toBe(false);
+      expect(remoteCache.deleteRemoteCache).toHaveBeenCalledTimes(state === 'deleted' ? 1 : 0);
+    },
+  );
 });

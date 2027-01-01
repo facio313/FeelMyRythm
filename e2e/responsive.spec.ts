@@ -328,7 +328,9 @@ for (const viewport of viewports) {
               await expect(dialog).toBeVisible();
               await expect(dialog.getByRole('spinbutton', { name: '시작 마디' })).toBeVisible();
               await expect(dialog.getByRole('slider')).toBeVisible();
-              await expect(dialog.getByRole('combobox')).toBeVisible();
+              for (const name of ['박자', '예비박 길이']) {
+                await expect(dialog.getByRole('combobox', { name, exact: true })).toBeVisible();
+              }
               await dialog.getByRole('button', { name: '닫기' }).click();
             }
 
@@ -468,6 +470,7 @@ test('idle metronome geometry follows width and height changes before playback',
     const iconBounds = icon.getBoundingClientRect();
     return {
       appearance: getComputedStyle(select).appearance,
+      backgroundImage: getComputedStyle(select).backgroundImage,
       centerDelta: Math.abs(
         selectBounds.top + selectBounds.height / 2 - (iconBounds.top + iconBounds.height / 2),
       ),
@@ -475,6 +478,7 @@ test('idle metronome geometry follows width and height changes before playback',
   });
   expect(meterGeometry).not.toBeNull();
   expect(meterGeometry!.appearance).toBe('none');
+  expect(meterGeometry!.backgroundImage).toBe('none');
   expect(meterGeometry!.centerDelta).toBeLessThanOrEqual(1);
   const compactRhythm = await page.evaluate(() => {
     const context = document.querySelector('.performance-context')?.getBoundingClientRect();
@@ -552,7 +556,9 @@ test('start measure stays available in compact and tall-medium layouts', async (
   ).toBeVisible();
   await expect(page.locator('.metronome-number')).toHaveCSS('border-radius', '0px');
   await expect(page.locator('.metronome-number')).toHaveCSS('border-top-width', '0px');
-  await expect(page.locator('.metronome-heading .performance-context strong')).toHaveText('마디 1');
+  await expect(page.locator('.metronome-heading .performance-context strong')).toHaveText(
+    '마디 1 / 64',
+  );
   await expect(page.locator('.metronome-heading__context')).toBeHidden();
   await expect(page.locator('.metronome-stage .performance-context')).toHaveCount(0);
   await expect(page.locator('.metronome-controls .count-in-button')).toHaveCount(0);
@@ -560,6 +566,7 @@ test('start measure stays available in compact and tall-medium layouts', async (
   await expect(
     mobileTempo.getByRole('button', { name: '현재 BPM 100, 눌러서 직접 입력' }),
   ).toHaveText('100');
+  await expect(mobileTempo.getByText('4분음표', { exact: true })).toBeVisible();
   await expect(mobileTempo.getByText('4/4', { exact: true })).toBeVisible();
   await expect(mobileTempo).not.toContainText('BPM');
   await expect(page.locator('.metronome-tempo-setting')).toHaveCount(0);
@@ -589,6 +596,7 @@ test('start measure stays available in compact and tall-medium layouts', async (
   await meterDialog.getByRole('button', { name: '12/8박자', exact: true }).click();
   await expect(meterDialog).toBeHidden();
   await expect(meterTrigger).toHaveAccessibleName('현재 12/8박자, 눌러서 선택');
+  await expect(mobileTempo.getByText('점4분음표', { exact: true })).toBeVisible();
   await expect(meterTrigger).toBeFocused();
   const mobileControls = page.locator('.metronome-mobile-controls');
   await expect(mobileControls).toBeVisible();
@@ -1458,8 +1466,18 @@ test('coarse pointer, large text, keyboard and reduced motion keep controls usab
   expect(inputBox).not.toBeNull();
   expect(inputBox!.height).toBeGreaterThanOrEqual(48);
   await countIn.focus();
-  await expect(page.locator('.bottom-nav')).toBeHidden();
+  const navigation = page.locator('.bottom-nav');
+  await expect(navigation).toBeVisible();
+  const offset = page.getByRole('spinbutton', { name: /시각 오프셋/ });
+  await offset.focus();
+  await expect(navigation).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 380 });
+  await expect(navigation).toBeHidden();
+  await expect(offset).toBeFocused();
   expect((await auditLayout(page)).escaped).toEqual([]);
+  await page.setViewportSize({ width: 390, height: 600 });
+  await expect(navigation).toBeVisible();
+  await expect(offset).toBeFocused();
 
   await page.goto('/feelmyrythm/');
   await page.evaluate(() => {
@@ -1683,7 +1701,7 @@ test('BPM dialog keeps its initial focus visible at effective 256px and 200% tex
   });
 
   const tempo = page.locator('.bpm-display--mobile').getByRole('button', {
-    name: /^현재 BPM \d+, 눌러서 직접 입력$/,
+    name: /^현재 BPM \d+, 눌러서 직접 입력 · 4분음표 기준$/,
   });
   await expect(tempo).toHaveText('100');
   await expect(page.locator('.metronome-tempo-setting')).toHaveCount(0);
@@ -1720,6 +1738,40 @@ test('BPM dialog keeps its initial focus visible at effective 256px and 200% tex
   await expect(tempo).toBeFocused();
 
   await context.close();
+});
+
+test('a long count-in explanation keeps playback visible with enlarged workspace text', async ({
+  page,
+}) => {
+  await page.goto('/feelmyrythm/');
+  for (const viewport of [
+    { width: 1024, height: 768 },
+    { width: 1280, height: 800 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await page.evaluate(async () => {
+      document.documentElement.style.fontSize = '200%';
+      await document.fonts.ready;
+    });
+    const panel = page.locator('.metronome-settings');
+    const preference = panel.getByRole('combobox', { name: '예비박 길이' });
+    await expect(preference).toBeEnabled();
+    for (const value of ['settings', 'score']) {
+      await preference.selectOption(value);
+      await page
+        .locator('.metronome-heading')
+        .evaluate((heading) => heading.scrollIntoView({ block: 'start' }));
+      await expect(page.locator('.play-button')).toBeInViewport({ ratio: 1 });
+      const overflow = await panel.evaluate((element) =>
+        Math.max(
+          ...[element, ...element.querySelectorAll('.rehearsal-info, .rehearsal-info label')].map(
+            (node) => node.scrollWidth - node.clientWidth,
+          ),
+        ),
+      );
+      expect(overflow).toBeLessThanOrEqual(1);
+    }
+  }
 });
 
 test('tablet and desktop workspace exposes compact controls and settings together', async ({

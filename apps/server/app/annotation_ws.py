@@ -65,14 +65,16 @@ async def annotation_socket(websocket: WebSocket, repertoire_id: str) -> None:
                 websocket,
                 first.request_id,
             )
-        except (HTTPException, AnnotationAccessError):
+        except (HTTPException, AnnotationAccessError) as exc:
+            status = exc.status_code if isinstance(exc, HTTPException) else 403
+            code = {403: "FORBIDDEN", 404: "NOT_FOUND"}.get(status, "UNAUTHORIZED")
             await _error(
                 websocket,
                 "authentication or repertoire membership failed",
-                "UNAUTHORIZED",
+                code,
                 first.request_id,
             )
-            await websocket.close(code=4401)
+            await websocket.close(code={403: 4403, 404: 4404}.get(status, 4401))
             return
 
         while True:

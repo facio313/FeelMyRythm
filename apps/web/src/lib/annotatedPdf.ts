@@ -19,7 +19,8 @@ import {
 } from 'pdf-lib';
 import type { LocalMeasureMap } from './localDb';
 import type { VersionedAnnotation } from './scoreApi';
-import { penPoints, projectMeasureAnnotations } from './scoreAnnotations';
+import { penStrokes, projectMeasureAnnotations } from './scoreAnnotations';
+import { exportedMarks, reportMarks } from './annotatedPdfMarks';
 
 type Region = LocalMeasureMap['regions'][number];
 type Mark = {
@@ -80,6 +81,7 @@ interface Label {
   image: PDFImage;
   left: number;
   descent: number;
+  wrapped: boolean;
 }
 
 async function labelImage(
@@ -93,34 +95,57 @@ async function labelImage(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('표시 글자를 그릴 수 없습니다.');
   ctx.font = FONT;
-  const metric = ctx.measureText(text);
   const pad = outline ? 12 : 2;
-  const left = Math.ceil(Math.max(0, metric.actualBoundingBoxLeft)) + pad;
-  const ascent = Math.ceil(metric.actualBoundingBoxAscent) + pad;
-  const descent = Math.ceil(metric.actualBoundingBoxDescent) + pad;
-  // Bound the label to the part visible on the page even for a long pasted note.
-  canvas.width = Math.max(
-    1,
-    Math.ceil(Math.min(metric.actualBoundingBoxRight, maxWidth)) + left + pad,
-  );
-  canvas.height = Math.max(1, ascent + descent);
+  const lines: string[] = [];
+  let line = '';
+  for (const glyph of text) {
+    const test = ctx.measureText(line + glyph);
+    if (
+      line &&
+      Math.max(test.width, test.actualBoundingBoxLeft + test.actualBoundingBoxRight) + 2 * pad >
+        maxWidth
+    ) {
+      lines.push(line);
+      line = '';
+    }
+    line += glyph;
+  }
+  lines.push(line);
+  const metrics = lines.map((value) => ctx.measureText(value));
+  const left = Math.ceil(Math.max(0, ...metrics.map((m) => m.actualBoundingBoxLeft))) + pad;
+  const ascent = Math.ceil(Math.max(0, ...metrics.map((m) => m.actualBoundingBoxAscent))) + pad;
+  const descent = Math.ceil(Math.max(0, ...metrics.map((m) => m.actualBoundingBoxDescent))) + pad;
+  const leading = Math.max(LABEL_FONT_SIZE * 1.2, ascent + descent);
+  const naturalHeight = ascent + descent + leading * (lines.length - 1);
+  const scale = Math.min(1, 3800 / naturalHeight);
+  const naturalWidth =
+    Math.ceil(Math.max(1, ...metrics.map((m) => m.actualBoundingBoxRight))) + left + pad;
+  canvas.width = Math.max(1, Math.ceil(naturalWidth * scale));
+  canvas.height = Math.max(1, Math.ceil(naturalHeight * scale));
+  ctx.scale(scale, scale);
   ctx.font = FONT;
   ctx.textBaseline = 'alphabetic';
-  if (outline) {
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 12;
-    ctx.lineJoin = 'round';
-    ctx.strokeText(text, left, ascent);
-  }
   ctx.fillStyle = stamp ? '#2c5db5' : '#b3261e';
-  ctx.fillText(text, left, ascent);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 12;
+  ctx.lineJoin = 'round';
+  for (const [i, value] of lines.entries()) {
+    const baseline = ascent + leading * i;
+    if (outline) ctx.strokeText(value, left, baseline);
+    ctx.fillText(value, left, baseline);
+  }
   const image = await new Promise<Blob>((resolve, reject) =>
     canvas.toBlob(
       (blob) => (blob ? resolve(blob) : reject(new Error('표시 글자를 PDF에 넣지 못했습니다.'))),
       'image/png',
     ),
   );
-  return { image: await pdf.embedPng(await image.arrayBuffer()), left, descent };
+  return {
+    image: await pdf.embedPng(await image.arrayBuffer()),
+    left: left * scale,
+    descent: (naturalHeight - ascent) * scale,
+    wrapped: lines.length > 1,
+  };
 }
 
 interface ExportOptions {
@@ -143,16 +168,12 @@ export async function exportAnnotatedPdf({
   includePrivate,
   projectUserId,
   signal,
-}: ExportOptions): Promise<{ blob: Blob; count: number }> {
+}: ExportOptions) {
   signal.throwIfAborted();
-  const allowed = annotations.filter(
-    (a) =>
-      (projectUserId !== undefined || a.scoreId === scoreId) &&
-      (a.scope === 'project' ||
-        (a.scope === 'private' &&
-          includePrivate &&
-          (projectUserId === undefined || a.authorId === projectUserId))),
-  );
+  const allowed = exportedMarks(annotations, scoreId, projectUserId, includePrivate);
+  const drawn = new Set<string>();
+  const adjusted = new Set<number>();
+  const outside = new Set<number>();
   const pages = new Map<number, Mark[]>();
   const add = (mark: Mark) => {
     const list = pages.get(mark.page) ?? [];
@@ -161,45 +182,51 @@ export async function exportAnnotatedPdf({
   };
   for (const a of allowed) {
     if (a.scoreId !== scoreId || a.payload.anchorType === 'measure') continue;
-    add({
-      annotation: a,
-      page: a.page,
-      x: Number(a.payload.x ?? 0),
-      y: Number(a.payload.y ?? 0),
-      transferred: false,
-    });
+    for (const page of a.legacyPen?.pages ?? [a.page])
+      add({
+        annotation: a,
+        page,
+        x: Number(a.payload.x ?? 0),
+        y: Number(a.payload.y ?? 0),
+        transferred: false,
+      });
   }
   for (const mark of projectMeasureAnnotations(allowed, regions, offset))
     add({ ...mark, transferred: true });
   const pdf = await PDFDocument.load(await source.arrayBuffer(), { updateMetadata: false });
   const labels = new Map<string, Label>();
-  let count = 0;
+  let placements = 0;
   for (const [number, marks] of pages) {
     signal.throwIfAborted();
-    if (!Number.isInteger(number) || number < 1 || number > pdf.getPageCount()) continue;
+    if (!Number.isInteger(number) || number < 1 || number > pdf.getPageCount()) {
+      outside.add(number);
+      continue;
+    }
     const page = pdf.getPage(number - 1);
     const { width, height, transform, unit } = displayBox(page);
     page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...transform));
     for (const { annotation, x, y, transferred } of marks) {
       if (annotation.kind === 'pen') {
-        const points = penPoints(annotation.payload);
-        const first = points[0];
-        if (!first || points.length < 2) continue;
-        const color =
-          annotation.scope === 'project' ? ([44, 93, 181] as const) : ([179, 38, 30] as const);
-        page.pushOperators(
-          setStrokingRgbColor(color[0] / 255, color[1] / 255, color[2] / 255),
-          setLineWidth(2.25 / unit),
-          setLineCap(LineCapStyle.Round),
-          setLineJoin(LineJoinStyle.Round),
-          moveTo(first.x * width, (1 - first.y) * height),
-        );
-        for (let i = 1; i < points.length; i += 512)
+        for (const points of penStrokes(annotation, number)) {
+          const first = points[0];
+          if (!first || points.length < 2) continue;
+          const color =
+            annotation.scope === 'project' ? ([44, 93, 181] as const) : ([179, 38, 30] as const);
           page.pushOperators(
-            ...points.slice(i, i + 512).map((p) => lineTo(p.x * width, (1 - p.y) * height)),
+            setStrokingRgbColor(color[0] / 255, color[1] / 255, color[2] / 255),
+            setLineWidth(2.25 / unit),
+            setLineCap(LineCapStyle.Round),
+            setLineJoin(LineJoinStyle.Round),
+            moveTo(first.x * width, (1 - first.y) * height),
           );
-        page.pushOperators(stroke());
-        count++;
+          for (let i = 1; i < points.length; i += 512)
+            page.pushOperators(
+              ...points.slice(i, i + 512).map((p) => lineTo(p.x * width, (1 - p.y) * height)),
+            );
+          page.pushOperators(stroke());
+          placements++;
+          drawn.add(annotation.id);
+        }
         continue;
       }
       if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) continue;
@@ -211,7 +238,7 @@ export async function exportAnnotatedPdf({
       if (!text) continue;
       const stamp = annotation.kind === 'stamp';
       const size = stamp ? 0.035 : 0.025;
-      const maxWidth = Math.ceil(((1 - x) * LABEL_FONT_SIZE) / size);
+      const maxWidth = Math.floor((0.95 * LABEL_FONT_SIZE) / size);
       const key = JSON.stringify([text, stamp, transferred, maxWidth]);
       let label = labels.get(key);
       if (!label) {
@@ -220,17 +247,31 @@ export async function exportAnnotatedPdf({
       }
       const dx = (width * size) / LABEL_FONT_SIZE,
         dy = (height * size) / LABEL_FONT_SIZE;
-      page.drawImage(label.image, {
-        x: x * width - label.left * dx,
-        y: (1 - y) * height - label.descent * dy,
-        width: label.image.width * dx,
-        height: label.image.height * dy,
-      });
-      count++;
+      const fit = Math.min(
+        1,
+        (0.98 * width) / (label.image.width * dx),
+        (0.98 * height) / (label.image.height * dy),
+      );
+      const imageWidth = label.image.width * dx * fit,
+        imageHeight = label.image.height * dy * fit;
+      const atX = x * width - label.left * dx * fit,
+        atY = (1 - y) * height - label.descent * dy * fit;
+      const left = Math.max(0, Math.min(width - imageWidth, atX));
+      const bottom = Math.max(0, Math.min(height - imageHeight, atY));
+      if (label.wrapped || atX !== left || atY !== bottom || fit < 1) adjusted.add(number);
+      page.drawImage(label.image, { x: left, y: bottom, width: imageWidth, height: imageHeight });
+      placements++;
+      drawn.add(annotation.id);
     }
     page.pushOperators(popGraphicsState());
   }
   signal.throwIfAborted();
   const bytes = await pdf.save({ updateFieldAppearances: false, addDefaultPage: false });
-  return { blob: new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }), count };
+  return {
+    blob: new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }),
+    placements,
+    ...reportMarks(allowed, drawn),
+    adjustedPages: [...adjusted].sort((a, b) => a - b),
+    outsidePages: [...outside].sort((a, b) => a - b),
+  };
 }

@@ -26,6 +26,21 @@
             ],
             "title": "Expectedapprovedjobid"
           },
+          "preserveVersions": {
+            "default": false,
+            "title": "Preserveversions",
+            "type": "boolean"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccompanimentReview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "trimMeasureOverruns": {
             "title": "Trimmeasureoverruns",
             "type": "boolean"
@@ -61,6 +76,16 @@
             "title": "Musicxml",
             "type": "string"
           },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccompanimentReview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reviewMessages": {
             "items": {
               "type": "string"
@@ -88,6 +113,37 @@
         "title": "AccompanimentOut",
         "type": "object"
       },
+      "AccompanimentReview": {
+        "additionalProperties": false,
+        "properties": {
+          "checkedParts": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "title": "Checkedparts",
+            "type": "array"
+          },
+          "measureMapRevision": {
+            "minimum": 0.0,
+            "title": "Measuremaprevision",
+            "type": "integer"
+          },
+          "tempoMapRevision": {
+            "minimum": 0.0,
+            "title": "Tempomaprevision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tempoMapRevision",
+          "measureMapRevision",
+          "checkedParts"
+        ],
+        "title": "AccompanimentReview",
+        "type": "object"
+      },
       "AccompanimentStatus": {
         "additionalProperties": false,
         "properties": {
@@ -112,6 +168,13 @@
               }
             ],
             "title": "Draftjobid"
+          },
+          "linkedVersions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Linkedversions",
+            "type": "array"
           }
         },
         "required": [
@@ -331,6 +394,18 @@
           "authorId": {
             "title": "Authorid",
             "type": "string"
+          },
+          "authorName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Authorname"
           },
           "createdAt": {
             "format": "date-time",
@@ -675,8 +750,16 @@
             "title": "Refreshsessionsdeleted",
             "type": "integer"
           },
+          "remainingRefreshSessions": {
+            "title": "Remainingrefreshsessions",
+            "type": "integer"
+          },
           "staleRefreshSessionsDeleted": {
             "title": "Stalerefreshsessionsdeleted",
+            "type": "integer"
+          },
+          "totalRefreshSessionsDeleted": {
+            "title": "Totalrefreshsessionsdeleted",
             "type": "integer"
           },
           "usersCleaned": {
@@ -689,7 +772,9 @@
           "usersCleaned",
           "refreshSessionsDeleted",
           "staleRefreshSessionsDeleted",
-          "activeRefreshSessionsDeleted"
+          "activeRefreshSessionsDeleted",
+          "totalRefreshSessionsDeleted",
+          "remainingRefreshSessions"
         ],
         "title": "AuthCleanupOut",
         "type": "object"
@@ -760,6 +845,122 @@
           "file"
         ],
         "title": "Body_musicxml_draft_api_repertoire__repertoire_id__musicxml_draft_post",
+        "type": "object"
+      },
+      "DeletionGroup": {
+        "additionalProperties": false,
+        "properties": {
+          "detachedTodos": {
+            "default": 0,
+            "title": "Detachedtodos",
+            "type": "integer"
+          },
+          "groupId": {
+            "title": "Groupid",
+            "type": "string"
+          },
+          "members": {
+            "title": "Members",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owned": {
+            "title": "Owned",
+            "type": "boolean"
+          },
+          "practiceLogs": {
+            "default": 0,
+            "title": "Practicelogs",
+            "type": "integer"
+          },
+          "privateAnnotations": {
+            "default": 0,
+            "title": "Privateannotations",
+            "type": "integer"
+          },
+          "projects": {
+            "title": "Projects",
+            "type": "integer"
+          },
+          "scores": {
+            "title": "Scores",
+            "type": "integer"
+          },
+          "sharedAnnotations": {
+            "default": 0,
+            "title": "Sharedannotations",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "groupId",
+          "name",
+          "owned",
+          "members",
+          "projects",
+          "scores"
+        ],
+        "title": "DeletionGroup",
+        "type": "object"
+      },
+      "DeletionResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "state": {
+            "enum": [
+              "deleted",
+              "cancelled",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "DeletionResolution",
+        "type": "object"
+      },
+      "DeletionResolutionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "reviewId": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Reviewid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reviewId"
+        ],
+        "title": "DeletionResolutionIn",
+        "type": "object"
+      },
+      "DeletionReview": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/DeletionGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "reviewId": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Reviewid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reviewId",
+          "groups"
+        ],
+        "title": "DeletionReview",
         "type": "object"
       },
       "DeviceCalibrationOut": {
@@ -856,9 +1057,88 @@
         "title": "DownloadUrlOut",
         "type": "object"
       },
+      "EmailLinkIn": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "registration",
+              "password-reset"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "token": {
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "token"
+        ],
+        "title": "EmailLinkIn",
+        "type": "object"
+      },
+      "EmailLinkPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Displayname"
+          },
+          "maskedEmail": {
+            "title": "Maskedemail",
+            "type": "string"
+          },
+          "returnId": {
+            "anyOf": [
+              {
+                "format": "uuid4",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Returnid"
+          },
+          "userId": {
+            "title": "Userid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "userId",
+          "maskedEmail"
+        ],
+        "title": "EmailLinkPreview",
+        "type": "object"
+      },
       "EmailVerificationCompleteIn": {
         "additionalProperties": false,
         "properties": {
+          "displayName": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Displayname"
+          },
           "password": {
             "maxLength": 128,
             "minLength": 8,
@@ -917,18 +1197,24 @@
             "format": "email",
             "title": "Email",
             "type": "string"
+          },
+          "returnId": {
+            "anyOf": [
+              {
+                "format": "uuid4",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Returnid"
           }
         },
         "required": [
           "email"
         ],
         "title": "EmailVerificationResendIn",
-        "type": "object"
-      },
-      "EmptyPayload": {
-        "additionalProperties": false,
-        "properties": {},
-        "title": "EmptyPayload",
         "type": "object"
       },
       "ErrorPayload": {
@@ -1029,6 +1315,7 @@
             "type": "string"
           },
           "name": {
+            "maxLength": 160,
             "minLength": 1,
             "title": "Name",
             "type": "string"
@@ -1169,9 +1456,30 @@
         "title": "GroupOut",
         "type": "object"
       },
+      "GroupOwnershipTransfer": {
+        "additionalProperties": false,
+        "properties": {
+          "newOwnerId": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Newownerid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "newOwnerId"
+        ],
+        "title": "GroupOwnershipTransfer",
+        "type": "object"
+      },
       "GroupPracticeLibraryEntry": {
         "additionalProperties": false,
         "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "title": "Createdat",
+            "type": "string"
+          },
           "hasSavedScoreMetadata": {
             "default": false,
             "title": "Hassavedscoremetadata",
@@ -1196,6 +1504,20 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "practiceLoop": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PracticeLoop"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "practiceSpeedPercent": {
+            "title": "Practicespeedpercent",
+            "type": "integer"
           },
           "projectName": {
             "title": "Projectname",
@@ -1231,6 +1553,10 @@
             "title": "Selectedpartnames",
             "type": "object"
           },
+          "startMeasure": {
+            "title": "Startmeasure",
+            "type": "integer"
+          },
           "tagRevision": {
             "title": "Tagrevision",
             "type": "integer"
@@ -1244,6 +1570,10 @@
           }
         },
         "required": [
+          "startMeasure",
+          "practiceLoop",
+          "practiceSpeedPercent",
+          "createdAt",
           "tags",
           "tagRevision",
           "id",
@@ -1306,27 +1636,14 @@
         "additionalProperties": false,
         "properties": {
           "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
+            "title": "Description",
+            "type": "string"
           },
           "name": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
           }
         },
         "title": "GroupUpdate",
@@ -1450,6 +1767,25 @@
             "default": null,
             "title": "Calibrationid"
           },
+          "locallyCalibrated": {
+            "default": false,
+            "title": "Locallycalibrated",
+            "type": "boolean"
+          },
+          "resumeId": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resumeid"
+          },
           "roomId": {
             "title": "Roomid",
             "type": "string"
@@ -1465,6 +1801,22 @@
       "JoinedPayload": {
         "additionalProperties": false,
         "properties": {
+          "outputReports": {
+            "title": "Outputreports",
+            "type": "boolean"
+          },
+          "resumeId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Resumeid"
+          },
           "role": {
             "enum": [
               "owner",
@@ -1473,6 +1825,11 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "stopReceipts": {
+            "default": false,
+            "title": "Stopreceipts",
+            "type": "boolean"
           },
           "userId": {
             "title": "Userid",
@@ -1667,6 +2024,13 @@
             "title": "Scoreid",
             "type": "string"
           },
+          "unmappedNumbers": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Unmappednumbers",
+            "type": "array"
+          },
           "updatedAt": {
             "format": "date-time",
             "title": "Updatedat",
@@ -1703,6 +2067,11 @@
             },
             "title": "Regions",
             "type": "array"
+          },
+          "replaceUnmapped": {
+            "default": false,
+            "title": "Replaceunmapped",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1752,6 +2121,18 @@
       "MeasureRegion": {
         "additionalProperties": false,
         "properties": {
+          "layout": {
+            "anyOf": [
+              {
+                "const": "fixed-960",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layout"
+          },
           "measureNumber": {
             "minimum": 1.0,
             "title": "Measurenumber",
@@ -1922,6 +2303,17 @@
             "title": "Requestedbyid",
             "type": "string"
           },
+          "retainedMovementJobId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retainedmovementjobid"
+          },
           "scoreId": {
             "title": "Scoreid",
             "type": "string"
@@ -2048,6 +2440,18 @@
       "PenAnnotationPayload": {
         "additionalProperties": false,
         "properties": {
+          "layout": {
+            "anyOf": [
+              {
+                "const": "fixed-960",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layout"
+          },
           "points": {
             "items": {
               "$ref": "#/components/schemas/AnnotationPoint"
@@ -2178,6 +2582,18 @@
             "title": "Anchortype",
             "type": "string"
           },
+          "layout": {
+            "anyOf": [
+              {
+                "const": "fixed-960",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layout"
+          },
           "text": {
             "minLength": 1,
             "title": "Text",
@@ -2224,6 +2640,30 @@
           "content"
         ],
         "title": "PracticeLogCreate",
+        "type": "object"
+      },
+      "PracticeLogDelete": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedTodos": {
+            "additionalProperties": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "title": "Expectedtodos",
+            "type": "object"
+          },
+          "expectedUpdatedAt": {
+            "format": "date-time",
+            "title": "Expectedupdatedat",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedUpdatedAt",
+          "expectedTodos"
+        ],
+        "title": "PracticeLogDelete",
         "type": "object"
       },
       "PracticeLogOut": {
@@ -2284,30 +2724,21 @@
         "additionalProperties": false,
         "properties": {
           "anchors": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/LogAnchor"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Anchors"
+            "items": {
+              "$ref": "#/components/schemas/LogAnchor"
+            },
+            "title": "Anchors",
+            "type": "array"
           },
           "content": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content"
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          },
+          "expectedUpdatedAt": {
+            "format": "date-time",
+            "title": "Expectedupdatedat",
+            "type": "string"
           }
         },
         "title": "PracticeLogUpdate",
@@ -2483,6 +2914,7 @@
             "type": "string"
           },
           "name": {
+            "maxLength": 180,
             "minLength": 1,
             "title": "Name",
             "type": "string"
@@ -2539,27 +2971,14 @@
         "additionalProperties": false,
         "properties": {
           "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
+            "title": "Description",
+            "type": "string"
           },
           "name": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
+            "maxLength": 180,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
           }
         },
         "title": "ProjectUpdate",
@@ -2629,6 +3048,7 @@
         "additionalProperties": false,
         "properties": {
           "displayName": {
+            "maxLength": 120,
             "minLength": 1,
             "title": "Displayname",
             "type": "string"
@@ -2637,6 +3057,18 @@
             "format": "email",
             "title": "Email",
             "type": "string"
+          },
+          "returnId": {
+            "anyOf": [
+              {
+                "format": "uuid4",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Returnid"
           }
         },
         "required": [
@@ -2649,6 +3081,10 @@
       "RepertoireAccessOut": {
         "additionalProperties": false,
         "properties": {
+          "groupId": {
+            "title": "Groupid",
+            "type": "string"
+          },
           "role": {
             "enum": [
               "owner",
@@ -2660,7 +3096,8 @@
           }
         },
         "required": [
-          "role"
+          "role",
+          "groupId"
         ],
         "title": "RepertoireAccessOut",
         "type": "object"
@@ -2670,6 +3107,7 @@
         "properties": {
           "composer": {
             "default": "",
+            "maxLength": 180,
             "title": "Composer",
             "type": "string"
           },
@@ -2679,6 +3117,7 @@
             "type": "string"
           },
           "title": {
+            "maxLength": 255,
             "minLength": 1,
             "title": "Title",
             "type": "string"
@@ -2755,38 +3194,19 @@
         "additionalProperties": false,
         "properties": {
           "composer": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Composer"
+            "maxLength": 180,
+            "title": "Composer",
+            "type": "string"
           },
           "notes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Notes"
+            "title": "Notes",
+            "type": "string"
           },
           "title": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Title"
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
           }
         },
         "title": "RepertoireUpdate",
@@ -2826,11 +3246,47 @@
       "ReportRttPayload": {
         "additionalProperties": false,
         "properties": {
+          "bluetooth": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bluetooth"
+          },
+          "locallyCalibrated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locallycalibrated"
+          },
           "rttMs": {
             "maximum": 120000,
             "minimum": 0,
             "title": "Rttms",
             "type": "number"
+          },
+          "stoppedVersion": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stoppedversion"
           }
         },
         "required": [
@@ -2896,6 +3352,18 @@
             "title": "Repertoireid",
             "type": "string"
           },
+          "requestId": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requestid"
+          },
           "tempoMapRevision": {
             "anyOf": [
               {
@@ -2923,13 +3391,50 @@
             "title": "Expiresat",
             "type": "string"
           },
+          "groupName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Groupname"
+          },
+          "leadTimeMs": {
+            "title": "Leadtimems",
+            "type": "integer"
+          },
           "leaderId": {
             "title": "Leaderid",
             "type": "string"
           },
+          "projectName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Projectname"
+          },
           "repertoireId": {
             "title": "Repertoireid",
             "type": "string"
+          },
+          "repertoireTitle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repertoiretitle"
           },
           "roomId": {
             "title": "Roomid",
@@ -2941,6 +3446,7 @@
           }
         },
         "required": [
+          "leadTimeMs",
           "roomId",
           "repertoireId",
           "leaderId",
@@ -2990,6 +3496,18 @@
             "default": null,
             "title": "Rttms"
           },
+          "stoppedVersion": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stoppedversion"
+          },
           "userId": {
             "title": "Userid",
             "type": "string"
@@ -3015,6 +3533,19 @@
             },
             "title": "Members",
             "type": "array"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
           }
         },
         "required": [
@@ -3171,17 +3702,20 @@
         "additionalProperties": false,
         "properties": {
           "contentType": {
+            "maxLength": 120,
             "minLength": 1,
             "title": "Contenttype",
             "type": "string"
           },
           "filename": {
+            "maxLength": 255,
             "minLength": 1,
             "title": "Filename",
             "type": "string"
           },
           "instrument": {
             "default": "",
+            "maxLength": 120,
             "title": "Instrument",
             "type": "string"
           },
@@ -3225,6 +3759,35 @@
         "title": "ScoreSettingsOut",
         "type": "object"
       },
+      "ScoreSettingsSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "measureMap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MeasureMapOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "omrEnabled": {
+            "default": false,
+            "title": "Omrenabled",
+            "type": "boolean"
+          },
+          "score": {
+            "$ref": "#/components/schemas/ScoreOut"
+          }
+        },
+        "required": [
+          "score",
+          "measureMap"
+        ],
+        "title": "ScoreSettingsSnapshot",
+        "type": "object"
+      },
       "ScoreSettingsWrite": {
         "additionalProperties": false,
         "properties": {
@@ -3235,6 +3798,7 @@
           },
           "instrument": {
             "default": "",
+            "maxLength": 120,
             "title": "Instrument",
             "type": "string"
           },
@@ -3271,30 +3835,17 @@
         "additionalProperties": false,
         "properties": {
           "instrument": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Instrument"
+            "maxLength": 120,
+            "title": "Instrument",
+            "type": "string"
           },
           "kind": {
-            "anyOf": [
-              {
-                "enum": [
-                  "full",
-                  "part"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
+            "enum": [
+              "full",
+              "part"
             ],
-            "title": "Kind"
+            "title": "Kind",
+            "type": "string"
           }
         },
         "title": "ScoreUpdate",
@@ -3334,6 +3885,26 @@
       "SeekPayload": {
         "additionalProperties": false,
         "properties": {
+          "durationMs": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Durationms"
+          },
+          "expectedVersion": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Expectedversion",
+            "type": "integer"
+          },
           "measure": {
             "minimum": 1,
             "title": "Measure",
@@ -3462,6 +4033,18 @@
             "minimum": 25.0,
             "title": "Practicespeedpercent",
             "type": "integer"
+          },
+          "requestId": {
+            "anyOf": [
+              {
+                "format": "uuid4",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requestid"
           },
           "selectedPartIds": {
             "items": {
@@ -3891,6 +4474,26 @@
             "title": "Countin",
             "type": "boolean"
           },
+          "durationMs": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 2147483647,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Durationms"
+          },
+          "expectedVersion": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Expectedversion",
+            "type": "integer"
+          },
           "measure": {
             "minimum": 1,
             "title": "Measure",
@@ -3913,7 +4516,7 @@
         "additionalProperties": false,
         "properties": {
           "payload": {
-            "$ref": "#/components/schemas/EmptyPayload"
+            "$ref": "#/components/schemas/TransportCommand"
           },
           "requestId": {
             "anyOf": [
@@ -3937,6 +4540,75 @@
           "type"
         ],
         "title": "StopMessage",
+        "type": "object"
+      },
+      "StorageInventoryOut": {
+        "additionalProperties": false,
+        "properties": {
+          "expiredLeases": {
+            "title": "Expiredleases",
+            "type": "integer"
+          },
+          "guardedRechecks": {
+            "title": "Guardedrechecks",
+            "type": "integer"
+          },
+          "lastCompletedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lastcompletedat"
+          },
+          "oldestOutstandingSeconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldestoutstandingseconds"
+          },
+          "outstanding": {
+            "title": "Outstanding",
+            "type": "integer"
+          },
+          "overdue": {
+            "title": "Overdue",
+            "type": "integer"
+          },
+          "pendingOriginals": {
+            "title": "Pendingoriginals",
+            "type": "integer"
+          },
+          "pendingStaging": {
+            "title": "Pendingstaging",
+            "type": "integer"
+          },
+          "retrying": {
+            "title": "Retrying",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "outstanding",
+          "pendingOriginals",
+          "pendingStaging",
+          "guardedRechecks",
+          "retrying",
+          "expiredLeases",
+          "overdue",
+          "oldestOutstandingSeconds",
+          "lastCompletedAt"
+        ],
+        "title": "StorageInventoryOut",
         "type": "object"
       },
       "TempoMapAnacrusis": {
@@ -4747,9 +5419,35 @@
         "title": "TodoCreate",
         "type": "object"
       },
+      "TodoDelete": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedUpdatedAt": {
+            "format": "date-time",
+            "title": "Expectedupdatedat",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedUpdatedAt"
+        ],
+        "title": "TodoDelete",
+        "type": "object"
+      },
       "TodoOut": {
         "additionalProperties": false,
         "properties": {
+          "assigneeDisplayName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assigneedisplayname"
+          },
           "assigneeId": {
             "anyOf": [
               {
@@ -4793,6 +5491,17 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "legacyAssignee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacyassignee"
           },
           "practiceLogId": {
             "anyOf": [
@@ -4845,27 +5554,13 @@
             "title": "Assigneeid"
           },
           "content": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Content"
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
           },
           "done": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Done"
+            "title": "Done",
+            "type": "boolean"
           },
           "dueDate": {
             "anyOf": [
@@ -4878,6 +5573,11 @@
               }
             ],
             "title": "Duedate"
+          },
+          "expectedUpdatedAt": {
+            "format": "date-time",
+            "title": "Expectedupdatedat",
+            "type": "string"
           }
         },
         "title": "TodoUpdate",
@@ -4917,6 +5617,19 @@
         "title": "TokenPairOut",
         "type": "object"
       },
+      "TransportCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Expectedversion",
+            "type": "integer"
+          }
+        },
+        "title": "TransportCommand",
+        "type": "object"
+      },
       "TransportPayload": {
         "additionalProperties": false,
         "properties": {
@@ -4935,6 +5648,18 @@
             "default": true,
             "title": "Countin",
             "type": "boolean"
+          },
+          "expectedEndNs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expectedendns"
           },
           "lateJoin": {
             "anyOf": [
@@ -4979,6 +5704,11 @@
           },
           "tempoMapRevision": {
             "title": "Tempomaprevision",
+            "type": "integer"
+          },
+          "version": {
+            "default": 0,
+            "title": "Version",
             "type": "integer"
           }
         },
@@ -5118,6 +5848,18 @@
               }
             ],
             "title": "Googleidtoken"
+          },
+          "reviewId": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewid"
           }
         },
         "required": [
@@ -5172,6 +5914,7 @@
         "additionalProperties": false,
         "properties": {
           "displayName": {
+            "maxLength": 120,
             "minLength": 1,
             "title": "Displayname",
             "type": "string"
@@ -5508,6 +6251,47 @@
         "summary": "Update Annotation",
         "tags": [
           "scores"
+        ]
+      }
+    },
+    "/api/auth/email-link": {
+      "post": {
+        "operationId": "preview_email_link_api_auth_email_link_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmailLinkIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailLinkPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Email Link",
+        "tags": [
+          "auth"
         ]
       }
     },
@@ -6503,6 +7287,103 @@
         ]
       }
     },
+    "/api/groups/{group_id}/membership": {
+      "delete": {
+        "operationId": "leave_group_api_groups__group_id__membership_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Leave Group",
+        "tags": [
+          "groups and projects"
+        ]
+      }
+    },
+    "/api/groups/{group_id}/ownership": {
+      "post": {
+        "operationId": "transfer_ownership_api_groups__group_id__ownership_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupOwnershipTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Transfer Ownership",
+        "tags": [
+          "groups and projects"
+        ]
+      }
+    },
     "/api/groups/{group_id}/practice-versions": {
       "get": {
         "operationId": "list_group_versions_api_groups__group_id__practice_versions_get",
@@ -6763,6 +7644,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PracticeLogDelete"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": "Successful Response"
@@ -6957,6 +7855,32 @@
           }
         ],
         "summary": "Auth Inventory",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/api/operations/storage-inventory": {
+      "get": {
+        "operationId": "storage_inventory_api_operations_storage_inventory_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageInventoryOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Storage Inventory",
         "tags": [
           "operations"
         ]
@@ -8286,6 +9210,16 @@
               "title": "Score Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "pendingOnly",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Pendingonly",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -8601,6 +9535,23 @@
                 }
               ],
               "title": "Expecteddraftjobid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "review",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Review"
             }
           }
         ],
@@ -9490,6 +10441,51 @@
       }
     },
     "/api/scores/{score_id}/settings": {
+      "get": {
+        "operationId": "get_score_settings_api_scores__score_id__settings_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "score_id",
+            "required": true,
+            "schema": {
+              "title": "Score Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoreSettingsSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Score Settings",
+        "tags": [
+          "scores"
+        ]
+      },
       "put": {
         "operationId": "update_score_settings_api_scores__score_id__settings_put",
         "parameters": [
@@ -9560,6 +10556,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TodoDelete"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": "Successful Response"
@@ -9777,6 +10790,47 @@
         ]
       }
     },
+    "/api/users/deletion-resolution": {
+      "post": {
+        "operationId": "resolve_deletion_api_users_deletion_resolution_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeletionResolutionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionResolution"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Deletion",
+        "tags": [
+          "users"
+        ]
+      }
+    },
     "/api/users/me": {
       "delete": {
         "operationId": "delete_me_api_users_me_delete",
@@ -9905,6 +10959,32 @@
           }
         ],
         "summary": "Request Account Delete Challenge",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/users/me/deletion-review": {
+      "post": {
+        "operationId": "review_deletion_api_users_me_deletion_review_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletionReview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Review Deletion",
         "tags": [
           "users"
         ]

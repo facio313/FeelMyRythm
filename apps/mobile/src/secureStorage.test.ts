@@ -67,4 +67,26 @@ describe('platform storage', () => {
     expect(storage.secure).toBe(true);
     expect(webSetItem).not.toHaveBeenCalled();
   });
+
+  it('can initialize the OS plugin when the WebView blocks access to the localStorage property', async () => {
+    const read = vi.fn(() => {
+      throw new Error('storage is disabled');
+    });
+    vi.resetModules();
+    vi.stubGlobal('window', Object.defineProperty({}, 'localStorage', { get: read }));
+    vi.doMock('@capacitor/core', () => ({
+      Capacitor: { isNativePlatform: () => true },
+      registerPlugin: () => memorySecurePlugin(),
+    }));
+    try {
+      const { platformStorage } = await import('./secureStorage');
+      await platformStorage.setItem('key', 'session');
+      await expect(platformStorage.getItem('key')).resolves.toBe('session');
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('@capacitor/core');
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
 });

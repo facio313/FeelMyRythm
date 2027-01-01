@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from os import utime
+from threading import Event
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from app.models import Group, Project, RepertoireItem, Score, StorageDeletionJob, utcnow
 from app.storage import LocalObjectStorage
-from app.storage_lifecycle import StorageLifecycleWorker
+from app.storage_lifecycle import StorageLifecycleWorker, enqueue_score_deletions
 
 from .conftest import auth
 
@@ -327,6 +329,49 @@ def test_guarded_staging_job_redeletes_until_guard_then_completes(client: TestCl
         assert job.status == "completed"
 
 
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_delayed_delete_response_cannot_acknowledge_a_later_staging_write(
+    client: TestClient, batch_size: int
+) -> None:
+    clock = MutableClock(utcnow())
+    key = "staging/scores/inflight/source.pdf"
+    with client.app.state.database.session_factory() as db:
+        db.add(
+            StorageDeletionJob(
+                storage_key=key,
+                reason="staging-promoted",
+                status="pending",
+                attempt_count=0,
+                next_attempt_at=clock.current,
+                guard_until=clock.current + timedelta(seconds=10),
+            )
+        )
+        db.commit()
+
+    class DelayedStorage(FakeDeleteStorage):
+        present = True
+
+        def delete(self, storage_key: str) -> None:
+            super().delete(storage_key)
+            self.present = False
+            if len(self.deleted_keys) == 1:
+                # A still-valid writer finishes after the provider deletes the first copy.
+                clock.advance(9)
+                self.present = True
+                clock.advance(2)
+
+    storage = DelayedStorage()
+    settings = client.app.state.settings.model_copy(update={"storage_delete_batch_size": batch_size})
+    worker = StorageLifecycleWorker(client.app.state.database, storage, settings, clock=clock)
+    assert worker.run_once() == batch_size
+    if batch_size == 1:
+        assert storage.present
+        assert worker.run_once() == 1
+    assert not storage.present
+    assert worker.run_once() == 0
+    assert storage.deleted_keys == [key, key]
+
+
 def test_expired_lease_is_retried_after_delete_before_ack_crash(client: TestClient) -> None:
     clock = MutableClock(utcnow())
     settings = client.app.state.settings.model_copy(update={"storage_delete_lease_seconds": 10})
@@ -360,7 +405,7 @@ def test_expired_lease_is_retried_after_delete_before_ack_crash(client: TestClie
         clock=clock,
         worker_id="wrong-worker",
     )
-    wrong_owner._finalize_success(claimed[0].id)
+    wrong_owner._finalize_success(claimed[0].id, clock.current)
     with client.app.state.database.session_factory() as db:
         still_leased = db.get(StorageDeletionJob, claimed[0].id)
         assert still_leased is not None
@@ -448,7 +493,7 @@ def test_stale_pending_reaper_atomically_enqueues_both_namespaces_and_preserves_
     ensemble: dict[str, Any],
 ) -> None:
     now = utcnow()
-    settings = client.app.state.settings
+    settings = client.app.state.settings.model_copy(update={"storage_backend": "s3"})
     repertoire_id = str(ensemble["repertoire"]["id"])
     creator_id = str(ensemble["owner"]["user"]["id"])
     expired = Score(
@@ -459,7 +504,7 @@ def test_stale_pending_reaper_atomically_enqueues_both_namespaces_and_preserves_
         content_type="application/pdf",
         storage_key="scores/expired/final.pdf",
         staging_key="staging/scores/expired/source.pdf",
-        upload_expires_at=now - timedelta(seconds=settings.pending_upload_grace_seconds + 1),
+        upload_expires_at=now - timedelta(seconds=settings.pending_upload_grace_seconds),
         size_bytes=4,
         upload_status="pending",
         created_by_id=creator_id,
@@ -476,7 +521,10 @@ def test_stale_pending_reaper_atomically_enqueues_both_namespaces_and_preserves_
         size_bytes=4,
         upload_status="pending",
         created_by_id=creator_id,
-        created_at=now - timedelta(seconds=settings.legacy_pending_upload_ttl_seconds + 1),
+        created_at=now
+        - timedelta(
+            seconds=settings.legacy_pending_upload_ttl_seconds + settings.pending_upload_grace_seconds
+        ),
     )
     recent = Score(
         repertoire_id=repertoire_id,
@@ -518,7 +566,15 @@ def test_stale_pending_reaper_atomically_enqueues_both_namespaces_and_preserves_
         settings,
         clock=clock,
     )
+    clock.advance(-0.000001)
+    assert worker.reap_stale_pending_scores() == 0
+    clock.advance(0.000001)
     assert worker.reap_stale_pending_scores() == 2
+    for score_id in removed_ids:
+        cancelled = client.delete(
+            f"/api/scores/{score_id}?pendingOnly=true", headers=auth(ensemble["leader"]["accessToken"])
+        )
+        assert cancelled.status_code == 404
     assert storage.deleted_keys == []
     with client.app.state.database.session_factory() as db:
         assert all(db.get(Score, score_id) is None for score_id in removed_ids)
@@ -565,3 +621,288 @@ def test_worker_removes_only_expired_local_temporary_uploads(client: TestClient)
     assert worker.run_once() == 0
     assert not expired.exists()
     assert fresh.exists()
+
+
+def test_completed_local_staging_and_history_cleanup_are_bounded(client: TestClient) -> None:
+    state = client.app.state
+    dbs = state.database
+    clock = MutableClock(utcnow())
+    storage = state.storage
+    key = "staging/scores/parent/child/test.pdf"
+    target = storage.resolve_key(key)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"score")
+    sibling = target.parent.parent / "keep.pdf"
+    sibling.write_bytes(b"keep")
+    with dbs.session_factory() as db:
+        jobs = enqueue_score_deletions(
+            db,
+            [Score(storage_key="scores/123/final.pdf", staging_key=key, upload_status="ready")],
+            state.settings,
+            reason="score-delete",
+            now=clock.current,
+        )
+        assert all(job.guard_until is None for job in jobs)
+        db.commit()
+    worker = StorageLifecycleWorker(dbs, storage, state.settings, clock=clock)
+    assert worker.run_once() == 2
+    assert not target.parent.exists()
+    assert sibling.read_bytes() == b"keep"
+    storage.delete(key)
+    storage.delete("staging/scores/parent/keep.pdf")
+    assert not sibling.parent.exists()
+    assert sibling.parent.parent.is_dir()
+    clock.advance(state.settings.storage_completed_retention_days * 86400)
+    assert worker.run_once() == 0
+    with dbs.session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(StorageDeletionJob)) == 2
+    clock.advance(1)
+    assert worker.run_once() == 0
+    with dbs.session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(StorageDeletionJob)) == 0
+
+
+def test_temp_cleanup_error_does_not_block_other_jobs(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = client.app.state
+    clock = MutableClock(utcnow())
+    worker = StorageLifecycleWorker(state.database, state.storage, state.settings, clock=clock)
+    files = [state.storage.create_temporary_upload_path() for _ in range(2)]
+    for path in files:
+        path.write_bytes(b"old")
+        utime(path, (0, 0))
+    unlink = type(files[0]).unlink
+
+    def fail_one(path: Any, *args: Any, **kwargs: Any) -> None:
+        if path == files[0]:
+            raise PermissionError
+        unlink(path, *args, **kwargs)
+
+    with state.database.session_factory() as db:
+        db.add(
+            StorageDeletionJob(storage_key="scores/a.pdf", reason="removed", next_attempt_at=clock.current)
+        )
+        db.commit()
+    with monkeypatch.context() as patch:
+        patch.setattr(type(files[0]), "unlink", fail_one)
+        assert worker.run_once() == 1
+        assert files[0].exists() and not files[1].exists()
+    assert worker.run_once() == 0
+    assert not files[0].exists()
+
+
+def test_large_group_enqueues_in_order_with_bounded_read_queries(client: TestClient) -> None:
+    state = client.app.state
+    selects = []
+
+    def count_reads(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if sql.startswith("SELECT") and "storage_deletion_jobs" in sql:
+            selects.append(sql)
+
+    scores = [Score(storage_key=f"scores/{i}/final.pdf", upload_status="ready") for i in range(401)]
+    engine = state.database.engine
+    with state.database.session_factory() as db:
+        event.listen(engine, "before_cursor_execute", count_reads)
+        try:
+            jobs = enqueue_score_deletions(db, scores + scores, state.settings, reason="group-delete")
+            db.commit()
+        finally:
+            event.remove(engine, "before_cursor_execute", count_reads)
+        assert len(selects) == 2
+        assert len(jobs) == 401
+        assert db.scalar(select(func.count()).select_from(StorageDeletionJob)) == 401
+
+
+def test_expired_lease_is_not_used_for_delete(client: TestClient) -> None:
+    state = client.app.state
+    clock = MutableClock(utcnow())
+    storage = FakeDeleteStorage()
+    worker = StorageLifecycleWorker(state.database, storage, state.settings, clock=clock)
+    with state.database.session_factory() as db:
+        db.add(
+            StorageDeletionJob(storage_key="scores/a.pdf", reason="removed", next_attempt_at=clock.current)
+        )
+        db.commit()
+    [claim] = worker.claim_due_deletions()
+    clock.advance(state.settings.storage_delete_lease_seconds)
+    worker._process_claim(claim)
+    assert storage.deleted_keys == []
+    assert worker.run_once() == 1
+    assert storage.deleted_keys == ["scores/a.pdf"]
+
+
+def test_stop_during_slow_delete_leaves_only_one_lease(client: TestClient) -> None:
+    state = client.app.state
+    entered, release, done = Event(), Event(), Event()
+    clock = MutableClock(utcnow())
+    settings = state.settings.model_copy(
+        update={"storage_worker_enabled": True, "storage_delete_lease_seconds": 1}
+    )
+
+    class SlowStorage(FakeDeleteStorage):
+        def delete(self, key: str) -> None:
+            super().delete(key)
+            entered.set()
+            release.wait(timeout=8)
+            done.set()
+
+    storage = SlowStorage()
+    with state.database.session_factory() as db:
+        db.add_all(
+            StorageDeletionJob(storage_key=key, reason="removed", next_attempt_at=clock.current)
+            for key in ["a", "b"]
+        )
+        db.commit()
+    worker = StorageLifecycleWorker(state.database, storage, settings, clock=clock)
+
+    async def run() -> None:
+        worker.start()
+        assert await asyncio.to_thread(entered.wait, 3)
+        clock.advance(0.7)
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            with state.database.session_factory() as db:
+                expires = db.scalar(
+                    select(StorageDeletionJob.lease_expires_at).where(StorageDeletionJob.status == "leased")
+                )
+                if expires and expires.replace(tzinfo=UTC) > clock.current + timedelta(seconds=0.5):
+                    break
+        else:
+            pytest.fail("No lease extension during a slow delete")
+        await asyncio.wait_for(worker.stop(), timeout=1.5)
+        assert not done.is_set()
+
+    try:
+        asyncio.run(run())
+        assert len(storage.deleted_keys) == 1
+        with state.database.session_factory() as db:
+            assert sorted(db.scalars(select(StorageDeletionJob.status)).all()) == ["leased", "pending"]
+    finally:
+        release.set()
+    assert done.wait(2)
+    clock.advance(2)
+    replacement = StorageLifecycleWorker(state.database, FakeDeleteStorage(), settings, clock=clock)
+    assert replacement.run_once() == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("cleanup_first", [False, True])
+def test_completion_and_reaping_share_the_grace_boundary(
+    client: TestClient,
+    ensemble: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    cleanup_first: bool,
+) -> None:
+    state = client.app.state
+    settings = state.settings
+    issued_until = utcnow()
+    clock = MutableClock(issued_until)
+    monkeypatch.setattr("app.routers.scores.utcnow", clock)
+    worker = StorageLifecycleWorker(state.database, state.storage, settings, clock=clock)
+    grace = timedelta(seconds=settings.pending_upload_grace_seconds)
+    tick = timedelta(microseconds=1)
+    for i, elapsed in enumerate((-tick, timedelta(), grace / 2, grace - tick, grace)):
+        clock.current = issued_until + elapsed
+        final = f"scores/grace-{i}/final.pdf"
+        staging = None if legacy else f"staging/scores/grace-{i}/source.pdf"
+        path = state.storage.resolve_key(staging or final)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"test")
+        with state.database.session_factory() as db:
+            score = Score(
+                repertoire_id=ensemble["repertoire"]["id"],
+                kind="full",
+                instrument="",
+                filename=f"grace-{i}.pdf",
+                content_type="application/pdf",
+                storage_key=final,
+                staging_key=staging,
+                upload_expires_at=None if legacy else issued_until,
+                created_at=issued_until
+                - timedelta(
+                    seconds=settings.legacy_pending_upload_ttl_seconds
+                    if legacy
+                    else settings.upload_url_ttl_seconds
+                ),
+                size_bytes=4,
+                upload_status="pending",
+                created_by_id=ensemble["owner"]["user"]["id"],
+            )
+            db.add(score)
+            db.commit()
+            score_id = score.id
+        expired = elapsed >= grace
+        if cleanup_first:
+            assert worker.reap_stale_pending_scores() == int(expired)
+        result = client.post(
+            f"/api/scores/{score_id}/complete",
+            headers=auth(ensemble["owner"]["accessToken"]),
+            json={"sizeBytes": 4},
+        )
+        if expired:
+            assert result.status_code == (404 if cleanup_first else 409)
+        else:
+            assert result.status_code == 200
+            assert result.json()["uploadStatus"] == "ready"
+        assert worker.reap_stale_pending_scores() == int(expired and not cleanup_first)
+        worker.run_once()
+        with state.database.session_factory() as db:
+            record = db.get(Score, score_id)
+            if expired:
+                assert record is None
+                assert not path.exists()
+            else:
+                assert record is not None and record.upload_status == "ready"
+                assert state.storage.resolve_key(final).read_bytes() == b"test"
+
+
+def test_repeated_score_replacement_preserves_live_files_and_unfinished_work(client: TestClient) -> None:
+    state = client.app.state
+    storage = state.storage
+    clock = MutableClock(utcnow())
+    settings = state.settings.model_copy(update={"storage_completed_retention_days": 1})
+    worker = StorageLifecycleWorker(state.database, storage, settings, clock=clock)
+    keep = storage.resolve_key("scores/permanent/score.pdf")
+    keep.parent.mkdir(parents=True)
+    keep.write_bytes(b"keep")
+    with state.database.session_factory() as db:
+        db.add(
+            StorageDeletionJob(
+                storage_key="scores/pending/score.pdf",
+                reason="score-delete",
+                status="pending",
+                attempt_count=2,
+                next_attempt_at=clock.current + timedelta(days=3),
+            )
+        )
+        db.commit()
+    for i in range(12):
+        score = Score(
+            storage_key=f"scores/replaced/{i}/final.pdf",
+            staging_key=f"staging/scores/replaced/{i}/source.pdf",
+            upload_status="ready",
+        )
+        for key in (score.storage_key, score.staging_key):
+            assert key is not None
+            path = storage.resolve_key(key)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"file")
+        with state.database.session_factory() as db:
+            enqueue_score_deletions(db, [score], settings, reason="score-delete", now=clock.current)
+            db.commit()
+        assert worker.run_once() == 2
+        assert not storage.resolve_key("scores/replaced").exists()
+        assert not storage.resolve_key("staging/scores/replaced").exists()
+        assert keep.read_bytes() == b"keep"
+        clock.advance(1)
+    with state.database.session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(StorageDeletionJob)) == 25
+    clock.advance(86400)
+    assert worker.run_once() == 0
+    with state.database.session_factory() as db:
+        remaining = db.scalars(select(StorageDeletionJob)).one()
+        assert remaining.status == "pending"
+        assert remaining.attempt_count == 2
+    assert keep.read_bytes() == b"keep"

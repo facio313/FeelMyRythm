@@ -5,6 +5,62 @@
   const limit = 32768;
   const events = [];
   const schedules = [];
+  const missedClicks = [];
+  const frameGaps = [];
+  const longTasks = [];
+  const visibility = [];
+  let previousFrameMs;
+  let previousStamp;
+  let raf;
+  let observer;
+  const visible = () => globalThis.document?.visibilityState ?? 'unknown';
+  function onVisibility() {
+    capture(visibility, { observedMs: performance.now(), state: visible() });
+  }
+  function onMissed({ detail }) {
+    if (
+      state !== 'ready' ||
+      !detail ||
+      !Number.isFinite(detail.audioTimeSec) ||
+      !Number.isFinite(detail.observedAudioTimeSec)
+    )
+      return;
+    const { audioTimeSec, observedAudioTimeSec, measure, pass, beatIndex, kind } = detail;
+    capture(missedClicks, {
+      audioTimeSec,
+      observedAudioTimeSec,
+      measure,
+      pass,
+      beatIndex,
+      kind,
+      observedMs: performance.now(),
+    });
+  }
+  function observeFrame() {
+    if (state !== 'ready') return;
+    const observedMs = performance.now();
+    if (previousFrameMs !== undefined && observedMs - previousFrameMs >= 50)
+      capture(frameGaps, { startMs: previousFrameMs, endMs: observedMs, visibility: visible() });
+    previousFrameMs = observedMs;
+    raf = globalThis.requestAnimationFrame(observeFrame);
+  }
+  function startMonitoring() {
+    globalThis.addEventListener?.('fmr:missed-click', onMissed);
+    globalThis.document?.addEventListener?.('visibilitychange', onVisibility);
+    onVisibility();
+    if (globalThis.requestAnimationFrame) observeFrame();
+    if (globalThis.PerformanceObserver?.supportedEntryTypes?.includes('longtask')) {
+      try {
+        observer = new globalThis.PerformanceObserver((list) => {
+          for (const { startTime, duration } of list.getEntries())
+            capture(longTasks, { startMs: startTime, durationMs: duration });
+        });
+        observer.observe({ type: 'longtask' });
+      } catch (error) {
+        errors.push(String(error));
+      }
+    }
+  }
   const errors = [];
   const gainConnect = GainNode.prototype.connect;
   const bufferStart = AudioBufferSourceNode.prototype.start;
@@ -21,8 +77,16 @@
   }
   function observeSchedule(...args) {
     const result = bufferStart.apply(this, args);
-    if (this.context === context)
-      capture(schedules, { audioTimeSec: args[0] ?? 0, contextTimeSec: context.currentTime });
+    if (this.context === context) {
+      const contextTimeSec = context.currentTime;
+      const audioTimeSec = args[0] ?? 0;
+      capture(schedules, {
+        audioTimeSec,
+        contextTimeSec,
+        observedMs: performance.now(),
+        leadMs: (audioTimeSec - contextTimeSec) * 1000,
+      });
+    }
     return result;
   }
   async function attach(master) {
@@ -67,17 +131,37 @@
             timestampReadError = String(error);
           }
         }
+        const contextTimeSec = context.currentTime;
+        const validStamp =
+          Number.isFinite(stamp?.performanceTime) &&
+          Number.isFinite(stamp?.contextTime) &&
+          stamp.performanceTime > 0;
+        const repeatedStamp =
+          validStamp &&
+          stamp.performanceTime === previousStamp?.performanceTime &&
+          stamp.contextTime === previousStamp.contextTime;
+        const renderedMs = (1000 * frame) / context.sampleRate;
         capture(events, {
           frame,
           observedMs,
-          contextTimeSec: context.currentTime,
+          contextTimeSec,
+          visibility: visible(),
+          // Audio clock distance also includes rendering quantum and output buffering.
+          frameAgeMs: contextTimeSec * 1000 - renderedMs,
+          outputTimestampAgeMs: validStamp ? observedMs - stamp.performanceTime : null,
+          repeatedOutputTimestamp: Boolean(repeatedStamp),
+          estimatedOutputEpochMs: validStamp
+            ? performance.timeOrigin + stamp.performanceTime + renderedMs - stamp.contextTime * 1000
+            : null,
           outputContextTimeSec: stamp?.contextTime ?? null,
           outputPerformanceTimeMs: stamp?.performanceTime ?? null,
         });
+        previousStamp = stamp;
       };
       gainConnect.call(gain, node);
       node.connect(context.destination);
       state = 'ready';
+      startMonitoring();
     } catch (error) {
       errors.push(String(error));
       if (state !== 'stopped') state = 'failed';
@@ -106,6 +190,10 @@
     state,
     clickCount: events.length,
     scheduleCount: schedules.length,
+    missedClickCount: missedClicks.length,
+    frameGapCount: frameGaps.length,
+    longTaskSupported: Boolean(observer),
+    longTaskCount: longTasks.length,
     truncated,
     sampleRate: context?.sampleRate ?? null,
     timestampSupported: typeof context?.getOutputTimestamp === 'function',
@@ -114,16 +202,26 @@
   });
   globalThis.garakClickProbe = {
     status,
+    currentTime: () => context?.currentTime ?? null,
+    owns: (candidate) => context === candidate,
     export() {
       return {
         ...status(),
         timeOrigin: performance.timeOrigin,
         clicks: [...events],
         schedules: [...schedules],
+        missedClicks: [...missedClicks],
+        frameGaps: [...frameGaps],
+        longTasks: [...longTasks],
+        visibility: [...visibility],
       };
     },
     stop() {
       state = 'stopped';
+      if (raf !== undefined) globalThis.cancelAnimationFrame?.(raf);
+      observer?.disconnect();
+      globalThis.removeEventListener?.('fmr:missed-click', onMissed);
+      globalThis.document?.removeEventListener?.('visibilitychange', onVisibility);
       restoreConnect();
       if (AudioBufferSourceNode.prototype.start === observeSchedule)
         AudioBufferSourceNode.prototype.start = bufferStart;

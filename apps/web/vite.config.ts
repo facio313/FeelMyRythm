@@ -1,35 +1,136 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import { mobileXcodeSettings, resolveMobileTarget } from '../mobile/src/buildTarget';
+import { webviewBootstrap, webviewUpdate } from '../mobile/src/webview';
 import { resolvePortfolioAuthBuildContract } from './src/lib/portfolioAuthContract';
 
-const MOBILE_SERVER_ORIGIN = 'https://bonifacio.work';
-
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   const mobile = mode === 'mobile';
   const e2e = mode === 'e2e';
+  const devServer = command === 'serve' && mode === 'development';
   const buildEnvironment = { ...loadEnv(mode, process.cwd(), ''), ...process.env };
   const portfolioAuth = resolvePortfolioAuthBuildContract(buildEnvironment);
+  // Capacitor and post-sync validation receive the same explicit environment.
+  const target = mobile ? resolveMobileTarget(process.env) : null;
+  const revision = buildEnvironment.FMR_SOURCE_REVISION;
+  if (revision && !/^[a-f0-9]{40}$/.test(revision)) throw new Error('Invalid web source revision.');
 
   return {
     base: mobile ? './' : '/feelmyrythm/',
-    ...(mobile ? { build: { outDir: '../mobile/web', emptyOutDir: true } } : {}),
+    // Watch the same sources as the initial library build during local edits.
+    ...(devServer
+      ? {
+          resolve: {
+            alias: {
+              '@feelmyrythm/core': fileURLToPath(
+                new URL('../../packages/core/src/index.ts', import.meta.url),
+              ),
+              '@feelmyrythm/audio': fileURLToPath(
+                new URL('../../packages/audio/src/index.ts', import.meta.url),
+              ),
+            },
+          },
+        }
+      : {}),
+    ...(mobile
+      ? {
+          build: {
+            outDir: '../mobile/web',
+            emptyOutDir: true,
+            manifest: 'fmr-assets.json',
+            target: ['chrome100', 'safari15'],
+          },
+        }
+      : {}),
     define: {
-      __FMR_MOBILE_SERVER_ORIGIN__: JSON.stringify(MOBILE_SERVER_ORIGIN),
+      __FMR_MOBILE_SERVER_ORIGIN__: JSON.stringify(target?.origin ?? ''),
+      __FMR_MOBILE_LINK_SCHEME__: JSON.stringify(target?.scheme ?? ''),
       __FMR_PWA_ENABLED__: JSON.stringify(!mobile && !e2e),
       __FMR_PORTFOLIO_AUTH_MODE__: JSON.stringify(portfolioAuth.authMode),
       __FMR_MANAGED_LOCAL_SSO__: JSON.stringify(portfolioAuth.managedLocalSso),
     },
     plugins: [
+      revision !== undefined &&
+        revision !== '' &&
+        !mobile && {
+          name: 'feelmyrythm-revision',
+          apply: 'build',
+          transformIndexHtml() {
+            return [
+              { tag: 'meta', attrs: { name: 'fmr-revision', content: revision }, injectTo: 'head' },
+            ];
+          },
+        },
+      devServer && {
+        name: 'feelmyrythm-reload-workspace',
+        // A shared clock or engine change also replaces provider imports. A
+        // partial React refresh would mix context instances from both builds.
+        hotUpdate({ file, modules }) {
+          if (this.environment.name !== 'client' || !/\/packages\/(core|audio)\/src\//.test(file))
+            return;
+          for (const changed of modules) this.environment.moduleGraph.invalidateModule(changed);
+          this.environment.hot.send({ type: 'full-reload' });
+          return [];
+        },
+      },
       react(),
       tailwindcss(),
-      ...(mobile
+      !mobile &&
+        !e2e && {
+          name: 'feelmyrythm-offline-assets',
+          apply: 'build',
+          transformIndexHtml: {
+            order: 'post',
+            handler(_html, { bundle }) {
+              // Readiness is checked against this document's own production files, never a count.
+              const files = Object.keys(bundle ?? {})
+                .filter((name) => /^assets\/.+\.(?:m?js|css|wasm)$/.test(name))
+                .sort();
+              return [
+                {
+                  tag: 'meta',
+                  injectTo: 'head',
+                  attrs: { name: 'fmr-offline-assets', content: files.join(' ') },
+                },
+              ];
+            },
+          },
+        },
+      ...(target
         ? [
             {
               name: 'feelmyrythm-mobile-index-paths',
+              generateBundle(this: {
+                emitFile(file: { type: 'asset'; fileName: string; source: string }): string;
+              }) {
+                this.emitFile({
+                  type: 'asset',
+                  fileName: 'fmr-mobile.json',
+                  source: JSON.stringify(target),
+                });
+                this.emitFile({
+                  type: 'asset',
+                  fileName: 'fmr-mobile.xcconfig',
+                  source: mobileXcodeSettings(target),
+                });
+                this.emitFile({
+                  type: 'asset',
+                  fileName: 'webview-compat.js',
+                  source: webviewBootstrap,
+                });
+                this.emitFile({
+                  type: 'asset',
+                  fileName: 'webview-update.html',
+                  source: webviewUpdate,
+                });
+              },
               transformIndexHtml: (html: string) =>
-                html.replace(/(src|href)="\/feelmyrythm\//g, '$1="./'),
+                html
+                  .replace(/(src|href)="\/feelmyrythm\//g, '$1="./')
+                  .replace('<head>', '<head><script src="./webview-compat.js"></script>'),
             },
           ]
         : []),
@@ -117,6 +218,7 @@ export default defineConfig(({ mode }) => {
     ],
     server: {
       port: 5173,
+      strictPort: true,
       proxy: {
         '/feelmyrythm/api': {
           target: 'http://127.0.0.1:8000',

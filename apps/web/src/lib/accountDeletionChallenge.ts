@@ -34,7 +34,12 @@ function decodeBase64UrlJson(value: string): unknown {
 function identityFromProof(proof: string): Omit<PendingAccountDeletionChallenge, 'proof'> | null {
   if (!proof || proof.length > 8_192) return null;
   const parts = proof.split('.');
-  if (parts.length !== 3) return null;
+  // The server issues HS256 links with an unpadded 32-byte final field.
+  // Detect incomplete pasted URLs here. Only the server can validate the proof.
+  if (parts.length !== 3 || !/^[A-Za-z0-9_-]{43}$/.test(parts[2] ?? '')) return null;
+  const header = decodeBase64UrlJson(parts[0] ?? '');
+  if (!header || typeof header !== 'object' || !('alg' in header) || header.alg !== 'HS256')
+    return null;
   const payload = decodeBase64UrlJson(parts[1] ?? '');
   if (typeof payload !== 'object' || payload === null) return null;
   const claims = payload as Record<string, unknown>;

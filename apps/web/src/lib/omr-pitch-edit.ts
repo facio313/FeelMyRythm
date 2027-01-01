@@ -1,4 +1,10 @@
-import { parseAccompanimentDocument, scanMeasureRhythm } from './musicxml-accompaniment';
+import {
+  parseAccompanimentDocument,
+  scanMeasureRhythm,
+  readTranspositions,
+  collectTranspositions,
+  type TransposeChange,
+} from './musicxml-accompaniment';
 import { childText, children, firstChild } from './musicxml-elements';
 import {
   alignPartwiseMeasures,
@@ -17,6 +23,7 @@ interface ReviewNote extends WrittenPitch {
   staff: string;
   onsetQuarters: number;
   editable: boolean;
+  transpose?: { offset: number; doubling: number };
 }
 interface Bar {
   index: number;
@@ -51,6 +58,19 @@ function supported(pitch: WrittenPitch) {
   );
 }
 
+export function pitchIssue(pitch: WrittenPitch, note: ReviewNote) {
+  if (!supported(pitch))
+    return '기보음이 지원하는 음역을 벗어났습니다. MIDI 0~127에 맞게 음이름이나 옥타브를 바꿔 주세요.';
+  const { offset, doubling } = note.transpose ?? { offset: 0, doubling: 0 };
+  const sounding = midi(pitch) + offset;
+  if (
+    !Number.isInteger(sounding) ||
+    Math.min(sounding, sounding + doubling) < 0 ||
+    Math.max(sounding, sounding + doubling) > 127
+  )
+    return '악기의 조옮김을 적용하면 실음이 지원하는 MIDI 0~127을 벗어납니다.';
+}
+
 function indexScore(xml: string) {
   const root = parseAccompanimentDocument(xml);
   const timewise = root.localName === 'score-timewise';
@@ -63,7 +83,12 @@ function indexScore(xml: string) {
   }
   const parts = new Map<
     string,
-    { name: string; bars: Map<number, IndexedBar>; divisions: number | undefined }
+    {
+      name: string;
+      bars: Map<number, IndexedBar>;
+      divisions: number | undefined;
+      transpositions: Map<string, { offset: number; doubling: number }>;
+    }
   >();
   let noteCount = 0;
   let barCount = 0;
@@ -79,6 +104,7 @@ function indexScore(xml: string) {
     const partState = parts.get(id) ?? {
       name: names.get(id) ?? id,
       bars: new Map<number, IndexedBar>(),
+      transpositions: new Map<string, { offset: number; doubling: number }>(),
       divisions: undefined,
     };
     if (partState.bars.has(index))
@@ -87,8 +113,10 @@ function indexScore(xml: string) {
     if (parts.size > maxMusicXmlParts || ++barCount > maxMusicXmlMeasureSlots)
       throw new Error('앱에서 교정할 수 있는 파트·마디 수를 초과했습니다.');
     const notes: ReviewNote[] = [];
+    const changes: TransposeChange[] = [];
     let ordinal = 0;
     scanMeasureRhythm(content, partState, (event, onsetQuarters, duration) => {
+      if (event.localName === 'attributes') collectTranspositions(event, onsetQuarters, changes);
       if (event.localName !== 'note') return;
       const id = ordinal++;
       if (++noteCount > 100_000) throw new Error('앱에서 교정할 수 있는 음표 수를 초과했습니다.');
@@ -116,6 +144,12 @@ function indexScore(xml: string) {
           !firstChild(event, 'grace'),
       });
     });
+    const transpose = readTranspositions(changes, partState.transpositions);
+    for (const note of [...notes].sort((a, b) => a.onsetQuarters - b.onsetQuarters)) {
+      const change = transpose(note.onsetQuarters, note.staff);
+      if (change) note.transpose = { offset: change.offset, doubling: change.doubling };
+    }
+    transpose(Infinity, '');
     partState.bars.set(index, {
       index,
       number: measure.getAttribute('number') ?? '',
@@ -164,7 +198,7 @@ function correctedCopy(
 ): Blob {
   const sameSpelling =
     note.step === pitch.step && note.octave === pitch.octave && note.alter === pitch.alter;
-  if (!note.editable || !supported(pitch) || sameSpelling)
+  if (!note.editable || pitchIssue(pitch, note) || sameSpelling)
     throw new Error('교정할 음과 다른 유효한 기보 음높이를 선택하세요.');
   // Parse the original again to leave the source and every other preview immutable.
   const root = parseAccompanimentDocument(xml);

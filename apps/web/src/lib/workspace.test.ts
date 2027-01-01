@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiClient } from './api';
-import { loadWorkspace, repertoireOptions, WORKSPACE_REQUEST_CONCURRENCY } from './workspace';
+import {
+  loadWorkspace,
+  repertoireOptions,
+  WORKSPACE_REQUEST_CONCURRENCY,
+  WORKSPACE_LEAF_TIMEOUT_MS,
+} from './workspace';
 
 const timestamp = '2026-08-14T00:00:00Z';
 
@@ -52,6 +57,56 @@ const members = [
 ] as const;
 
 describe('loadWorkspace', () => {
+  it('publishes a healthy group before a stalled leaf times out and aborts that request', async () => {
+    vi.useFakeTimers();
+    try {
+      let slow: AbortSignal | undefined;
+      const get = vi.fn(async (path: string, signal?: AbortSignal) => {
+        if (path === '/groups') return [group('slow'), group('fast')];
+        if (path === '/groups/slow/members') {
+          slow = signal;
+          return new Promise(() => {});
+        }
+        if (path === '/groups/fast/projects') return [project('piece', 'fast')];
+        if (path === '/projects/piece/repertoire') return [repertoire('ready', 'piece')];
+        return [];
+      });
+      const progress = vi.fn();
+      const load = loadWorkspace({ get } as unknown as ApiClient, { onProgress: progress });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(progress).toHaveBeenCalledWith(
+        expect.objectContaining({ groups: [expect.objectContaining({ id: 'fast' })] }),
+      );
+      expect(slow?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(WORKSPACE_LEAF_TIMEOUT_MS);
+      const completed = await load;
+      expect(slow?.aborted).toBe(true);
+      expect(completed.groups.map((item) => item.id)).toEqual(['slow', 'fast']);
+      expect(completed.failures[0]).toMatchObject({ section: 'members', groupId: 'slow' });
+      expect(repertoireOptions(completed)[0]?.id).toBe('ready');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels queued leaves and suppresses stale progress after navigation', async () => {
+    const controller = new AbortController();
+    const progress = vi.fn();
+    const get = vi.fn(async (path: string) => {
+      if (path === '/groups') return Array.from({ length: 12 }, (_, i) => group(String(i)));
+      return new Promise(() => {});
+    });
+    const load = loadWorkspace({ get } as unknown as ApiClient, {
+      signal: controller.signal,
+      onProgress: progress,
+    });
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1 + WORKSPACE_REQUEST_CONCURRENCY));
+    controller.abort();
+    await expect(load).rejects.toMatchObject({ name: 'AbortError' });
+    expect(get).toHaveBeenCalledTimes(1 + WORKSPACE_REQUEST_CONCURRENCY);
+    expect(progress).not.toHaveBeenCalled();
+  });
+
   it('hydrates successful groups, members, projects, and repertoire in source order', async () => {
     const groups = [group('group-1', 'Quartet'), group('group-2', 'Orchestra')];
     const projects = [project('project-1', 'group-1'), project('project-2', 'group-1')];

@@ -24,6 +24,7 @@ def test_roles_tag_cas_and_immutable_playback(client: TestClient, ensemble: dict
         json={"expectedRevision": 0, "data": tempo_map(rid)},
     ).is_success
     body = {
+        "requestId": str(uuid4()),
         "name": "연습",
         "tempoMapRevision": 1,
         "expectedMeasureMapId": None,
@@ -42,9 +43,21 @@ def test_roles_tag_cas_and_immutable_playback(client: TestClient, ensemble: dict
     assert saved.status_code == 201, saved.text
     summary = saved.json()
     assert (summary["tags"], summary["tagRevision"]) == (["야간", "slow"], 1)
+    assert client.post(library, headers=owner, json=body).json() == summary
+    assert client.get(library, headers=member).json() == [summary]
+    conflict = client.post(library, headers=owner, json={**body, "name": "Changed"})
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "practice_request_changed"
+    group = f"/api/groups/{ensemble['group']['id']}/practice-versions"
+    matches = client.get(group, headers=member, params={"q": "#야간"}).json()["versions"]
+    assert len(matches) == 1
+    for field in ("startMeasure", "practiceLoop", "practiceSpeedPercent", "createdAt"):
+        assert matches[0][field] == summary[field]
     version_path = f"{library}/{summary['id']}"
     before = client.get(version_path, headers=member).json()
     endpoint = version_path + "/tags"
+    unchanged = {"tags": body["tags"], "expectedTagRevision": 1}
+    assert client.put(endpoint, headers=owner, json=unchanged).json() == summary
     edit = {"tags": ["  금요일", "공연", "금요일"], "expectedTagRevision": 1}
     assert client.put(endpoint, json=edit).status_code == 401
     for denied in (member, outsider):
@@ -61,6 +74,7 @@ def test_roles_tag_cas_and_immutable_playback(client: TestClient, ensemble: dict
     updated = client.put(endpoint, headers=leader, json=edit)
     assert updated.status_code == 200, updated.text
     assert updated.json() == {**summary, "tags": ["금요일", "공연"], "tagRevision": 2}
+    assert client.post(library, headers=owner, json=body).json() == updated.json()
     assert client.put(endpoint, headers=owner, json=edit).status_code == 409
     assert client.get(version_path, headers=member).json() == {
         **before,

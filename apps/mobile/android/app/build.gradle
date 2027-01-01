@@ -1,5 +1,11 @@
 apply plugin: 'com.android.application'
 
+def targetFile = file('src/main/assets/public/fmr-mobile.json')
+def mobileTarget = targetFile.isFile() ? new groovy.json.JsonSlurper().parse(targetFile) : null
+if (mobileTarget == null || !(mobileTarget.branch in ['dev', 'main'])) {
+    throw new GradleException('Sync the mobile web target before compiling the Android app')
+}
+
 def releaseSigningValues = [
     storePath: System.getenv('FMR_ANDROID_KEYSTORE_PATH'),
     storePassword: System.getenv('FMR_ANDROID_KEYSTORE_PASSWORD'),
@@ -20,8 +26,11 @@ android {
     buildFeatures {
         prefab true
     }
+    sourceSets.androidTest.assets.srcDir file('../../scripts/smoke')
     defaultConfig {
-        applicationId "work.bonifacio.feelmyrythm"
+        applicationId = mobileTarget.branch == 'dev' ? "work.bonifacio.feelmyrythm.dev" : "work.bonifacio.feelmyrythm"
+        manifestPlaceholders = [mobileAppName: mobileTarget.name, mobileLinkScheme: mobileTarget.scheme,
+                                mobileLinkHost: mobileTarget.host]
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
@@ -66,21 +75,47 @@ android {
     }
 }
 
+def signingVerifier = file('../../scripts/VerifyReleaseSignature.java')
+def verifierJava = new File(System.getProperty('java.home'), 'bin/java')
+def checkSigning = { List<String> arguments ->
+    providers.exec {
+        commandLine([verifierJava.absolutePath, signingVerifier.absolutePath] + arguments)
+    }.result.get().assertNormalExitValue()
+}
 def verifyReleaseSigning = tasks.register('verifyReleaseSigning') {
     doLast {
+        if (mobileTarget.branch != 'main' || mobileTarget.authMode != 'sso' ||
+            mobileTarget.origin != 'https://bonifacio.work' || System.getenv('PORTFOLIO_BRANCH') != 'main' ||
+            System.getenv('PORTFOLIO_AUTH_MODE') != 'sso') {
+            throw new GradleException('Release builds require a synced main/sso mobile bundle')
+        }
         if (!hasCompleteReleaseSigning) {
             throw new GradleException('Release signing environment is not configured; see apps/mobile/README.md')
         }
-        def configuredStore = new File(releaseSigningValues.storePath)
-        if (!configuredStore.isAbsolute() || !configuredStore.isFile()) {
-            throw new GradleException('FMR_ANDROID_KEYSTORE_PATH must be an existing absolute file')
-        }
+        checkSigning(['store'])
     }
 }
 
 tasks.configureEach { task ->
-    if (task.name == 'assembleRelease' || task.name == 'bundleRelease') {
+    if (task.name == 'preReleaseBuild' || task.name == 'assembleRelease' || task.name == 'bundleRelease') {
         task.dependsOn verifyReleaseSigning
+    }
+    if (task.name == 'bundleRelease' || task.name == 'assembleRelease') {
+        boolean bundle = task.name == 'bundleRelease'
+        def directory = layout.buildDirectory.dir(bundle ? 'outputs/bundle/release' : 'outputs/apk/release')
+        def sdk = androidComponents.sdkComponents.sdkDirectory
+        task.doLast {
+            def artifacts = fileTree(directory).matching { include(bundle ? '**/*.aab' : '**/*.apk') }
+            if (artifacts.isEmpty()) throw new GradleException('No Android release artifact to verify')
+            artifacts.each { artifact ->
+                if (bundle) {
+                    checkSigning(['bundle', artifact.absolutePath])
+                } else {
+                    def tool = sdk.get().file("build-tools/${android.buildToolsVersion}/lib/apksigner.jar")
+                    checkSigning(['apk', artifact.absolutePath, tool.asFile.absolutePath])
+                }
+            }
+        }
     }
 }
 

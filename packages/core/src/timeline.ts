@@ -1,5 +1,6 @@
 import { TimelineExpansionError } from './errors.js';
 import { compileMeasureTempos } from './measure-tempo.js';
+import { DEFAULT_MAX_ENTRIES, MAX_PRACTICE_CLICKS } from './timeline-limits.js';
 import type {
   Accent,
   Beat,
@@ -18,8 +19,6 @@ import type {
 } from './types.js';
 import { assertValidTempoMap, beatsPerMeasure, noteValueInQuarterNotes } from './validation.js';
 
-const DEFAULT_MAX_ENTRIES = 100_000;
-const MAX_PRACTICE_CLICKS = 250_000;
 const TIME_EPSILON_SEC = 1e-9;
 
 export function tempoAtMeasureStart(map: TempoMap, measure: number): number {
@@ -63,25 +62,23 @@ function isStrictlyInside(inner: RepeatDirective, outer: RepeatDirective): boole
   );
 }
 
-function directRepeatsInRange(
-  repeats: readonly RepeatDirective[],
-  startMeasure: number,
-  endMeasure: number,
-  container?: RepeatDirective,
-): RepeatDirective[] {
-  const candidates = repeats.filter(
-    (repeat) =>
-      repeat !== container &&
-      repeat.startMeasure >= startMeasure &&
-      repeat.endMeasure <= endMeasure,
-  );
-
-  return candidates
-    .filter(
-      (candidate) =>
-        !candidates.some((other) => other !== candidate && isStrictlyInside(candidate, other)),
-    )
-    .sort((left, right) => left.startMeasure - right.startMeasure);
+function repeatChildren(repeats: RepeatDirective[]) {
+  // Crossing and identical ranges have already been rejected by validation.
+  const stack: RepeatDirective[] = [];
+  const children = new Map<RepeatDirective | undefined, RepeatDirective[]>();
+  for (const repeat of repeats.sort(
+    (a, b) => a.startMeasure - b.startMeasure || b.endMeasure - a.endMeasure,
+  )) {
+    while (stack.length && !isStrictlyInside(repeat, stack[stack.length - 1]!)) stack.pop();
+    const parent = stack.at(-1);
+    const list = children.get(parent) ?? [];
+    list.push(repeat);
+    children.set(parent, list);
+    stack.push(repeat);
+    if (stack.length > 32)
+      throw new TimelineExpansionError('반복 기호를 32단계보다 깊게 겹칠 수 없습니다.');
+  }
+  return children;
 }
 
 function isIncludedByVoltas(measure: number, contexts: readonly RepeatPassContext[]): boolean {
@@ -99,11 +96,14 @@ function isIncludedByVoltas(measure: number, contexts: readonly RepeatPassContex
 function buildRepeatRoute(map: TempoMap, maxEntries: number): number[] {
   const repeats = map.jumps.filter((jump): jump is RepeatDirective => jump.type === 'repeat');
   const route: number[] = [];
+  const children = repeatChildren(repeats);
+  let remainingVisits = 1_000_000;
 
   const append = (measure: number): void => {
     if (route.length >= maxEntries) {
       throw new TimelineExpansionError(
-        `Timeline expansion exceeded maxEntries (${String(maxEntries)}) while applying repeats`,
+        `반복을 적용하면 연주할 마디가 ${maxEntries.toLocaleString('ko-KR')}개를 넘습니다. 반복 횟수나 범위를 줄이세요.`,
+        'visit-limit',
       );
     }
     route.push(measure);
@@ -115,11 +115,14 @@ function buildRepeatRoute(map: TempoMap, maxEntries: number): number[] {
     contexts: readonly RepeatPassContext[],
     container?: RepeatDirective,
   ): void => {
-    const directRepeats = directRepeatsInRange(repeats, startMeasure, endMeasure, container);
+    const directRepeats = children.get(container) ?? [];
     let childIndex = 0;
     let measure = startMeasure;
 
     while (measure <= endMeasure) {
+      // Count discarded volta passes as well as audible visits.
+      if (--remainingVisits < 0)
+        throw new TimelineExpansionError('반복·괄호 진행을 확인할 방문량이 100만 마디를 넘습니다.');
       const child = directRepeats[childIndex];
       if (child !== undefined && child.startMeasure === measure) {
         for (let pass = 1; pass <= child.times; pass += 1) {
@@ -175,6 +178,7 @@ function applyNavigation(
     .sort((left, right) => left.order - right.order);
 
   const coda = map.jumps.find((directive): directive is CodaDirective => directive.type === 'coda');
+  const byIndex = new Map(navigationPoints.map((point) => [point.triggerIndex, point]));
   const executedNavigation = new Set<number>();
   let activeFine: number | undefined;
   let codaArmed = false;
@@ -185,7 +189,8 @@ function applyNavigation(
   while (routeIndex < repeatRoute.length) {
     if (result.length >= maxEntries) {
       throw new TimelineExpansionError(
-        `Timeline expansion exceeded maxEntries (${String(maxEntries)}) while applying navigation jumps`,
+        `이동 지시를 적용하면 연주할 마디가 ${maxEntries.toLocaleString('ko-KR')}개를 넘습니다. 반복 횟수나 이동 구간을 줄이세요.`,
+        'visit-limit',
       );
     }
 
@@ -193,7 +198,10 @@ function applyNavigation(
     if (measure === undefined) break;
     result.push(measure);
 
-    if (activeFine === measure) break;
+    if (activeFine === measure) {
+      activeFine = undefined;
+      break;
+    }
 
     if (codaArmed && !codaUsed && coda !== undefined && measure === coda.toCodaMeasure) {
       let codaIndex = repeatRoute.findIndex(
@@ -206,14 +214,17 @@ function applyNavigation(
         );
       }
       codaUsed = true;
+      codaArmed = false;
       routeIndex = codaIndex;
       continue;
     }
 
-    const navigation = navigationPoints.find(
-      (point) => point.triggerIndex === routeIndex && !executedNavigation.has(point.order),
-    );
-    if (navigation !== undefined) {
+    const navigation = byIndex.get(routeIndex);
+    if (navigation !== undefined && !executedNavigation.has(navigation.order)) {
+      if (activeFine !== undefined || codaArmed)
+        throw new TimelineExpansionError(
+          '이전 이동의 목적지에 도달하기 전 ' + measure + '마디에 다른 이동 지시가 있습니다.',
+        );
       executedNavigation.add(navigation.order);
       activeFine = navigation.directive.alFine;
       codaArmed = navigation.directive.alCoda === true;
@@ -235,6 +246,17 @@ function applyNavigation(
     routeIndex += 1;
   }
 
+  if (activeFine !== undefined)
+    throw new TimelineExpansionError('이동 후 ' + activeFine + '마디의 Fine에 도달하지 못합니다.');
+  if (codaArmed || (coda && !codaUsed))
+    throw new TimelineExpansionError(
+      '이동 후 ' + String(coda?.toCodaMeasure) + '마디의 To Coda에 도달하지 못합니다.',
+    );
+  const skipped = navigationPoints.find((point) => !executedNavigation.has(point.order));
+  if (skipped)
+    throw new TimelineExpansionError(
+      String(skipped.directive.atMeasure) + '마디에 있는 이동 지시를 실행할 수 없습니다.',
+    );
   return result;
 }
 
@@ -271,7 +293,8 @@ function selectPracticeRoute(route: number[], loop: PracticeLoop, totalMeasures:
   const end = start === -1 ? -1 : route.indexOf(endMeasure, start);
   if (end === -1) {
     throw new TimelineExpansionError(
-      'The score does not visit the selected practice boundaries in order',
+      '선택한 시작과 끝 마디를 연주 순서대로 지나지 않습니다.',
+      'range-order',
     );
   }
   return route
@@ -284,7 +307,7 @@ function measurePolicies(section: TempoSection, measure: number, expression?: Me
 }
 
 // Count the actual clicks before allocating beat objects, including reentry cues across loop boundaries.
-function checkPracticeSize(
+function checkClickBudget(
   map: TempoMap,
   route: number[],
   plays: number,
@@ -307,7 +330,8 @@ function checkPracticeSize(
     }
     if (clicks > MAX_PRACTICE_CLICKS) {
       throw new TimelineExpansionError(
-        `Practice range exceeds ${String(MAX_PRACTICE_CLICKS)} clicks`,
+        `예비박과 분할을 포함한 클릭이 ${MAX_PRACTICE_CLICKS.toLocaleString('ko-KR')}회를 넘습니다. 연주 범위나 반복·분할 횟수를 줄이세요.`,
+        'click-limit',
       );
     }
   }
@@ -356,7 +380,7 @@ function durationBetween(sectionTiming: SectionTiming, startBeat: number, endBea
 
 function accentPattern(section: TempoSection, fullBeatCount: number): Accent[] {
   if (section.accentPattern !== undefined) return section.accentPattern;
-  return Array.from({ length: fullBeatCount }, (_, index): Accent => (index === 0 ? 2 : 0));
+  return Array.from({ length: fullBeatCount }, (_, index): Accent => (index === 0 ? 2 : 1));
 }
 
 function resolveMeasureTiming(
@@ -512,30 +536,45 @@ function createTimelineMeasure(
   return { entry, durationSec };
 }
 
-export function expandTimeline(
-  map: TempoMap,
-  options: ExpandTimelineOptions = {},
-): PerformanceTimeline {
+function prepareRoute(map: TempoMap, options: ExpandTimelineOptions) {
   assertValidTempoMap(map);
   const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
   if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
     throw new RangeError('maxEntries must be a positive integer');
   }
 
+  if (maxEntries > DEFAULT_MAX_ENTRIES) throw new RangeError('maxEntries must not exceed 100000');
   const repeatRoute = buildRepeatRoute(map, maxEntries);
   const scoreRoute = applyNavigation(map, repeatRoute, maxEntries);
   const loop = options.practiceLoop;
   const route = loop ? selectPracticeRoute(scoreRoute, loop, map.totalMeasures) : scoreRoute;
   const visits = route.length * (loop?.times ?? 1);
   if (visits > maxEntries) {
-    throw new TimelineExpansionError(`Practice range exceeds maxEntries (${String(maxEntries)})`);
+    throw new TimelineExpansionError(
+      `연습 구간을 반복하면 연주할 마디가 ${maxEntries.toLocaleString('ko-KR')}개를 넘습니다. 구간이나 반복 횟수를 줄이세요.`,
+      'visit-limit',
+    );
   }
   if (route.length === 0) {
     throw new TimelineExpansionError('TempoMap expands to an empty performance timeline');
   }
 
   const expressions = new Map((map.measureExpressions ?? []).map((item) => [item.measure, item]));
-  if (loop) checkPracticeSize(map, route, loop.times, expressions);
+  checkClickBudget(map, route, loop?.times ?? 1, expressions);
+  return { loop, route, visits, expressions };
+}
+
+/** Check a map before persisting or handing it to a player. No beat allocations. */
+export function assertPlayableTempoMap(input: unknown): asserts input is TempoMap {
+  assertValidTempoMap(input);
+  prepareRoute(input, {});
+}
+
+export function expandTimeline(
+  map: TempoMap,
+  options: ExpandTimelineOptions = {},
+): PerformanceTimeline {
+  const { loop, route, visits, expressions } = prepareRoute(map, options);
   const sectionTimings = createSectionTimings(map);
   const tempoPlan = compileMeasureTempos(map, beatsPerMeasure);
   const passes = new Map<number, number>();
@@ -665,13 +704,11 @@ export function buildCountIn(
   const beatDurationSec = 60 / bpm;
   const count = map.countIn.measures * fullBeatCount;
   const startTimeSec = fromTimeSec - count * beatDurationSec;
-  const accents = accentPattern(section, fullBeatCount);
-
   return Array.from({ length: count }, (_, index): Beat => {
     const beatIndex = index % fullBeatCount;
     return {
       timeSec: startTimeSec + index * beatDurationSec,
-      accent: accents[beatIndex] ?? 0,
+      accent: beatIndex === 0 ? 2 : 1,
       isSubdivision: false,
       beatIndex,
       subdivisionIndex: 0,

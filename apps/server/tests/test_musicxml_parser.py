@@ -19,6 +19,71 @@ def _parse_fixture(name: str) -> dict[str, Any]:
     return parse_musicxml_draft(content, name, 1_000_000)
 
 
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_empty_timewise_measure_never_shifts_the_following_music(index: int) -> None:
+    bars = ['<measure><part id="A"><sound tempo="90"/></part></measure>'] * 3
+    bars[index] = "<measure/>"
+    content = "<score-timewise>" + "".join(bars) + "</score-timewise>"
+    with pytest.raises(ValueError, match=f"{index + 1}마디에 파트 정보"):
+        parse_musicxml_draft(content.encode(), "study.xml", 1_000_000)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_partial_timewise_gap_identifies_the_silent_part_and_position(index: int) -> None:
+    bars = ['<measure><part id="A"/><part id="B"/></measure>'] * 3
+    bars[index] = '<measure><part id="A"/></measure>'
+    content = "<score-timewise>" + "".join(bars) + "</score-timewise>"
+    draft = parse_musicxml_draft(content.encode(), "study.xml", 1_000_000)
+    assert draft["totalMeasures"] == 3
+    assert any(f"B 파트의 누락 마디 1개(순서 {index + 1}마디)" in text for text in draft["warnings"])
+
+
+def test_aligned_secondary_part_warns_at_the_written_position_of_an_ignored_mark() -> None:
+    content = """<score-partwise>
+    <part id="A"><measure number="0"/><measure number="2"/><measure number="4"/></part>
+    <part id="B"><measure number="0"/><measure number="4"><sound tempo="132"/></measure></part>
+    </score-partwise>"""
+    draft = parse_musicxml_draft(content.encode(), "study.xml", 1_000_000)
+    assert [s["bpm"] for s in draft["sections"]] == [100]
+    assert any("B 파트의 누락 마디 1개(순서 2마디)" in text for text in draft["warnings"])
+    assert any("3마디의 B 파트에 다른 템포" in text for text in draft["warnings"])
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_utf8_score_labels_and_first_mismatch_are_preserved(compressed: bool) -> None:
+    xml = '<score-partwise><movement-title>연습</movement-title><part id="A"><measure number="1"/><measure number="3"/></part><part id="B"><measure number="1"/><measure number="2"/></part></score-partwise>'
+
+    def parse(encoding: str) -> dict[str, Any]:
+        raw = xml.encode(encoding)
+        if compressed:
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as archive:
+                archive.writestr("score.musicxml", raw)
+            raw = stream.getvalue()
+        return parse_musicxml_draft(raw, "study.mxl" if compressed else "study.musicxml", 1_000_000)
+
+    for encoding in ("utf-8", "utf-8-sig"):
+        draft = parse(encoding)
+        assert draft["title"] == "연습" and draft["totalMeasures"] == 2
+        assert any("순서 2마디" in text for text in draft["warnings"])
+    with pytest.raises(ValueError, match="UTF-8"):
+        parse("utf-16")
+
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED])
+def test_mxl_rejects_overcompressed_source_but_accepts_its_stored_copy(compression: int) -> None:
+    xml = b" " * 120_000 + b'<score-partwise><part id="P"><measure number="1"/></part></score-partwise>'
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression) as archive:
+        archive.writestr("score.xml", xml)
+    if compression == zipfile.ZIP_DEFLATED:
+        with pytest.raises(ValueError, match="100배"):
+            parse_musicxml_draft(stream.getvalue(), "study.mxl", 1_000_000)
+    else:
+        draft = parse_musicxml_draft(stream.getvalue(), "study.mxl", 1_000_000)
+        assert draft["totalMeasures"] == 1
+
+
 def test_sparse_first_part_keeps_written_order_and_prefers_existing_directions() -> None:
     draft = _parse_fixture("sparse-parts.musicxml")
     assert draft["totalMeasures"] == 3
@@ -195,3 +260,61 @@ def test_musicxml_draft_openapi_marks_anacrusis_optional_and_nullable(
         {"$ref": "#/components/schemas/TempoMapAnacrusis"},
         {"type": "null"},
     ]
+
+
+@pytest.mark.parametrize(("a", "b"), [("a", "b"), ("b", "a"), ("a", "a")])
+def test_same_position_ds_requires_consistent_target(a: str, b: str) -> None:
+    data = (
+        '<score-partwise><part><measure><sound segno="a"/></measure><measure><sound segno="b"/></measure>'
+        f'<measure><sound dalsegno="{a}"/><sound dalsegno="{b}"/></measure></part></score-partwise>'
+    ).encode()
+    draft = parse_musicxml_draft(data, "test.musicxml", 10000)
+    if a == b:
+        assert draft["jumps"] == [{"type": "ds", "atMeasure": 3, "segnoMeasure": 1}]
+    else:
+        assert draft["jumps"] == []
+        assert "D.S. a / D.S. b" in " ".join(draft["warnings"])
+
+
+@pytest.mark.parametrize(
+    "other,warning",
+    [
+        ('<sound tempo="98"/>', False),
+        ('<sound tempo="98"/><barline><repeat direction="backward"/></barline>', True),
+        ('<sound tempo="110"/>', True),
+    ],
+)
+def test_secondary_part_directions_never_override_the_primary_part(other: str, warning: bool) -> None:
+    data = (
+        '<score-partwise><part id="P1"><measure><sound tempo="98"/></measure></part>'
+        f'<part id="P2"><measure>{other}</measure></part></score-partwise>'
+    ).encode()
+    draft = parse_musicxml_draft(data, "test.musicxml", 10000)
+    assert [section["bpm"] for section in draft["sections"]] == [98]
+    assert draft["jumps"] == []
+    assert ("1마디의 P2" in " ".join(draft["warnings"])) == warning
+
+
+def test_diagnostics_describe_retained_tempo_and_non_primary_directions() -> None:
+    data = (
+        b'<score-partwise><part id="P1"><measure><attributes><divisions>1</divisions></attributes>'
+        b'<direction><offset>1</offset><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>98</per-minute></metronome></direction-type><sound tempo="92"/></direction>'
+        b'<sound tempo="126"/><note><rest/><duration>1</duration></note></measure>'
+        b"<measure><direction><direction-type><words>rit.</words></direction-type></direction></measure></part>"
+        b'<part id="P2"><measure/><measure><sound tempo="150"/><barline><repeat direction="backward"/></barline></measure></part></score-partwise>'
+    )
+    draft = parse_musicxml_draft(data, "test.musicxml", 10000)
+    assert [section["bpm"] for section in draft["sections"]] == [92]
+    assert draft["jumps"] == []
+    assert "anacrusis" not in draft
+    warnings = " ".join(draft["warnings"])
+    for text in (
+        "92 BPM",
+        "offset",
+        "sound tempo used",
+        "first used",
+        "short measure",
+        "explicit target",
+        "2마디의 P2",
+    ):
+        assert text in warnings

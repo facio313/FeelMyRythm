@@ -104,6 +104,10 @@ export class BrowserWakeLockAdapter implements WakeLockAdapter {
     if (this.held) return;
     try {
       const sentinel = await wakeLock.request('screen');
+      if (!this.desired || this.disposed || this.held) {
+        if (this.sentinel !== sentinel && !sentinel.released) await sentinel.release();
+        return;
+      }
       this.sentinel = sentinel;
       sentinel.addEventListener('release', () => {
         if (this.sentinel === sentinel) this.sentinel = null;

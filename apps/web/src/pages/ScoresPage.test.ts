@@ -1,12 +1,75 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ScoreRecord } from '../lib/scoreApi';
-import { mergeRemoteScoreMetadata, omrDraftCreationAvailableInCurrentBuild } from './ScoresPage';
+import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
+import { strToU8, zipSync } from 'fflate';
+import {
+  localScoreFromRemote,
+  mergeRemoteScoreMetadata,
+  omrDraftCreationEnabled,
+} from './ScoresPage';
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe('remote score normalization', () => {
+  it('opens truncated server XML and MXL while retaining the stored display name', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    vi.stubGlobal('File', NodeFile);
+    const xml = '<score-partwise><part id="P1"><measure number="1"/></part></score-partwise>';
+    const packed = zipSync({ 'score.xml': strToU8(xml) });
+    for (const length of [179, 180, 181, 255]) {
+      for (const [suffix, contentType, payload] of [
+        ['.xml', 'text/xml', xml],
+        ['.mxl', 'application/zip', new Uint8Array(packed)],
+      ] as const) {
+        for (const name of ['악'.repeat(180), 'A'.repeat(length - 4) + suffix]) {
+          const score = await localScoreFromRemote(
+            {
+              id: 'stored',
+              repertoireId: 'piece',
+              filename: name,
+              kind: 'full',
+              instrument: '',
+              contentType,
+              sizeBytes: payload.length,
+              uploadStatus: 'ready',
+              createdAt: '2026-12-30',
+              updatedAt: '2026-12-30',
+            },
+            new Blob([payload]),
+          );
+          expect(score.name).toBe(name);
+          expect(score.mimeType).toBe('application/vnd.recordare.musicxml+xml');
+          expect(await score.blob.text()).toBe(xml);
+        }
+      }
+    }
+  });
+
+  it('does not treat unrelated XML as a legacy score', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    vi.stubGlobal('File', NodeFile);
+    await expect(
+      localScoreFromRemote(
+        {
+          id: 'stored',
+          repertoireId: 'piece',
+          filename: 'A'.repeat(180),
+          kind: 'full',
+          instrument: '',
+          contentType: 'text/xml',
+          sizeBytes: 8,
+          uploadStatus: 'ready',
+          createdAt: '2026-12-30',
+          updatedAt: '2026-12-30',
+        },
+        new Blob(['<data/>']),
+      ),
+    ).rejects.toThrow('MusicXML');
+  });
+
   it('does not try to unzip an already-normalized MXL snapshot after metadata changes', async () => {
     const record: ScoreRecord = {
       id: 'score-mxl',
@@ -40,16 +103,11 @@ describe('remote score normalization', () => {
   });
 });
 
-describe('OMR build availability', () => {
-  it('keeps OMR draft creation out of the managed-local SSO build', () => {
-    vi.stubEnv('VITE_FMR_MANAGED_LOCAL_SSO', 'true');
-
-    expect(omrDraftCreationAvailableInCurrentBuild()).toBe(false);
-  });
-
-  it('keeps the future standard OMR path available', () => {
-    vi.stubEnv('VITE_FMR_MANAGED_LOCAL_SSO', 'false');
-
-    expect(omrDraftCreationAvailableInCurrentBuild()).toBe(true);
+describe('OMR runtime availability', () => {
+  it.each(['true', 'false'])('honors the selected server under managed-local=%s', (managed) => {
+    vi.stubEnv('VITE_FMR_MANAGED_LOCAL_SSO', managed);
+    expect(omrDraftCreationEnabled({ omrEnabled: true })).toBe(true);
+    expect(omrDraftCreationEnabled({ omrEnabled: false })).toBe(false);
+    expect(omrDraftCreationEnabled({})).toBe(false);
   });
 });

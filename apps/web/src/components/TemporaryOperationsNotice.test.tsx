@@ -16,6 +16,9 @@ describe('TemporaryOperationsNotice', () => {
 
     const dialog = screen.getByRole('dialog', { name: '현재 운영 구성' });
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(within(dialog).getByRole('heading', { name: '현재 운영 구성' })).toHaveFocus();
+    expect(dialog).toHaveAccessibleDescription(/악보 원본은 기기나 별도 저장소에도 보관/);
+    expect(dialog).toHaveTextContent('실시간 장애 여부');
     expect(within(dialog).getAllByRole('listitem')).toHaveLength(temporaryOperationsTasks.length);
     for (const [title, status, detail] of [
       [
@@ -31,7 +34,11 @@ describe('TemporaryOperationsNotice', () => {
         '권장',
         'S3 사용 여부와 관계없는 권장 운영 항목이며, 현재 서비스 사용을 막지 않습니다.',
       ],
-      ['모바일 HTTPS 연결 파일 검증', '출시 시', '별도 중앙 SSO bridge 구현 전까지 보류합니다.'],
+      [
+        '모바일 HTTPS 연결 파일 검증',
+        '출시 시',
+        '중앙 로그인 연동과 서명 기기 시험이 끝날 때까지 보류합니다.',
+      ],
       ['Audiveris OMR 운영 의존성', '활성화 시', 'OMR 초안 기능을 제공할 때만'],
     ] as const) {
       const item = within(dialog).getByText(title).closest('li');

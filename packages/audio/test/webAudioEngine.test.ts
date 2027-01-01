@@ -117,6 +117,30 @@ class FakeAudioContext extends EventTarget {
 }
 
 describe('WebAudioEngine', () => {
+  it('keeps interactive as default and asks the browser for playback on request', async () => {
+    const hints: Array<AudioContextOptions['latencyHint']> = [];
+    class RecordingContext extends FakeAudioContext {
+      constructor(options: AudioContextOptions) {
+        super();
+        hints.push(options.latencyHint);
+      }
+    }
+    vi.stubGlobal('AudioContext', RecordingContext);
+    try {
+      const solo = new WebAudioEngine();
+      const room = new WebAudioEngine({ latencyHint: 'playback' });
+      expect(hints).toEqual([]);
+      await solo.start();
+      await room.start();
+      await room.start();
+      expect(hints).toEqual(['interactive', 'playback']);
+      await solo.dispose();
+      await room.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(['suspended', 'interrupted'] as const)(
     'notifies the room when active output becomes %s, but ignores intentional stopping',
     async (state) => {
@@ -222,6 +246,25 @@ describe('WebAudioEngine', () => {
     expect(late.disconnect).toHaveBeenCalledTimes(1);
     expect(context.gain.disconnect).toHaveBeenCalledTimes(keys.length + 1);
     await engine.dispose();
+  });
+
+  it('discards implausible latency on the first WebKit frame and reads the next valid value', async () => {
+    const context = new FakeAudioContext();
+    context.currentTime = 0;
+    context.outputLatency = 92622.389;
+    const engine = new WebAudioEngine({ context: context as unknown as AudioContext });
+    await engine.start();
+
+    expect(engine.outputLatency()).toBeCloseTo(0.01, 8);
+    context.currentTime = 0.1;
+    context.outputLatency = 0.182;
+    expect(engine.outputLatency()).toBeCloseTo(0.192, 8);
+    context.baseLatency = 97206.707;
+    expect(engine.outputLatency()).toBeCloseTo(0.182, 8);
+    context.baseLatency = Number.NaN;
+    context.outputLatency = -0.12;
+    expect(engine.outputLatency()).toBe(0);
+    engine.stop();
   });
 
   it('prepares four buffers and schedules only AudioBufferSource nodes', async () => {

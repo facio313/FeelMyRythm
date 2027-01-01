@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
+from anyio import CancelScope, to_thread
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy import ColumnElement, Select, and_, delete, or_, select, update
@@ -12,7 +14,6 @@ from starlette.concurrency import run_in_threadpool
 
 from ..access import can_edit_annotation, require_repertoire, require_score
 from ..accompaniment_file import ensure_accompaniment_row, pack_companion_file, validate_companion_filename
-from ..config import Settings
 from ..dependencies import CurrentUser, DbSession
 from ..models import (
     Annotation,
@@ -20,9 +21,12 @@ from ..models import (
     MeasureMap,
     OmrDraftJob,
     PracticeAccompanimentSource,
+    RepertoireItem,
     Score,
     ScoreAccompaniment,
     SharedPracticeVersion,
+    TempoMapRevision,
+    User,
     new_id,
     utcnow,
 )
@@ -31,6 +35,7 @@ from ..omr_review import MAX_XML, pack_review, published_source, review_candidat
 from ..schemas import (
     AccompanimentApproval,
     AccompanimentOut,
+    AccompanimentReview,
     AccompanimentStatus,
     AnnotationCreate,
     AnnotationOut,
@@ -44,6 +49,7 @@ from ..schemas import (
     ScoreOut,
     ScorePresignIn,
     ScoreSettingsOut,
+    ScoreSettingsSnapshot,
     ScoreSettingsWrite,
     ScoreUpdate,
     UploadTargetOut,
@@ -55,8 +61,10 @@ from ..storage import (
     ObjectStoragePromotionError,
     content_type_for,
     safe_filename,
+    score_object_suffix,
 )
-from ..storage_lifecycle import enqueue_promoted_staging_deletion
+from ..storage_capacity import is_storage_full, local_capacity
+from ..storage_lifecycle import completion_deadline, enqueue_promoted_staging_deletion, upload_deadline
 from .storage_cleanup import enqueue_score_cleanup
 
 router = APIRouter(prefix="/api", tags=["scores"])
@@ -66,12 +74,6 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
-
-
-def _upload_deadline(score: Score, settings: Settings) -> datetime:
-    if score.upload_expires_at is not None:
-        return _as_utc(score.upload_expires_at)
-    return _as_utc(score.created_at) + timedelta(seconds=settings.legacy_pending_upload_ttl_seconds)
 
 
 def _pending_upload_query(storage_key: str) -> Select[tuple[Score]]:
@@ -152,14 +154,23 @@ def presign_score(
 ) -> UploadTargetOut:
     require_repertoire(db, user, repertoire_id, "leader")
     if body.size_bytes > request.app.state.settings.max_upload_bytes:
-        raise HTTPException(status_code=413, detail="score exceeds configured upload limit")
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "message": "score exceeds configured upload limit",
+                "maxUploadBytes": request.app.state.settings.max_upload_bytes,
+            },
+        )
+    if isinstance(request.app.state.storage, LocalObjectStorage):
+        _require_capacity(request)
     filename = safe_filename(body.filename)
     content_type = content_type_for(filename, body.content_type)
     if not _allowed_score_content_type(content_type, filename):
         raise HTTPException(status_code=415, detail="unsupported score content type")
     score_id = new_id()
-    storage_key = f"scores/{repertoire_id}/{score_id}/{filename}"
-    staging_key = f"staging/scores/{score_id}/{uuid.uuid4()}/{filename}"
+    object_name = "score" + score_object_suffix(filename, content_type)
+    storage_key = f"scores/{repertoire_id}/{score_id}/{object_name}"
+    staging_key = f"staging/scores/{score_id}/{uuid.uuid4()}/{object_name}"
     target = request.app.state.storage.create_upload_target(staging_key, content_type, body.size_bytes)
     score = Score(
         id=score_id,
@@ -188,6 +199,22 @@ def presign_score(
     )
 
 
+def _capacity_error() -> HTTPException:
+    return HTTPException(
+        status_code=507, detail="서버 저장 공간이 부족합니다. 새 악보 전송을 멈추고 관리자에게 알려 주세요."
+    )
+
+
+def _require_capacity(request: Request) -> None:
+    try:
+        if not local_capacity(request.app.state.settings).sufficient:
+            raise _capacity_error()
+    except OSError as exc:
+        if is_storage_full(exc):
+            raise _capacity_error() from exc
+        raise HTTPException(status_code=503, detail="upload storage unavailable") from exc
+
+
 @router.put("/uploads/local/{storage_key:path}", status_code=status.HTTP_204_NO_CONTENT)
 async def local_upload(
     storage_key: str,
@@ -200,30 +227,54 @@ async def local_upload(
     storage = request.app.state.storage
     if not isinstance(storage, LocalObjectStorage):
         raise HTTPException(status_code=404, detail="local storage is disabled")
-    score = db.scalar(_pending_upload_query(storage_key))
-    if score is None or score.size_bytes is None or _as_utc(utcnow()) > _upload_deadline(score, settings):
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_410_GONE, detail="upload target is no longer active")
-    expected_size = score.size_bytes
-    db.rollback()
-    temporary = storage.create_temporary_upload_path()
-    size = 0
-    try:
-        with temporary.open("wb") as output:
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > expected_size:
-                    raise HTTPException(status_code=409, detail="upload size differs from presigned size")
-                output.write(chunk)
-        if size != expected_size:
-            raise HTTPException(status_code=409, detail="upload size differs from presigned size")
+    async with request.app.state.local_transfers:
+        try:
+            return await _stream_local_upload(request, db, storage, storage_key)
+        except OSError as exc:
+            if is_storage_full(exc):
+                raise _capacity_error() from exc
+            raise HTTPException(status_code=503, detail="upload storage unavailable") from exc
+
+
+async def _stream_local_upload(
+    request: Request, db: DbSession, storage: LocalObjectStorage, storage_key: str
+) -> Response:
+    settings = request.app.state.settings
+    limiter = request.app.state.score_upload_workers
+
+    def check_target() -> int:
+        score = db.scalar(_pending_upload_query(storage_key))
+        try:
+            if (
+                score is None
+                or score.size_bytes is None
+                or _as_utc(utcnow()) >= upload_deadline(score, settings)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_410_GONE, detail="upload target is no longer active"
+                )
+            return score.size_bytes
+        finally:
+            db.rollback()
+
+    expected_size = await to_thread.run_sync(check_target, limiter=limiter)
+    await to_thread.run_sync(_require_capacity, request, limiter=limiter)
+    temporary = await to_thread.run_sync(storage.create_temporary_upload_path, limiter=limiter)
+
+    def publish() -> None:
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(
+                update(Score)
+                .where(Score.id.in_(_pending_upload_query(storage_key).with_only_columns(Score.id)))
+                .values(updated_at=Score.updated_at)
+            )
         score = db.scalar(
             _pending_upload_query(storage_key).with_for_update().execution_options(populate_existing=True)
         )
         if (
             score is None
             or score.size_bytes != expected_size
-            or _as_utc(utcnow()) > _upload_deadline(score, settings)
+            or _as_utc(utcnow()) >= upload_deadline(score, settings)
         ):
             db.rollback()
             raise HTTPException(
@@ -232,8 +283,29 @@ async def local_upload(
             )
         storage.publish_temporary_upload(temporary, storage_key)
         db.commit()
-    finally:
+
+    def cleanup() -> None:
         temporary.unlink(missing_ok=True)
+
+    size = 0
+    try:
+        output = await to_thread.run_sync(temporary.open, "wb", limiter=limiter)
+        try:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > expected_size:
+                    raise HTTPException(status_code=409, detail="upload size differs from presigned size")
+                if chunk:
+                    await to_thread.run_sync(output.write, chunk, limiter=limiter)
+        finally:
+            with CancelScope(shield=True):
+                await to_thread.run_sync(output.close, limiter=limiter)
+        if size != expected_size:
+            raise HTTPException(status_code=409, detail="upload size differs from presigned size")
+        await to_thread.run_sync(publish, limiter=limiter)
+    finally:
+        with CancelScope(shield=True):
+            await to_thread.run_sync(cleanup, limiter=limiter)
     return Response(status_code=204)
 
 
@@ -258,22 +330,29 @@ def complete_score(
     db: DbSession,
     user: CurrentUser,
 ) -> ScoreOut:
-    require_score(db, user, score_id, "leader")
-    score = db.scalar(select(Score).where(Score.id == score_id).with_for_update())
-    if score is None:
-        raise HTTPException(status_code=404, detail="score not found")
+    score = _lock_score_for_measure_map(db, user, score_id)
     if score.size_bytes != body.size_bytes:
         raise HTTPException(status_code=409, detail="uploaded size differs from presigned size")
     if score.upload_status == "ready":
         return score_out(score)
     settings = request.app.state.settings
-    if _as_utc(utcnow()) > _upload_deadline(score, settings) + timedelta(
-        seconds=settings.pending_upload_grace_seconds
-    ):
+    if _as_utc(utcnow()) >= completion_deadline(score, settings):
         raise HTTPException(status_code=409, detail="score upload target has expired")
     staging_key = score.staging_key or score.storage_key
     try:
-        request.app.state.storage.promote(staging_key, score.storage_key, body.size_bytes)
+        storage = request.app.state.storage
+        if isinstance(storage, LocalObjectStorage):
+            with request.app.state.local_promotions:
+                _require_capacity(request)
+                storage.promote(staging_key, score.storage_key, body.size_bytes)
+        else:
+            storage.promote(staging_key, score.storage_key, body.size_bytes)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        if is_storage_full(exc):
+            raise _capacity_error() from exc
+        raise HTTPException(status_code=503, detail="object storage is temporarily unavailable") from exc
     except ObjectStoragePromotionError as exc:
         raise HTTPException(
             status_code=409,
@@ -312,17 +391,54 @@ def get_score(score_id: str, db: DbSession, user: CurrentUser) -> ScoreOut:
 
 @router.patch("/scores/{score_id}", response_model=ScoreOut)
 def update_score(score_id: str, body: ScoreUpdate, db: DbSession, user: CurrentUser) -> ScoreOut:
-    score, _ = require_score(db, user, score_id, "leader")
-    for field, value in body.model_dump(exclude_unset=True).items():
+    score = _lock_score_for_measure_map(db, user, score_id)
+    changes = body.model_dump(exclude_unset=True)
+    if all(getattr(score, field) == value for field, value in changes.items()):
+        return score_out(score)
+    for field, value in changes.items():
         setattr(score, field, value)
-    db.commit()
+    # Legacy metadata-only clients participate in the same revision as /settings.
+    row = db.scalar(select(MeasureMap).where(MeasureMap.score_id == score_id).with_for_update())
+    previous = row.revision if row else 0
+    if row is None:
+        db.add(
+            MeasureMap(
+                score_id=score_id, revision=1, regions=[], measure_number_offset=0, updated_by_id=user.id
+            )
+        )
+    else:
+        row.revision += 1
+        row.updated_by_id = user.id
+    _commit_measure_map_write(db, score_id, previous, created=row is None)
     db.refresh(score)
     return score_out(score)
 
 
+@router.get("/scores/{score_id}/settings", response_model=ScoreSettingsSnapshot)
+def get_score_settings(
+    score_id: str, db: DbSession, user: CurrentUser, request: Request
+) -> ScoreSettingsSnapshot:
+    require_score(db, user, score_id)
+    # READ COMMITTED gives a consistent view per statement, not per pair of SELECTs.
+    pair = db.execute(
+        select(Score, MeasureMap)
+        .outerjoin(MeasureMap, MeasureMap.score_id == Score.id)
+        .where(Score.id == score_id, Score.upload_status == "ready")
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if pair is None:
+        raise HTTPException(status_code=404, detail="score not found")
+    score, row = pair
+    return ScoreSettingsSnapshot(
+        omr_enabled=request.app.state.settings.omr_enabled,
+        score=score_out(score),
+        measure_map=measure_map_out(row) if row is not None else None,
+    )
+
+
 @router.put("/scores/{score_id}/settings", response_model=ScoreSettingsOut)
 def update_score_settings(
-    score_id: str, body: ScoreSettingsWrite, db: DbSession, user: CurrentUser
+    score_id: str, body: ScoreSettingsWrite, db: DbSession, user: CurrentUser, request: Request
 ) -> ScoreSettingsOut:
     score = _lock_score_for_measure_map(db, user, score_id)
     row = db.scalar(select(MeasureMap).where(MeasureMap.score_id == score_id).with_for_update())
@@ -337,6 +453,8 @@ def update_score_settings(
             },
         )
 
+    if row is not None and measure_map_out(row).unmapped_numbers:
+        raise HTTPException(409, "Confirm the replacement of unmapped measure numbers first")
     score.kind = body.kind
     score.instrument = body.instrument
     regions = [region.model_dump(by_alias=True) for region in body.regions]
@@ -363,9 +481,10 @@ def update_score_settings(
         body.expected_measure_map_revision,
         created=created,
     )
-    db.refresh(score)
-    db.refresh(row)
-    return ScoreSettingsOut(score=score_out(score), measure_map=measure_map_out(row))
+    saved = get_score_settings(score_id, db, user, request)
+    if saved.measure_map is None:
+        raise HTTPException(status_code=409, detail="measure map no longer available")
+    return ScoreSettingsOut(score=saved.score, measure_map=saved.measure_map)
 
 
 @router.get("/scores/{score_id}/download", response_model=DownloadUrlOut)
@@ -420,7 +539,7 @@ def create_omr_draft(
         .limit(1)
     )
     if active is not None:
-        return omr_draft_out(active)
+        return _review_draft_out(db, active, True)
 
     job = OmrDraftJob(
         score_id=score_id,
@@ -437,12 +556,11 @@ def create_omr_draft(
         job.error = str(exc)[:500]
         db.commit()
         db.refresh(job)
-    return omr_draft_out(job)
+    return _review_draft_out(db, job, True)
 
 
-def _current_movement_files(score_id: str, job_id: str) -> ColumnElement[bool]:
+def _current_movement_files(score_id: str) -> ColumnElement[bool]:
     return and_(
-        OmrDraftJob.id == job_id,
         OmrDraftJob.score_id == score_id,
         OmrDraftJob.status == "succeeded",
         OmrDraftJob.additional_movement_files.is_not(None),
@@ -458,10 +576,11 @@ def _current_movement_files(score_id: str, job_id: str) -> ColumnElement[bool]:
 
 def _review_draft_out(db: DbSession, job: OmrDraftJob, can_review: bool) -> OmrDraftOut:
     result = omr_draft_out(job)
-    if can_review and job.status == "succeeded":
-        result.has_additional_movement_files = (
-            db.scalar(select(OmrDraftJob.id).where(_current_movement_files(job.score_id, job.id))) is not None
-        )
+    if can_review:
+        retained = db.scalar(select(OmrDraftJob.id).where(_current_movement_files(job.score_id)))
+        result.has_additional_movement_files = retained == job.id
+        if retained != job.id:
+            result.retained_movement_job_id = retained
     return result
 
 
@@ -477,7 +596,9 @@ def download_additional_movement_files(
     if score.upload_status != "ready":
         raise HTTPException(status_code=404, detail="score not found")
     data = db.scalar(
-        select(OmrDraftJob.additional_movement_files).where(_current_movement_files(score_id, job_id))
+        select(OmrDraftJob.additional_movement_files).where(
+            _current_movement_files(score_id), OmrDraftJob.id == job_id
+        )
     )
     if data is None:
         raise HTTPException(status_code=404, detail="no additional movement files for this draft")
@@ -520,7 +641,20 @@ def accompaniment_status(score_id: str, db: DbSession, user: CurrentUser) -> Acc
     if score.upload_status != "ready":
         raise HTTPException(status_code=404, detail="score not found")
     asset = db.get(ScoreAccompaniment, score_id)
+    versions = []
+    if membership.role in {"leader", "owner"} and asset and asset.approved_job_id:
+        versions = list(
+            db.scalars(
+                select(SharedPracticeVersion.name)
+                .where(
+                    SharedPracticeVersion.score_id == score_id,
+                    SharedPracticeVersion.source_id.is_not(None),
+                )
+                .order_by(SharedPracticeVersion.created_at.desc())
+            )
+        )
     return AccompanimentStatus(
+        linked_versions=versions,
         draft_job_id=asset.draft_job_id if asset and membership.role in {"owner", "leader"} else None,
         approved_job_id=asset.approved_job_id if asset else None,
     )
@@ -554,6 +688,30 @@ def get_score_accompaniment(
         raise HTTPException(422, str(exc)) from exc
 
 
+def _lock_reviewed_score(
+    db: DbSession, user: CurrentUser, score_id: str, review: AccompanimentReview | None
+) -> Score:
+    if review is not None:
+        entry, _ = require_score(db, user, score_id, "leader")
+        db.scalar(select(RepertoireItem.id).where(RepertoireItem.id == entry.repertoire_id).with_for_update())
+    score = _lock_score_for_measure_map(db, user, score_id)
+    if review is None:
+        return score
+    revision = (
+        db.scalar(
+            select(TempoMapRevision.revision)
+            .where(TempoMapRevision.repertoire_id == score.repertoire_id)
+            .order_by(TempoMapRevision.revision.desc())
+            .limit(1)
+        )
+        or 0
+    )
+    mapping = db.scalar(select(MeasureMap.revision).where(MeasureMap.score_id == score_id)) or 0
+    if review.tempo_map_revision != revision or review.measure_map_revision != mapping:
+        raise HTTPException(409, "score or tempo map changed since accompaniment review")
+    return score
+
+
 @router.put(
     "/scores/{score_id}/accompaniment/file",
     response_model=AccompanimentStatus,
@@ -574,6 +732,7 @@ async def share_companion_file(
     filename: str = Query(min_length=1, max_length=255),
     expected: str | None = Query(default=None, alias="expectedApprovedJobId", min_length=1, max_length=36),
     expected_draft: str | None = Query(default=None, alias="expectedDraftJobId", min_length=1, max_length=36),
+    review_json: str | None = Query(default=None, alias="review", max_length=4096),
 ) -> AccompanimentStatus:
     score, _ = require_score(db, user, score_id, "leader")
     if score.upload_status != "ready":
@@ -604,10 +763,15 @@ async def share_companion_file(
         data.extend(chunk)
     source_id = new_id()
     try:
+        review = AccompanimentReview.model_validate_json(review_json) if review_json else None
         packed = await run_in_threadpool(pack_companion_file, data, name, source_id)
+        if review:
+            published = await run_in_threadpool(published_source, source_id, packed)
+            published.review = review
+            packed = await run_in_threadpool(pack_review, published)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    score = _lock_score_for_measure_map(db, user, score_id)
+    score = _lock_reviewed_score(db, user, score_id, review)
     if score.upload_status != "ready":
         raise HTTPException(404, "score not found")
     asset = ensure_accompaniment_row(db, score.id)
@@ -632,23 +796,27 @@ async def share_companion_file(
 def approve_score_accompaniment(
     score_id: str, body: AccompanimentApproval, db: DbSession, user: CurrentUser
 ) -> Response:
-    score = _lock_score_for_measure_map(db, user, score_id)
+    score = _lock_reviewed_score(db, user, score_id, body.review)
     if score.upload_status != "ready":
         raise HTTPException(status_code=404, detail="score not found")
     if body.draft_job_id is None and body.trim_measure_overruns:
         raise HTTPException(422, "교정할 인식 초안을 선택해 주세요.")
     asset = db.get(ScoreAccompaniment, score_id)
     current = asset.approved_job_id if asset else None
+    source_id = body.draft_job_id
     if current == body.draft_job_id:
-        if current and asset and asset.approved_xml:
-            existing = published_source(current, asset.approved_xml)
-            if existing.source_kind == "file":
-                raise HTTPException(409, "이 반주는 인식 초안이 아닌 공유한 동반 파일입니다.")
-            if existing.trim_measure_overruns != body.trim_measure_overruns:
-                raise HTTPException(
-                    409, "같은 초안의 승인 방식을 바꾸려면 먼저 기존 반주 공유를 해제해 주세요."
-                )
-        return Response(status_code=204)
+        if not current or not asset or not asset.approved_xml:
+            return Response(status_code=204)
+        existing = published_source(current, asset.approved_xml)
+        if existing.source_kind == "file":
+            raise HTTPException(409, "이 반주는 인식 초안이 아닌 공유한 동반 파일입니다.")
+        if existing.trim_measure_overruns == body.trim_measure_overruns and (
+            not body.review or existing.review == body.review
+        ):
+            return Response(status_code=204)
+        if not body.preserve_versions:
+            raise HTTPException(409, "기존 연습 버전을 보존하려면 새 승인본으로 공유해 주세요.")
+        source_id = new_id()
     if current != body.expected_approved_job_id:
         raise HTTPException(409, "accompaniment changed since review")
     change = update(ScoreAccompaniment).where(
@@ -677,11 +845,18 @@ def approve_score_accompaniment(
             and published_source(previous.job_id, previous.music_xml).trim_measure_overruns
             != body.trim_measure_overruns
         ):
-            raise HTTPException(
-                409, "저장된 연습 버전에 연결된 반주가 다릅니다. 먼저 기존 반주 공유를 해제해 주세요."
-            )
+            if not body.preserve_versions:
+                raise HTTPException(
+                    409, "저장한 연습 버전은 다른 음 길이로 승인했습니다. 새 승인본으로 공유해 주세요."
+                )
+            source_id = new_id()
+        if body.review is not None or source_id != body.draft_job_id:
+            published = published_source(body.draft_job_id, source)
+            published.job_id = source_id or body.draft_job_id
+            published.review = body.review
+            source = pack_review(published)
         change = change.where(ScoreAccompaniment.draft_job_id == body.draft_job_id).values(
-            approved_job_id=body.draft_job_id, approved_xml=source
+            approved_job_id=source_id, approved_xml=source
         )
     result = db.execute(change)
     if getattr(result, "rowcount", 0) != 1:
@@ -707,10 +882,16 @@ def approve_score_accompaniment(
 
 
 @router.delete("/scores/{score_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_score(score_id: str, request: Request, db: DbSession, user: CurrentUser) -> Response:
-    require_score(db, user, score_id, "leader")
-    score = db.scalar(select(Score).where(Score.id == score_id).with_for_update())
-    assert score is not None
+def delete_score(
+    score_id: str,
+    request: Request,
+    db: DbSession,
+    user: CurrentUser,
+    pending_only: Annotated[bool, Query(alias="pendingOnly")] = False,
+) -> Response:
+    score = _lock_score_for_measure_map(db, user, score_id)
+    if pending_only and score.upload_status != "pending":
+        raise HTTPException(status_code=409, detail="score upload is already complete")
     enqueue_score_cleanup(
         db,
         [score],
@@ -745,6 +926,12 @@ def put_measure_map(score_id: str, body: MeasureMapWrite, db: DbSession, user: C
                 "actualRevision": actual,
             },
         )
+    if (
+        row is not None
+        and measure_map_out(row).unmapped_numbers
+        and (not body.replace_unmapped or not body.regions)
+    ):
+        raise HTTPException(409, "Confirm the replacement of unmapped measure numbers first")
     regions = [region.model_dump(by_alias=True) for region in body.regions]
     if row is None:
         created = True
@@ -799,7 +986,7 @@ def create_annotation(
     )
     db.add(row)
     db.flush()
-    result = annotation_out(row)
+    result = annotation_out(row, user.display_name)
     db.commit()
     request.app.state.annotation_sync.publish(
         score.repertoire_id, result.id, result.author_id, result.revision
@@ -810,22 +997,24 @@ def create_annotation(
 @router.get("/scores/{score_id}/annotations", response_model=list[AnnotationOut])
 def list_annotations(score_id: str, db: DbSession, user: CurrentUser) -> list[AnnotationOut]:
     require_score(db, user, score_id)
-    rows = db.scalars(
-        select(Annotation)
+    rows = db.execute(
+        select(Annotation, User.display_name)
+        .join(User, User.id == Annotation.author_id)
         .where(
             Annotation.score_id == score_id,
             or_(Annotation.scope == "project", Annotation.author_id == user.id),
         )
         .order_by(Annotation.created_at)
     ).all()
-    return [annotation_out(row) for row in rows]
+    return [annotation_out(row, name) for row, name in rows]
 
 
 @router.get("/repertoire/{repertoire_id}/annotations", response_model=list[AnnotationOut])
 def list_repertoire_annotations(repertoire_id: str, db: DbSession, user: CurrentUser) -> list[AnnotationOut]:
     require_repertoire(db, user, repertoire_id)
-    rows = db.scalars(
-        select(Annotation)
+    rows = db.execute(
+        select(Annotation, User.display_name)
+        .join(User, User.id == Annotation.author_id)
         .join(Score, Score.id == Annotation.score_id)
         .where(
             Score.repertoire_id == repertoire_id,
@@ -833,7 +1022,7 @@ def list_repertoire_annotations(repertoire_id: str, db: DbSession, user: Current
         )
         .order_by(Annotation.created_at, Annotation.id)
     ).all()
-    return [annotation_out(row) for row in rows]
+    return [annotation_out(row, name) for row, name in rows]
 
 
 def _visible_annotation(annotation_id: str, db: DbSession, user: CurrentUser) -> Annotation:
@@ -886,7 +1075,7 @@ def _annotation_write_conditions(
 def get_annotation(annotation_id: str, db: DbSession, user: CurrentUser) -> AnnotationOut:
     row = _visible_annotation(annotation_id, db, user)
     require_score(db, user, row.score_id)
-    return annotation_out(row)
+    return annotation_out(row, db.scalar(select(User.display_name).where(User.id == row.author_id)))
 
 
 @router.put("/annotations/{annotation_id}", response_model=AnnotationOut)
@@ -924,7 +1113,9 @@ async def update_annotation(
             db.rollback()
             current, _, _ = _editable_annotation(annotation_id, db, user)
             raise _revision_conflict(body.expected_revision, current.revision)
-        result = annotation_out(updated)
+        result = annotation_out(
+            updated, db.scalar(select(User.display_name).where(User.id == updated.author_id))
+        )
         db.commit()
         return result
 
