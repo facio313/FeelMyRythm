@@ -103,6 +103,7 @@ struct TempoDial: View {
             let size = collapsed + (expanded - collapsed) * expansion
             let labelGap: CGFloat = 7 - 2 * compact
             let signatureWidth: CGFloat = 56
+            let fade = 2 * Double(expansion) - 1
             let showSignature = expansion < 0.5
             let canOpenSettings = studio.canEditTempo || (!studio.locked && studio.playing == nil && !studio.preparing)
             ZStack {
@@ -110,7 +111,7 @@ struct TempoDial: View {
                     ring
                         .frame(width: diameter, height: diameter)
                         .scaleEffect(0.4 + 0.6 * expansion)
-                        .opacity(max(0, 2 * expansion - 1))
+                        .opacity(max(0, fade))
                         .allowsHitTesting(open)
                         .accessibilityHidden(!open)
                 }
@@ -124,7 +125,7 @@ struct TempoDial: View {
                             .overlay {
                                 if expansion > 0.5 {
                                     Text("BPM").font(.system(size: min(14, max(9, diameter * 0.04)), weight: .medium))
-                                        .foregroundStyle(.secondary).opacity(0.68 * (2 * expansion - 1))
+                                        .foregroundStyle(.secondary).opacity(0.68 * fade)
                                         .offset(y: -size * 0.58)
                                         .allowsHitTesting(false).accessibilityHidden(true)
                                 }
@@ -144,7 +145,7 @@ struct TempoDial: View {
                             .padding(.top, 14 * compact)
                             .frame(width: signatureWidth, height: 48, alignment: .leading)
                             .contentShape(Rectangle()).foregroundStyle(.secondary)
-                            .opacity(1 - 2 * expansion)
+                            .opacity(-fade)
                         if canOpenSettings {
                             Button(action: settings) { meter }.buttonStyle(.plain)
                                 .accessibilityLabel("\(signature)박자, 박자 설정")
@@ -224,9 +225,9 @@ struct TempoDial: View {
                             endAngle: .degrees(to), clockwise: false)
                 return path
             }
-            func point(_ degrees: Double, _ r: Double) -> CGPoint {
+            func point(_ degrees: Double, _ r: CGFloat) -> CGPoint {
                 let a = degrees * .pi / 180
-                return CGPoint(x: center.x + cos(a) * r, y: center.y + sin(a) * r)
+                return CGPoint(x: center.x + CGFloat(cos(a)) * r, y: center.y + CGFloat(sin(a)) * r)
             }
             let end = TempoDialScale.mainEnd
             let thumb = point(angle, radius)
@@ -256,7 +257,7 @@ struct TempoDial: View {
             } else if guide.reach > progress {
                 // One unfilled arc crosses 200. Only the thumb separates it from the selected tempo.
                 let track = arc(angle, end + guide.reach * sweep)
-                let width = line.lineWidth + (2 - line.lineWidth) * guide.reach
+                let width = line.lineWidth + (2 - line.lineWidth) * CGFloat(guide.reach)
                 context.drawLayer { layer in
                     if guide.reach < 1 {
                         layer.stroke(track, with: .color(Color.soft), lineWidth: width)
