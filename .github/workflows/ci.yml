@@ -175,7 +175,6 @@ jobs:
         env:
           FMR_MOBILE_DEV_ORIGIN: ${{ (github.head_ref || github.ref_name) == 'dev' && 'https://localhost:5173' || '' }}
         run: pnpm --filter @feelmyrythm/mobile run sync:ios
-      - run: pnpm --filter @feelmyrythm/mobile run verify:central-auth && pnpm --filter @feelmyrythm/mobile run verify:playback
       - name: Include the test script only in this iOS simulator build
         run: cp apps/mobile/scripts/smoke/playback.mjs apps/mobile/ios/App/App/public/
       - name: Build the iOS shell with Xcode simulator signing
@@ -194,6 +193,9 @@ jobs:
           FMR_RUNNER: ${{ runner.environment }}
           FMR_IOS_SIMULATOR: ${{ github.event_name == 'workflow_dispatch' && inputs.ios_simulator || 'iPhone' }}
         run: bash apps/mobile/scripts/checks/ci-ios-smoke.sh
+      - name: Check native login contracts and offline playback on macOS
+        if: "!cancelled() && steps.ios_libraries.outcome == 'success'"
+        run: pnpm --filter @feelmyrythm/mobile run verify:central-auth && pnpm --filter @feelmyrythm/mobile run verify:playback
       - name: Test the shared SwiftUI app and its offline audio on macOS
         if: "!cancelled() && steps.ios_libraries.outcome == 'success'"
         run: pnpm test:apple

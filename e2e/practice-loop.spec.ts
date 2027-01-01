@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 // 2 and 3 change tempo and piano pitch so the audio identifies the actual visit.
 function compressedDuet(): Buffer {
   const fixture = fileURLToPath(new URL('./fixtures/two-tempo-duet.musicxml', import.meta.url));
-  return execFileSync('python3', [
+  return execFileSync(process.platform === 'win32' ? 'python' : 'python3', [
     '-c',
     `
 import io, sys, zipfile

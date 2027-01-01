@@ -45,6 +45,17 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @feelmyrythm/core run build
           pnpm --filter @feelmyrythm/audio run build
+      - name: Record Windows and the selected browser version and check Python for MXL
+        run: |
+          python -c "import sys, zipfile; print(sys.version.split()[0])"
+          node --input-type=module <<'NODE'
+          import { chromium } from '@playwright/test';
+          import { release } from 'node:os';
+          const channel = process.env.FMR_BROWSER;
+          const browser = await chromium.launch({ channel });
+          console.log('Windows', release(), channel, browser.version(), process.env.GITHUB_SHA);
+          await browser.close();
+          NODE
       - name: Run web scenarios in the installed browser
         env:
           FMR_DESKTOP_SUITE: web
