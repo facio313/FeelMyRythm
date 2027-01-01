@@ -12,6 +12,8 @@
 - 4aeecd3에서 GitHub 호스트의 첫 오차가 44.1kHz 표본 4411의 무음으로 확인됐다. 클릭 132개는 모두 예약됐다. 오프라인 검사에서 수동 렌더링을 먼저 설정하고 초기 클릭을 예약한 뒤 재생 노드를 모두 표본 0에서 시작하도록 바꿨다. 비교 대상과 허용 오차는 동일하다. 이 변경으로 Mac에서 72회 × 세 샘플레이트, 무음·예비박 조합과 Apple 120건을 통과했다. 실기기 출력 시차에 대한 증빙과 구분한다.
 - 기존 운영 기준 스키마 f4c8d1a2b3e5의 PostgreSQL 17 임시 DB에서 계정부터 합주방까지 합성 데이터 8건의 백업·복원, 적용 전 13개 이행 인식, c3704caf8df1 적용, 재실행, 기존 열 전체와 추가 기본값 대조를 통과했다. 실제 운영 DB는 배포기의 백업과 사전 검사 결과로 판단한다.
 - 620039d의 iOS 시뮬레이터에서 Xcode 로컬 서명을 적용한 Capacitor 설치 앱의 연결·재생·정지 검사가 처음 통과했다. iPhone 실기기 설치, 운영 계정 로그인과 구분한다.
+- 674083b는 [dev](https://github.com/facio313/FeelMyRythm/actions/runs/53147460475)와 [main](https://github.com/facio313/FeelMyRythm/actions/runs/53149254025) 8개 작업에서 모두 성공했다. [Windows 검사](https://github.com/facio313/FeelMyRythm/actions/runs/53149260521)는 Edge 159.0.4402.55와 Chrome 159.0.8154.59 각각 216건과 설치형 웹 앱 13건을 통과했다. Android 기기 재생은 KVM 미제공으로 실행하지 못했다.
+- [첫 배포](https://github.com/facio313/FeelMyRythm/actions/runs/53151564393)는 격리된 이미지 검사에서 중단되어 운영에 적용되지 않았다. 시작 안내가 있는 실제 HTML을 빈 루트와 비교하던 검사를 교체했다. 같은 빌드로 실패를 재현한 후 첫 화면·정적 파일·버전·헤더와 가상 사용자 악보 전송을 로컬 nginx에서 통과했다. 최종 운영 반영 여부는 [배포 기록](https://github.com/facio313/FeelMyRythm/actions/workflows/deploy.yml)과 로컬 설치 폴더의 RELEASE-CHECKS.md에서 확인한다.
 
 ## 581건 수정 작업
 

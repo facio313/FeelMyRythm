@@ -51,6 +51,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - name: Check the startup UI in the built web entry
+        run: bash .github/scripts/check-web-startup.sh apps/web/dist/index.html
       - run: pnpm --filter @feelmyrythm/mobile run sync
         env:
           FMR_MOBILE_DEV_ORIGIN: ${{ (github.head_ref || github.ref_name) == 'dev' && 'https://localhost:5173' || '' }}

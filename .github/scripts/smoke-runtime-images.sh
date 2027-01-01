@@ -39,6 +39,8 @@ cleanup() {
   rm -rf "$temporary_directory"
 }
 trap cleanup EXIT
+# Report only the line number. Command arguments can contain fixture credentials.
+trap 'echo "Runtime image validation failed on line $LINENO" >&2' ERR
 
 database_password="$(openssl rand -hex 24)"
 jwt_secret="$(openssl rand -hex 48)"
@@ -258,7 +260,7 @@ curl --fail --silent --show-error --dump-header "$index_headers" \
 grep -Eiq '^cache-control:.*no-cache' "$index_headers"
 grep -Eiq '^content-security-policy:' "$index_headers"
 grep -Eiq '^strict-transport-security:' "$index_headers"
-grep -Fq '<div id="root"></div>' "$index_body"
+bash .github/scripts/check-web-startup.sh "$index_body"
 docker exec "$web_container" grep -R -Fq '현재 운영 구성' \
   /usr/share/nginx/html/feelmyrythm/assets
 docker exec "$web_container" grep -R -Fq 'S3 호환 저장소로 확장' \
