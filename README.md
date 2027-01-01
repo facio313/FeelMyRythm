@@ -8,7 +8,7 @@
 
 [SwiftUI 앱](apps/apple/README.md)은 [하나의 Xcode 프로젝트](apps/apple/FeelMyRythm.xcodeproj)에서 실행합니다. Mac은 `corepack pnpm dev:mac`, iPhone과 iPad는 `corepack pnpm dev:ios`로 시작합니다. 기존 `corepack pnpm dev`는 계속 웹을 엽니다.
 
-기기에서 메트로놈, 곡별 템포맵, 악보와 필기, 연습 일지, 튜너를 사용할 수 있습니다. 근거리 합주는 Apple 기기끼리 직접 연결합니다. 서버 합주와 계정 기반 공유는 아래 웹·Capacitor 흐름을 사용합니다.
+기기에서 메트로놈, 곡별 템포맵, 악보와 필기, 연습 일지, 튜너를 사용할 수 있습니다. 근거리 합주는 Apple 기기끼리 직접 연결합니다. 그룹을 열면 운영 앱은 Bonifacio로 로그인하고 FeelMyRythm 서버에서 프로젝트, 곡, 악보와 필기, 일지, 할 일을 동기화합니다. 그룹 곡에서 방을 만들거나 합주 → 온라인에서 초대 주소로 참여합니다. 개인 보관함은 자동 업로드하지 않습니다.
 
 ## 구성
 

@@ -14,6 +14,8 @@ case "$action" in
         scripts/require-dev.sh
         scripts/portfolio-auth-mode.sh check
         if [[ $action = xcode ]]; then
+            mkdir -p apps/apple/build
+            printf '%s\n' 'FMR_APPLE_MODE_Debug = local' > apps/apple/build/Development.xcconfig
             open apps/apple/FeelMyRythm.xcodeproj
             exit
         fi
@@ -22,6 +24,9 @@ case "$action" in
     *) echo 'Use run, xcode, test, mac, ios or simulator.' >&2; exit 1 ;;
 esac
 
+mode=$(scripts/portfolio-auth-mode.sh print)
+local_origin=''
+if [[ $mode = local ]]; then local_origin=${FMR_APPLE_LOCAL_ORIGIN:-}; fi
 apps/apple/Clock/build.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -38,7 +43,7 @@ if [[ $action = test ]]; then
         -o "$work/mix"
     "$work/mix"
     xcrun swiftc -target "$(uname -m)-apple-macos14.0" -swift-version 5 -parse-as-library -whole-module-optimization -Onone \
-        "$shared"/NativeClick{Renderer,Queue}.swift \
+        -D APPLE_CHECKS "$shared"/NativeClick{Renderer,Queue}.swift \
         "${files[@]}" apps/apple/Tests/*.swift -o "$work/checks"
     "$work/checks" "$work"
     exit
@@ -64,9 +69,16 @@ esac
     cd "$work/apps/apple"
     xcodebuild -quiet -project FeelMyRythm.xcodeproj -scheme FeelMyRythm \
         -configuration "$configuration" -destination "$destination" \
+        FMR_APPLE_AUTH_MODE="$mode" FMR_APPLE_LOCAL_ORIGIN="$local_origin" \
         -derivedDataPath "$work/dd" "${signing[@]}" build
 )
 product="$configuration$suffix"
+plist="$work/dd/Build/Products/$product/FeelMyRythm.app/Info.plist"
+if [[ -z "$suffix" ]]; then plist="$work/dd/Build/Products/$product/FeelMyRythm.app/Contents/Info.plist"; fi
+[[ $(plutil -extract FMRAppleAuthMode raw "$plist") = "$mode" ]] || {
+    echo 'App authentication does not match the branch.' >&2
+    exit 1
+}
 archive="$PWD/apps/apple/build/$product"
 out="$archive"
 if [[ -z "$suffix" ]]; then

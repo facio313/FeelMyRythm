@@ -3,7 +3,7 @@ import AVFoundation
 
 enum Space: String, CaseIterable, Identifiable {
     case click = "메트로놈", songs = "곡 보관함", scores = "악보", band = "합주"
-    case diary = "연습 일지", tuner = "튜너", settings = "설정"
+    case diary = "연습 일지", tuner = "튜너", settings = "설정", cloud = "그룹"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -14,6 +14,7 @@ enum Space: String, CaseIterable, Identifiable {
         case .diary: "calendar"
         case .tuner: "tuningfork"
         case .settings: "gearshape"
+        case .cloud: "person.3"
         }
     }
 }
@@ -21,7 +22,19 @@ enum Space: String, CaseIterable, Identifiable {
 @MainActor
 final class Studio: ObservableObject {
     @Published private(set) var library = Library()
-    @Published var space = Space.click
+    @Published private var destination = Space.click
+    var sharedWritePending = false
+    var space: Space {
+        get { destination }
+        set {
+            guard newValue != destination else { return }
+            if destination == .cloud && sharedWritePending {
+                message = "전송 중인 자료가 있습니다. 저장 결과를 확인한 뒤 이동하세요."
+                return
+            }
+            destination = newValue
+        }
+    }
     @Published var message: String?
     @Published var playing: Playing?
     @Published var preparing = false
@@ -210,7 +223,8 @@ final class Studio: ObservableObject {
         }
     }
 
-    func play(_ plan: PlayPlan, title: String, anchor: Double? = nil) {
+    func play(_ plan: PlayPlan, title: String, anchor: Double? = nil, ended: ((String?) -> Void)? = nil) {
+        request = UUID()
         tuner.stop()
         preparing = false
         do {
@@ -218,6 +232,7 @@ final class Studio: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.playing?.id == id else { return }
                     self.stop()
+                    ended?(reason)
                     if let reason { self.message = reason }
                 }
             }

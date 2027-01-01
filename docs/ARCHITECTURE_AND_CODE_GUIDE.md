@@ -27,9 +27,11 @@
 
 ## SwiftUI 실행 경로
 
-[Apple 앱](../apps/apple/README.md)은 `FeelMyRythmApp`에서 `Studio` 한 개를 만들고 `Workspace`가 일곱 화면을 전환한다. `Timeline.swift`는 자유 연습 주기와 곡 재생 순서를 준비한다. 곡은 앱에 포함한 순수 코어 함수를 JavaScriptCore에서 호출해 웹과 마디 순서를 맞춘다. `Playback.swift`는 두 앱이 함께 사용하는 Swift 클릭 큐와 렌더러에 예약 시각을 넘긴다. `Ensemble.swift`는 근거리 합주의 참여 승인·시계·연주 버전을 관리한다.
+[Apple 앱](../apps/apple/README.md)은 `FeelMyRythmApp`에서 `Studio` 한 개를 만들고 `Workspace`가 여덟 화면을 전환한다. `Timeline.swift`는 자유 연습 주기와 곡 재생 순서를 준비한다. 곡은 앱에 포함한 순수 코어 함수를 JavaScriptCore에서 호출해 웹과 마디 순서를 맞춘다. `Playback.swift`는 두 앱이 함께 사용하는 Swift 클릭 큐와 렌더러에 예약 시각을 넘긴다. `Ensemble.swift`는 근거리 합주의 참여 승인·시계·연주 버전을 관리한다.
 
 `Library.swift`는 Application Support에 JSON과 PDF를 분리해 보관한다. `SheetRenderer.swift`가 PDFKit으로 표시와 필기 사본을 만들고, `InkInput.swift`가 UIKit 터치 한 개의 수명을 관리한다. SwiftUI 앱은 웹 번들이나 Capacitor 브리지를 로드하지 않는다.
+
+운영 앱의 CentralSession은 WebKit의 독립 세션을 로그인과 네트워크에 사용한다. AppleSession이 앱 토큰과 갱신을 관리하고 AppleWireSocket이 실시간 연결을 제공한다. CloudBook과 CloudView가 그룹부터 곡까지 탐색하며 SharedMaterialsStore에서 악보·필기·일지·할 일을 처리한다. ServerRoom은 방의 고정 버전과 서버 시각을 RoomTimeline으로 변환해 Studio에 넘긴다.
 
 ## 1. 먼저 잡아야 할 정신 모델
 

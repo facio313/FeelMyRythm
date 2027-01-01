@@ -3,6 +3,7 @@ import SwiftUI
 struct PieceEditor: View {
     @ObservedObject var studio: Studio
     @State var draft: Piece
+    var remoteSave: ((Piece) async throws -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var errorText: String?
     @State private var saving = false
@@ -15,13 +16,18 @@ struct PieceEditor: View {
                 Spacer()
                 Text("템포맵").font(.headline)
                 Spacer()
-                Button("저장") { commit() }.buttonStyle(ActionStyle(primary: true))
+                Button(remoteSave == nil ? "저장" : "그룹에 저장") { commit() }.buttonStyle(ActionStyle(primary: true))
                     .disabled(saving || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if let errorText { Text(errorText).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    TextField("곡 이름", text: $draft.title).inputStyle()
+                    if remoteSave == nil { TextField("곡 이름", text: $draft.title).inputStyle() }
+                    else {
+                        Label(draft.title, systemImage: "person.3").font(.headline)
+                        Text("저장하면 모든 단원이 새 템포맵을 볼 수 있습니다. 기기 보관함은 그대로 유지됩니다.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     if let json = draft.imported {
                         Text("반복과 이동 지시를 포함한 원본을 보존합니다. 저장 전에 전체 연주 순서를 검사합니다.")
                             .font(.callout).foregroundStyle(.secondary)
@@ -91,14 +97,15 @@ struct PieceEditor: View {
     func commit() {
         var song = draft
         song.title = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if studio.library.pieces.contains(where: { $0.id == song.id }) { song.revision += 1 }
+        if remoteSave == nil && studio.library.pieces.contains(where: { $0.id == song.id }) { song.revision += 1 }
         let candidate = song
         saving = true
         Task {
             defer { saving = false }
             do {
                 let plan = try await Task.detached { try ScoreClock.compile(candidate.json()) }.value
-                if studio.savePiece(candidate, total: plan.total) { dismiss() }
+                if let remoteSave { try await remoteSave(candidate); dismiss() }
+                else if studio.savePiece(candidate, total: plan.total) { dismiss() }
                 else { errorText = studio.message ?? "합주를 마친 뒤 저장하세요." }
             } catch { errorText = error.localizedDescription }
         }

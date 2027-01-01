@@ -1,16 +1,16 @@
 # FeelMyRythm 작업 현황
 
-## 2027-01-01 Apple SwiftUI 앱
+## 2027-01-01 Apple 앱과 서버 연동
 
-- [Apple 앱과 사용법](../../apps/apple/README.md) 및 [공용 Xcode 프로젝트](../../apps/apple/FeelMyRythm.xcodeproj)를 추가했다. Mac과 iPhone·iPad가 한 대상을 사용한다. 웹·Capacitor는 유지하고 기기 내 보관함과 근거리 합주를 분리했다. 기존 581건 표의 검증 상태는 바꾸지 않았다.
-- dev 원격 e4e4ab0과 main 47efb3d를 임시 Git 참조 저장소에서 다시 확인했다. 기존 개발 폴더 worktrees/dev.nosync는 원격 dev와 같은 커밋의 detached HEAD다. 손상된 예전 참조, 체크아웃, 이전 작업과 다른 변경을 보존했다. 이 상태에서 검증한 패키지 명령에는 PORTFOLIO_BRANCH=dev와 PORTFOLIO_AUTH_MODE=local을 전달했다. dev:mac과 dev:ios 실행은 실제 dev 체크아웃을 요구한다.
-- corepack pnpm test:apple의 Swift 63개, 44.1·48·96kHz별 132개 클릭 오프라인 렌더링, 코어 자원 비교, TypeScript·ESLint 및 관련 포맷 검사 통과. PDFKit 문서 수명을 유지하도록 수정한 뒤 검은 표시와 흰 여백을 모두 확인했다. Mac의 출력 음량을 바꾸지 않고 앱 내부 음량을 0으로 두어 재생 중 속도 변경과 자연 종료를 확인했다.
-- build:app, build:ios, build:ios:sim 통과. Mac 실행본과 ZIP을 푼 실행본의 서명, Apple Silicon에서 최종 실행과 종료, Xcode 소스 ZIP의 독립 빌드 확인. 빌드 결과는 apps/apple/build/Release에, Mac 실행본은 ~/Library/Developer/Xcode/DerivedData/FeelMyRythm-Local/Build/Products/Release에 있다. 미리보기는 Mac에서 SwiftUI로 그린 것이다.
-- 남은 실기기 확인은 개발 서명, iPhone·iPad 실행, 마이크와 Pencil, 잠금·오디오 경로 전환, 로컬 네트워크의 승인·재연결 및 두 기기 실제 소리 시차다. 현재 설치된 iOS 시뮬레이터 런타임과 이 앱에 맞는 로컬 기기 서명 프로파일은 없다. Apple 개발자 계정 변경·기기 설치·배포는 하지 않았다.
+- 남은 목표는 Apple 실기기 서명·설치, 중앙 로그인과 온라인 그룹 연습, 기존 수정과 Apple 앱을 dev에서 검증한 뒤 main으로 올려 운영에 배포하는 것이다. 운영 반영 승인은 FeelMyRythm에 한정한다. Bonifacio와 다른 앱은 변경하지 않는다.
+- worktrees/dev.nosync에서 실제 dev를 사용한다. 기존 보존본을 유지하고 main 47efb3d를 1c14c00에서 통합했다. cc27770에 581건 관련 기존 변경과 [Apple 앱](../../apps/apple/README.md)을 함께 반영했다. 3a64d1a는 iOS 목록 입력, Android 기기 테스트 클래스 충돌, 웹 계정 전환 검사를 보완한다.
+- 독립 SwiftUI 앱은 별도 비영구 WebKit으로 현재 중앙 로그인과 FeelMyRythm의 REST·소켓을 이용한다. 기기 보관함은 자동으로 업로드하지 않는다. Capacitor의 별도 모바일 교환 경로는 중앙 서비스에 구현되지 않았으므로 이전 출시 기준을 유지한다.
+- Swift 검사 120개, 44.1·48·96kHz 파형, 실제 WebKit과 테스트용 중앙 로그인 및 격리된 FastAPI 사이의 로그인·갱신·파일·소켓·로그아웃, 두 계정의 그룹과 악보·일지·할 일, 방 재접속·자연 종료·로그아웃을 검증했다. 방 통합 시험의 소리 출력은 대역이다. Mac의 음량 0 재생과 자연 종료는 별도로 검사했다.
+- 초기 앱은 iPad 개발 서명·설치·실행을 확인했다. 최신 앱의 설치와 운영 로그인은 별도 확인 대상이다. iPhone은 연결 대기다. 기기 간 실제 소리 시차, Pencil과 마이크 등 현장 검증 상태는 [기존 진행표](AUDIT.csv)에 유지한다. 저장소의 GitHub Validate와 main 배포 기록에서 대상 커밋을 확인한다.
 
 ## 581건 수정 작업
 
-감사 원본 순서와 완료 조건은 [진행표](AUDIT.csv)에서 확인한다. 코드 수정, 로컬 시험, 실제 기기 검증을 구분한다. 2026-12-30 기준 원격 dev의 e4e4ab0을 기준으로 500개 파일을 검증했다. main 47efb3d의 의존성 및 CI 업데이트는 dev 7afff62·e4e4ab0에도 반영돼 있다. 기존 루트는 8196ba9에서 분리되어 있고 로컬 dev는 이전 작업 폴더에서 사용 중이다. 기존 파일을 보존하기 위해 같은 저장소에 만든 worktrees/dev.nosync에서 원격 dev의 해당 커밋을 사용한다. 로컬 브랜치 연결·커밋·푸시·배포는 하지 않았다.
+감사 원본 순서와 완료 조건은 [진행표](AUDIT.csv)에서 확인한다. 코드 수정, 로컬 시험, 실제 기기 검증을 구분한다. 이하 회차별 기록과 증빙 수치는 각 검증 시점 기준이다.
 
 우선 중앙 인증 브리지와 악보·계정·템포맵 데이터 손실을 처리한다. 운영 인증은 유지한다. 중앙 인증 서비스의 기기용 세션 발급과 서명 앱 검증 전에는 모바일 출시를 승인하지 않는다.
 

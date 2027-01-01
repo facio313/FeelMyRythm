@@ -182,7 +182,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         Caption("이 기기의 보관함", "internaldrive")
                         Text("곡 \(studio.library.pieces.count)개 · 악보 \(studio.library.parts.count)개 · 기록 \(studio.library.notes.count)개")
-                        Text("악보는 사본으로 보관합니다. 다른 기기에서 연습하려면 곡 보관함에서 템포맵을, 악보 메뉴에서 필기한 PDF를 내보내세요.")
+                        Text("개인 악보와 일지는 이 기기에 저장합니다. 다른 기기와 공유할 자료는 그룹에서 직접 선택하세요. 필기한 PDF는 악보 메뉴에서 내보낼 수 있습니다.")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -192,7 +192,7 @@ struct SettingsView: View {
                         Caption("키보드 단축키", "keyboard")
                         LabeledContent("재생 및 정지", value: "⌘ ↵")
                         LabeledContent("탭 템포", value: "⇧ ⌘ T")
-                        LabeledContent("화면 전환", value: "⌘ 1 – 7")
+                        LabeledContent("화면 전환", value: "⌘ 1 – 8")
                     }
                 }
                 #endif

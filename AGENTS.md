@@ -85,7 +85,8 @@ Always use the skill `vowline` consistently, including for all sub-agents.
 
 ### Apple SwiftUI app
 
-- `apps/apple/FeelMyRythm.xcodeproj`는 macOS와 iOS·iPadOS 공용 대상이다. 기존 `apps/mobile`의 Capacitor 앱 및 브라우저 인증과 독립적으로 기기 내 보관함과 근거리 합주를 제공한다. 운영 SSO나 그룹 권한에 접근하지 않는다.
+- `apps/apple/FeelMyRythm.xcodeproj`는 macOS와 iOS·iPadOS 공용 대상이다. 개인 보관함과 근거리 합주는 로그인 없이 사용하며 서버와 자동 병합하지 않는다. 그룹 자료와 온라인 합주는 FeelMyRythm REST·WebSocket에서 동기화한다. 운영은 Bonifacio 중앙 로그인만, 개발은 별도 local 서버만 사용한다.
+- 독립 SwiftUI 앱은 로그인 전용 비영구 WebKit에서 Bonifacio에 접속한다. 인증 후 보호된 /feelmyrythm/apple-session.html의 표시와 원점을 확인하고 같은 세션에서 /api/auth/sso 교환과 앱 API·소켓을 실행한다. 비밀번호와 쿠키를 추출하지 않는다. 앱 토큰은 메모리에만 두고 요청·편집·재생을 사용자와 로그인 세대에 묶는다. 로그아웃은 앱 세션 폐기와 중앙 로그아웃을 각각 시도하고 기기 연결을 닫는다. 이 방식은 별도 Capacitor 앱의 시스템 브라우저 교환 요구사항을 변경하지 않는다.
 - `apps/apple/Clock/bridge.ts`는 `packages/core`의 템포 전개와 예비박 함수를 호출한다. 변경 시 `apps/apple/Clock/build.sh --write`로 앱 자원을 갱신하고 `corepack pnpm test:apple`로 원본과 비교한다. JSON은 인자로만 전달한다.
 - Apple 앱과 Capacitor가 공용 클릭 큐·렌더러를 직접 컴파일한다. Mac에서는 `corepack pnpm build:app`, iPhone·iPad 기기와 시뮬레이터용으로는 각각 `corepack pnpm build:ios`, `corepack pnpm build:ios:sim`을 사용한다. 서명과 기기 설치는 빌드와 별도로 확인한다.
 

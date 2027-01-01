@@ -11,6 +11,8 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>FMRAppleAuthMode</key><string>$(FMR_APPLE_AUTH_MODE)</string>
+    <key>FMRAppleLocalOrigin</key><string>$(FMR_APPLE_LOCAL_ORIGIN)</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
     <key>NSMicrophoneUsageDescription</key><string>튜너에서 악기 소리의 음높이를 기기 안에서 측정합니다. 소리는 저장하거나 전송하지 않습니다.</string>
     <key>NSLocalNetworkUsageDescription</key><string>합주를 시작할 때 같은 네트워크의 연주자와 연결해 박자를 맞춥니다.</string>

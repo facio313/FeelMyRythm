@@ -185,7 +185,11 @@ export default defineConfig(({ mode, command }) => {
           skipWaiting: true,
           clientsClaim: true,
           navigateFallback: '/feelmyrythm/index.html',
-          navigateFallbackDenylist: [/^\/feelmyrythm\/api(?:\/|$)/],
+          navigateFallbackDenylist: [
+            /^\/feelmyrythm\/api(?:\/|$)/,
+            /^\/feelmyrythm\/apple-session\.html(?:\?|$)/,
+          ],
+          globIgnores: ['**/apple-session.html'],
           // Local scores must render on their first offline open, even after an app update.
           globPatterns: ['**/*.{js,wasm,css,html}', 'assets/pdf.worker.min-*.mjs'],
           runtimeCaching: [

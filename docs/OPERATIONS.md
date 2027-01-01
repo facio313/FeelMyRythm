@@ -6,6 +6,10 @@
 
 데스크톱 파일 동기화가 Xcode의 프로젝트 읽기를 막을 때도 빌드할 수 있도록 스크립트가 소스와 앱 자원 사본을 임시 경로에서 빌드한다. 로컬 인증 서버나 운영 자격증명은 필요하지 않다.
 
+dev는 로컬 계정과 별도 개발 서버를 사용한다. main에서 설치용 Apple 앱을 만들 때는 로그인 설정이 sso인지 확인한다. 운영 nginx는 /feelmyrythm/apple-session.html을 인증 뒤 제공한다. 이 파일은 앱 설치 캐시와 페이지 대체 경로에서 제외한다. 미인증 요청은 중앙 로그인으로 돌아가고 승인된 계정은 연결 페이지, 앱 SSO 교환, 사용자 프로필과 그룹 조회 순으로 확인한다. 중앙 시스템의 모바일 전용 경로는 독립 Apple 앱에 필요하지 않다. 기존 Capacitor 출시 요건은 별도로 유지한다.
+
+검증 워크플로는 SwiftUI 앱의 Swift 검사, 오프라인 파형, iPhone과 iPad 시뮬레이터 시작을 검사한다. 기기 서명과 실제 로그인, 두 기기의 출력 시차는 이 단계에서 판정하지 않는다. iOS 기기 목록은 입력이 끝날 때까지 기다리고 Android Cordova 테스트 모듈은 Kotlin BOM 1.8.22로 중복 클래스를 방지한다.
+
 ## 현재 중앙 계정·단일 서버 로컬 저장 운영
 
 `bonifacio.work` 배포는 단일 서버 운영 자세로 `production`, `PORTFOLIO_BRANCH=main`, `PORTFOLIO_AUTH_MODE=sso`, `FMR_DEPLOYMENT_PROFILE=managed_local_sso`를 명시한다. 이 프로필은 S3·앱 SMTP를 아직 못 갖춘 임시 우회가 아니라 중앙 계정과 서버 전용 local object volume을 결합한 지원 구성이다. `scripts/portfolio-auth-mode.sh check`가 실패하거나 canonical 값이 빠진 packaged/container 실행은 중단하며 development fallback을 사용하지 않는다.

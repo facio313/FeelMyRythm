@@ -1,7 +1,11 @@
 PRODUCT_NAME = FeelMyRythm
 PRODUCT_BUNDLE_IDENTIFIER = dev.cks.feelmyrythm.apple
 MARKETING_VERSION = 0.1.0
-CURRENT_PROJECT_VERSION = 1
+CURRENT_PROJECT_VERSION = 2
+FMR_APPLE_MODE_Debug = sso
+#include? "build/Development.xcconfig"
+FMR_APPLE_MODE_Release = sso
+FMR_APPLE_AUTH_MODE = $(FMR_APPLE_MODE_$(CONFIGURATION))
 SWIFT_VERSION = 5.0
 SUPPORTED_PLATFORMS = macosx iphoneos iphonesimulator
 SDKROOT = auto

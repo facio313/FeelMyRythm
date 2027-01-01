@@ -160,6 +160,14 @@ jobs:
           FMR_RUNNER: ${{ runner.environment }}
           FMR_IOS_SIMULATOR: ${{ github.event_name == 'workflow_dispatch' && inputs.ios_simulator || 'iPhone' }}
         run: bash apps/mobile/scripts/checks/ci-ios-smoke.sh
+      - name: Test the shared SwiftUI app and its offline audio on macOS
+        run: pnpm test:apple
+      - name: Build and launch SwiftUI on iPhone and iPad simulators
+        env:
+          FMR_RUNNER: ${{ runner.environment }}
+        run: |
+          pnpm build:ios:sim
+          bash apps/apple/Tests/simulator.sh
 
   server:
     runs-on: ubuntu-24.04

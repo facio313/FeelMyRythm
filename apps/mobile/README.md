@@ -2,6 +2,8 @@
 
 iPhone·iPad·Mac에서 SwiftUI로 실행하는 독립 앱은 [apps/apple](../apple/README.md)에 있습니다. 두 앱이 iOS의 `NativeClickQueue.swift`와 `NativeClickRenderer.swift`를 공유합니다. 이 파일을 바꿀 때는 루트의 `corepack pnpm test:apple`도 실행합니다.
 
+독립 SwiftUI 앱은 중앙 로그인 창과 서버 연결을 앱 안에서 따로 유지한다. 이 문서의 Capacitor용 시스템 브라우저와 일회용 코드 교환 절차에는 변화가 없다. CI는 Capacitor 재생 검사를 마친 뒤 SwiftUI 앱을 별도의 iPhone과 iPad 시뮬레이터에 설치해 실행을 확인한다.
+
 `ios/`와 `android/`는 모바일 전용 상대경로 빌드인 `web/`을 감싸는 Capacitor 8 네이티브 프로젝트다. `sync`는 Vite `mobile` 모드로 웹을 다시 빌드하고 자산 참조를 검증한 뒤 두 플랫폼에 동기화한다.
 
 Android native compile에는 JDK 21, Android platform 36, NDK `27.3.13750724`, CMake `3.22.1`이 필요하다. GitHub `Validate`도 Temurin JDK 21과 이 Android 도구 버전을 명시적으로 설치한다. iOS compile은 `macos-15` runner의 Xcode를 기준으로 한다.

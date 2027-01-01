@@ -7,6 +7,9 @@ struct Workspace: View {
     @State private var extra = false
     @State private var collapsed = false
     @StateObject private var ensemble = Ensemble()
+    @StateObject private var session = AppleSession()
+    @StateObject private var room = ServerRoom()
+    @State private var online = false
     private let shortcuts: [Space] = [.click, .songs, .scores, .diary]
 
     var body: some View {
@@ -31,7 +34,20 @@ struct Workspace: View {
         .tint(scheme.gold)
         .preferredColorScheme(studio.mode)
         .environmentObject(ensemble)
-        .onAppear { ensemble.studio = studio }
+        .onAppear {
+            ensemble.studio = studio
+            room.studio = studio
+            room.session = session
+            room.nearby = ensemble
+        }
+        .onChange(of: room.active) { _, active in if active { online = true } }
+        .onChange(of: session.generation) { _, _ in studio.sharedWritePending = false }
+        .onChange(of: session.notice) { _, value in
+            if let value { studio.message = value; session.notice = nil }
+        }
+        .sheet(isPresented: Binding(get: { session.browser != nil }, set: { if !$0 { session.cancelLogin() } })) {
+            if let browser = session.browser { LoginWindow(portal: browser, session: session) }
+        }
         .onChange(of: studio.space) { old, _ in
             if old == .tuner { studio.tuner.stop() }
         }
@@ -41,20 +57,22 @@ struct Workspace: View {
                 studio.pauseNotes()
             }
         }
-        .onDisappear { ensemble.leave(); studio.tuner.stop(); studio.stop() }
+        .onDisappear { room.leave(); ensemble.leave(); studio.tuner.stop(); studio.stop() }
         .alert("FeelMyRythm", isPresented: Binding(get: { studio.message != nil },
                                                  set: { if !$0 { studio.message = nil } })) {
             Button("확인", role: .cancel) { studio.message = nil }
         } message: { Text(studio.message ?? "") }
         .sheet(isPresented: $extra) {
-            VStack(spacing: 12) {
-                ForEach(Space.allCases.filter { !shortcuts.contains($0) }) { item in
-                    Button { studio.space = item; extra = false } label: {
-                        Label(item.rawValue, systemImage: item.symbol).frame(maxWidth: .infinity, alignment: .leading)
-                    }.buttonStyle(ActionStyle(primary: item == studio.space))
-                }
-                Button("닫기") { extra = false }.buttonStyle(ActionStyle())
-            }.padding(24).frame(minWidth: 260).presentationDetents([.medium, .large])
+            ScrollView {
+                VStack(spacing: 12) {
+                    ForEach(Space.allCases.filter { !shortcuts.contains($0) }) { item in
+                        Button { studio.space = item; extra = false } label: {
+                            Label(item.rawValue, systemImage: item.symbol).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(ActionStyle(primary: item == studio.space))
+                    }
+                    Button("닫기") { extra = false }.buttonStyle(ActionStyle())
+                }.padding(24)
+            }.frame(minWidth: 260).presentationDetents([.medium, .large])
         }
     }
 
@@ -63,7 +81,23 @@ struct Workspace: View {
         case .click: MetronomeView(studio: studio)
         case .songs: SongsView(studio: studio)
         case .scores: ScoreView(studio: studio)
-        case .band: BandView(studio: studio)
+        case .cloud:
+            if session.account != nil {
+                CloudView(studio: studio, session: session, room: room, online: $online).id(session.generation)
+            } else { AccountEntry(session: session) }
+        case .band:
+            VStack(spacing: 0) {
+                if !room.active && ensemble.mode == .idle && !ensemble.preparing {
+                    Choice(names: ["근거리", "온라인"], index: Binding(
+                        get: { online ? 1 : 0 }, set: { online = $0 == 1 }
+                    )).frame(maxWidth: 400).padding(.horizontal, 16)
+                }
+                if room.active || online {
+                    if session.account != nil {
+                        ServerRoomView(studio: studio, room: room).id(session.generation)
+                    } else { AccountEntry(session: session) }
+                } else { BandView(studio: studio) }
+            }
         case .diary: DiaryView(studio: studio)
         case .tuner: TuningView(studio: studio, tuner: studio.tuner)
         case .settings: SettingsView(studio: studio)
@@ -79,7 +113,7 @@ struct Workspace: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
                     Caption("연습").padding(.leading, 12).padding(.vertical, 9)
-                    ForEach([Space.click, .songs, .scores, .band]) { item in row(item) }
+                    ForEach([Space.click, .songs, .scores, .cloud, .band]) { item in row(item) }
                     Caption("도구").padding(.leading, 12).padding(.top, 22).padding(.bottom, 9)
                     ForEach([Space.diary, .tuner]) { item in row(item) }
                 }

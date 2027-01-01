@@ -20,6 +20,9 @@ enum AppleChecks {
         do {
             let root = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("TestShelf")
             try testMeter()
+            try testServerRoom()
+            try testSharedMaterials()
+            try testConnection()
             try testMap()
             try testPitchAndEnsemble()
             try testShelf(root)
